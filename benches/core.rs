@@ -42,6 +42,12 @@ impl TempDb {
     fn db(&self) -> &Database {
         self.db.as_ref().unwrap()
     }
+
+    /// Close and open the database again, as a restarted service does.
+    fn reopen(&mut self) {
+        drop(self.db.take());
+        self.db = Some(Database::open(&self.dir).unwrap());
+    }
 }
 
 impl Drop for TempDb {
@@ -283,6 +289,45 @@ fn content(c: &mut Criterion) {
     });
 }
 
+/// Routes read after a restart, from a space with more routes than are kept
+/// decoded in memory.
+fn routes(c: &mut Criterion) {
+    const PAGES: usize = 100_000;
+    let mut t = TempDb::new("routes");
+    for chunk in 0..PAGES / 1_000 {
+        t.db()
+            .commit(|tx| {
+                let mut content = tx.content();
+                for i in chunk * 1_000..(chunk + 1) * 1_000 {
+                    let rid = content.create(Entity::new("page").path(format!("/r/{i}")))?;
+                    let _ = content.publish(rid)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    t.reopen();
+    let db = t.db();
+    let paths: Vec<String> = (0..PAGES).map(|i| format!("/r/{i}")).collect();
+    let mut i = 0usize;
+    // Every path in turn, a stride apart: more paths than the cache keeps.
+    c.bench_function("content/resolve_rotating_100k", |b| {
+        b.iter(|| {
+            i = (i + 7_919) % PAGES;
+            db.content()
+                .resolve(nex_db::DEFAULT_SITE, black_box(&paths[i]))
+                .unwrap()
+        });
+    });
+    c.bench_function("content/resolve_missing", |b| {
+        b.iter(|| {
+            db.content()
+                .resolve(nex_db::DEFAULT_SITE, black_box("/r/missing"))
+                .unwrap()
+        });
+    });
+}
+
 fn core(c: &mut Criterion) {
     let t = TempDb::new("core");
     let db = t.db();
@@ -485,7 +530,9 @@ fn replica(c: &mut Criterion) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-criterion_group!(benches, auth, split, content, core, recovery, replica);
+criterion_group!(
+    benches, auth, split, content, routes, core, recovery, replica
+);
 
 // The bench program is also the auth process of `auth/validate_split`.
 fn main() {

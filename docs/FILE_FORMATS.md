@@ -308,10 +308,12 @@ sessions.
 
 A locale is stored as `length u8` and its ASCII tag (at most 15 bytes).
 
-The route index is rebuilt at open from the route records, and from the
-paths of format 1 entity records, which have none. Reference records of
-format 1 and format 2 heads, which have none, are written at open from the
-heads (format 2 published references taken from the drafts).
+Routes are read from the route records; memory holds a bounded cache of
+them, empty at open. Format 1 entity records have no route record: one is
+written at open from the record's path, unless a route record holds the path
+already. Reference records of format 1 and format 2 heads, which have none,
+are written at open from the heads (format 2 published references taken from
+the drafts).
 
 ### Entity head (format 6)
 

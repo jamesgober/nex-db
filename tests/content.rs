@@ -264,6 +264,58 @@ fn test_a_snapshot_keeps_the_routes_of_its_time() {
 }
 
 #[test]
+fn test_cached_routes_follow_every_change_and_snapshots_keep_theirs() {
+    let dir = TempDir::new("route-cache");
+    let db = Database::open(&dir.0).unwrap();
+    let rid = db.content().create(Entity::new("page").path("/a")).unwrap();
+    let _ = db.content().publish(rid).unwrap();
+    let kind = |path: &str| {
+        db.content()
+            .resolve(DEFAULT_SITE, path)
+            .unwrap()
+            .map(|route| route.kind())
+    };
+    // Read twice: the second read is served from the cache.
+    assert_eq!(kind("/a"), Some(RouteKind::Page));
+    assert_eq!(kind("/a"), Some(RouteKind::Page));
+    let seen = db
+        .read(|r| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    db.content()
+                        .save_draft(rid, Patch::new().path("/b"))
+                        .unwrap();
+                    let _ = db.content().publish(rid).unwrap();
+                    // The latest, read (and cached) while the snapshot runs.
+                    for _ in 0..2 {
+                        assert_ne!(kind("/a"), Some(RouteKind::Page));
+                        assert_eq!(kind("/b"), Some(RouteKind::Page));
+                    }
+                })
+                .join()
+                .unwrap()
+            });
+            let at = |path: &str| -> nex_db::Result<Option<RouteKind>> {
+                Ok(r.content()
+                    .resolve(DEFAULT_SITE, path)?
+                    .map(|route| route.kind()))
+            };
+            Ok([at("/a")?, at("/b")?, at("/a")?, at("/b")?])
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [Some(RouteKind::Page), None, Some(RouteKind::Page), None]
+    );
+    drop(db);
+    let db = Database::open(&dir.0).unwrap();
+    let route = db.content().resolve(DEFAULT_SITE, "/b").unwrap().unwrap();
+    assert_eq!((route.entity(), route.kind()), (rid, RouteKind::Page));
+    let route = db.content().resolve(DEFAULT_SITE, "/a").unwrap().unwrap();
+    assert_ne!(route.kind(), RouteKind::Page);
+}
+
+#[test]
 fn test_cached_entries_follow_every_change_and_snapshots_keep_theirs() {
     let dir = TempDir::new("cache");
     let db = Database::open(&dir.0).unwrap();

@@ -117,3 +117,63 @@ fn test_a_path_rewritten_in_one_commit_is_never_seen_half_applied() {
     assert_eq!(route.entity(), current);
     assert!(db.content().get(current).unwrap().is_some());
 }
+
+const PAGES: usize = 400;
+
+#[test]
+fn test_a_plain_resolve_never_sees_a_commit_before_it_is_visible() {
+    // Each commit adds a page at a new path; a reader resolves the newest
+    // path, then reads the entity in a later plain read. A route seen
+    // before its commit is visible could point at an entity not yet there.
+    let dir = TempDir::new("plain");
+    let db = Arc::new(Database::open(&dir.0).unwrap());
+    let next = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            let next = Arc::clone(&next);
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                let mut broken = Vec::new();
+                while !done.load(Ordering::Acquire) {
+                    let n = next.load(Ordering::Acquire);
+                    let path = format!("/page/{n}");
+                    let content = db.content();
+                    if let Some(route) = content.resolve(DEFAULT_SITE, &path).unwrap() {
+                        if content.get(route.entity()).unwrap().is_none() {
+                            broken.push(path);
+                        }
+                    }
+                }
+                broken
+            })
+        })
+        .collect();
+    for n in 0..PAGES {
+        // Readers look for the path before and while its commit applies.
+        next.store(n, Ordering::Release);
+        let _ = db
+            .commit(|tx| {
+                let mut content = tx.content();
+                let rid = content.create(Entity::new("page").path(format!("/page/{n}")))?;
+                content.publish(rid)
+            })
+            .unwrap();
+    }
+    done.store(true, Ordering::Release);
+    let broken: Vec<String> = readers
+        .into_iter()
+        .flat_map(|reader| reader.join().unwrap())
+        .collect();
+    assert!(
+        broken.is_empty(),
+        "{} reads saw a route before its commit, first: {}",
+        broken.len(),
+        broken[0]
+    );
+    for n in 0..PAGES {
+        let path = format!("/page/{n}");
+        assert!(db.content().resolve(DEFAULT_SITE, &path).unwrap().is_some());
+    }
+}

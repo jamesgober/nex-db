@@ -16,7 +16,7 @@ pub(crate) mod lists;
 pub(crate) mod locale;
 #[cfg(all(test, nex_measure))]
 mod measure;
-mod routes;
+mod route_cache;
 pub(crate) mod schedule;
 pub(crate) mod search;
 mod tree;
@@ -43,7 +43,7 @@ use self::{
     },
     lists::{Cursor, ListIndex, Listing, Page},
     locale::{Locale, SpaceSpec},
-    routes::RouteTable,
+    route_cache::RouteCache,
     schedule::{Schedules, Wake},
     search::{Hits, Search, SearchIndex},
     tree::Tree,
@@ -69,6 +69,13 @@ use crate::{
 const MAX_DEPTH: usize = 64;
 /// Entities whose published entries a space keeps decoded in memory.
 const ENTRY_CACHE: usize = 4096;
+/// Routes a space keeps decoded in memory; the store holds them all. Unit
+/// tests use a small cache, so they evict (measurements use the real one).
+const ROUTE_CACHE: usize = if cfg!(all(test, not(nex_measure))) {
+    64
+} else {
+    65_536
+};
 
 /// Conflict key of an entity's place in the page tree: written by a parent
 /// change for the entity and each ancestor of its new parent, so two
@@ -204,6 +211,22 @@ fn stored_route_key(collection: u32, site: &str, path: &str) -> Vec<u8> {
     key
 }
 
+/// Run `f` on the stored key of a route, built on the stack when it is
+/// short (a read takes no allocation for it).
+fn with_route_key<T>(collection: u32, site: &str, path: &str, f: impl FnOnce(&[u8]) -> T) -> T {
+    let mut buf = [0u8; 256];
+    let len = 5 + site.len() + 1 + path.len();
+    if len > buf.len() {
+        return f(&stored_route_key(collection, site, path));
+    }
+    buf[..4].copy_from_slice(&collection.to_be_bytes());
+    buf[4] = b'r';
+    buf[5..5 + site.len()].copy_from_slice(site.as_bytes());
+    buf[5 + site.len()] = 0;
+    buf[6 + site.len()..len].copy_from_slice(path.as_bytes());
+    f(&buf[..len])
+}
+
 /// Conflict-table key for a route.
 fn route_key(site: &str, path: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(2 + site.len() + path.len());
@@ -225,7 +248,7 @@ pub(crate) struct ContentEngine {
     durable: AtomicU64,
     /// Keeps a checkpoint's mark from interleaving with an apply's batch.
     writing: Mutex<()>,
-    routes: RouteTable,
+    routes: RouteCache,
     /// Published entities by site and type.
     lists: ListIndex,
     /// Children by parent.
@@ -260,7 +283,7 @@ impl fmt::Debug for ContentEngine {
 }
 
 impl ContentEngine {
-    /// Open the store in `dir` and rebuild the route index from it.
+    /// Open the store in `dir` and rebuild the in-memory indexes from it.
     pub(crate) fn open(dir: &Path, collection: u32, wake: Arc<Wake>) -> Result<Self> {
         let store = Lsm::open(dir)?;
         let applied = match store.get(META_APPLIED)? {
@@ -273,7 +296,6 @@ impl ContentEngine {
             }
             None => 0,
         };
-        let routes = RouteTable::new();
         let lists = ListIndex::new();
         let tree = Tree::new();
         let search = SearchIndex::new();
@@ -284,9 +306,9 @@ impl ContentEngine {
         };
         let mut type_index = TypeIndex::default();
         // Every head goes into the listing index. Entities stored by 0.1 to
-        // 0.3 have no route records: their routes come from the entities.
-        // Nor do they, or heads of the format before, have reference
-        // records: those are written now, from the heads.
+        // 0.3 have no route records, and they and heads of the format
+        // before have no reference records: those are written now, from
+        // the heads.
         let mut links = Batch::new();
         let mut any_links = false;
         let mut published_ms = 0;
@@ -310,18 +332,19 @@ impl ContentEngine {
                     any_links = true;
                 }
             }
+            // Entities stored by 0.1 to 0.3 have no route records: their
+            // routes are written now, from the entities, unless a route
+            // record has taken the path since.
             if Head::is_legacy(&value) {
                 let base = head.base();
                 if let Some(path) = base.draft.path.as_deref() {
-                    routes.set(&head.site, path, 0, Some(page(&head, base.locale, 1)));
+                    let key = stored_route_key(collection, &head.site, path);
+                    if store.get(&key)?.is_none() {
+                        links.put(key, encode_route(&page(&head, base.locale, 1)));
+                        any_links = true;
+                    }
                 }
             }
-        }
-        let start = route_prefix(collection);
-        for (key, value) in store.scan_prefix(&start)? {
-            let name = key.get(start.len()..).unwrap_or_default();
-            let (site, path) = split_route(name, applied)?;
-            routes.set(site, path, 0, Some(decode_route(&value, applied)?));
         }
         let space = match store.get(space_key(collection))? {
             Some(bytes) => SpaceSpec::decode(&bytes, applied)?,
@@ -337,7 +360,7 @@ impl ContentEngine {
             applied: AtomicU64::new(applied),
             durable: AtomicU64::new(applied),
             writing: Mutex::new(()),
-            routes,
+            routes: RouteCache::new(ROUTE_CACHE),
             lists,
             tree,
             search,
@@ -402,6 +425,49 @@ impl ContentEngine {
             Lookup::Untracked => Ok((stored, true)),
             Lookup::Tracked { value, newest } => Ok((value.map(|v| v.to_vec()), newest)),
         }
+    }
+
+    /// The route at `path` on `site` as a snapshot at `at` sees it: the
+    /// cache or the store first, the versions second (see `core::versions`),
+    /// as for heads. A cached route is the store's latest, so it answers
+    /// when the versions do not track the path; when they do, their version
+    /// at `at` answers. Allocates nothing on a cache hit while no snapshot
+    /// runs and no commit is being applied.
+    fn route_at(&self, site: &str, path: &str, at: Seq) -> Result<Option<RouteEntry>> {
+        if let Some(entry) = self.routes.get(site, path) {
+            if !self.versions.tracks_any() {
+                return Ok(Some(entry));
+            }
+            return with_route_key(self.collection, site, path, |key| {
+                match self.versions.lookup(key, at) {
+                    Lookup::Untracked => Ok(Some(entry)),
+                    // Not the cached route when it is newer than the cache:
+                    // a commit applied and not yet visible.
+                    Lookup::Tracked { value, .. } => {
+                        value.as_deref().map(|v| decode_route(v, at)).transpose()
+                    }
+                }
+            });
+        }
+        let ticket = self.routes.ticket();
+        let key = stored_route_key(self.collection, site, path);
+        let stored = self.store.get(&key)?;
+        let found = match self.versions.lookup(&key, at) {
+            Lookup::Untracked => stored
+                .as_deref()
+                .map(|v| decode_route(v, at))
+                .transpose()?
+                .map(|e| (e, true)),
+            Lookup::Tracked { value, newest } => value
+                .as_deref()
+                .map(|v| decode_route(v, at))
+                .transpose()?
+                .map(|e| (e, newest)),
+        };
+        if let Some((entry, true)) = found {
+            self.routes.fill(ticket, site, path, entry);
+        }
+        Ok(found.map(|(entry, _)| entry))
     }
 
     /// The space's default locale, without copying the settings.
@@ -608,14 +674,6 @@ impl ContentEngine {
     }
 }
 
-fn split_route(name: &[u8], at: Seq) -> Result<(&str, &str)> {
-    let corrupt = || Error::corrupt("a route key", at);
-    let zero = name.iter().position(|b| *b == 0).ok_or_else(corrupt)?;
-    let site = std::str::from_utf8(&name[..zero]).map_err(|_| corrupt())?;
-    let path = std::str::from_utf8(&name[zero + 1..]).map_err(|_| corrupt())?;
-    Ok((site, path))
-}
-
 /// The body of revision `n`, published in `locale` of `head`: the stored
 /// revision, or for a record from 0.1 to 0.3 (`legacy`), its draft.
 fn published_body(
@@ -739,7 +797,7 @@ impl Engine for ContentEngine {
         }
         let ops = decode_ops(seq, section.format, section.body)?;
         let mut batch = Batch::new();
-        let mut routes: Vec<(String, String, Option<RouteEntry>)> = Vec::new();
+        let mut routes: Vec<(String, String)> = Vec::new();
         let mut heads = Vec::new();
         let mut space = None;
         let mut types = None;
@@ -766,8 +824,12 @@ impl Engine for ContentEngine {
                     if let Some(path) = base.draft.path.as_deref() {
                         let entry = page(&head, base.locale, 1);
                         let stored = stored_route_key(self.collection, &head.site, path);
-                        batch.put(stored, encode_route(&entry));
-                        routes.push((head.site.clone(), path.to_owned(), Some(entry)));
+                        let value = encode_route(&entry);
+                        self.versions.record(&stored, seq, Some(&value), || {
+                            Ok(self.store.get(&stored)?)
+                        })?;
+                        batch.put(stored, value);
+                        routes.push((head.site.clone(), path.to_owned()));
                     }
                     heads.push((head, true));
                 }
@@ -796,13 +858,20 @@ impl Engine for ContentEngine {
                     written.entry(*rid).or_default().push(key);
                 }
                 Op::PutRoute(site, path, value) => {
-                    let entry = decode_route(value, seq)?;
-                    batch.put(stored_route_key(self.collection, site, path), *value);
-                    routes.push(((*site).to_owned(), (*path).to_owned(), Some(entry)));
+                    // Refuse a value that would not decode on a read.
+                    let _ = decode_route(value, seq)?;
+                    let key = stored_route_key(self.collection, site, path);
+                    self.versions
+                        .record(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
+                    batch.put(key, *value);
+                    routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
                 Op::DeleteRoute(site, path) => {
-                    batch.delete(stored_route_key(self.collection, site, path));
-                    routes.push(((*site).to_owned(), (*path).to_owned(), None));
+                    let key = stored_route_key(self.collection, site, path);
+                    self.versions
+                        .record(&key, seq, None, || Ok(self.store.get(&key)?))?;
+                    batch.delete(key);
+                    routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
                 Op::SetSpace(value) => {
                     space = Some(SpaceSpec::decode(value, seq)?);
@@ -858,8 +927,8 @@ impl Engine for ContentEngine {
         for (rid, _) in &deleted {
             self.cache.forget(*rid);
         }
-        for (site, path, entry) in routes {
-            self.routes.set(&site, &path, seq, entry);
+        for (site, path) in routes {
+            self.routes.forget(&site, &path);
             changes.push(Change::RouteChanged { site, path });
         }
         for (head, _) in &heads {
@@ -953,7 +1022,6 @@ impl Engine for ContentEngine {
     fn reclaim(&self, watermark: Seq) {
         self.conflicts.prune(watermark);
         self.versions.prune(watermark);
-        self.routes.prune(watermark);
     }
 }
 
@@ -1410,11 +1478,11 @@ impl ContentTx<'_, '_> {
     }
 
     /// The route at `path` on `site` as this transaction sees it.
-    fn route(&self, site: &str, path: &str) -> Option<RouteEntry> {
+    fn route(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
         self.staged.note(route_key(site, path));
         match self.staged.routes.get(&(site.to_owned(), path.to_owned())) {
-            Some(entry) => *entry,
-            None => self.staged.engine.routes.get(site, path),
+            Some(entry) => Ok(*entry),
+            None => self.staged.engine.route_at(site, path, Seq::MAX),
         }
     }
 
@@ -1433,7 +1501,7 @@ impl ContentTx<'_, '_> {
     /// entity's page in another locale) is there. Redirects and gone
     /// markers give way.
     fn check_free(&self, site: &str, path: &str, rid: EntityId, locale: Locale) -> Result<()> {
-        match self.route(site, path) {
+        match self.route(site, path)? {
             Some(RouteEntry {
                 entity,
                 kind: RouteKind::Page,
@@ -1915,7 +1983,7 @@ impl ContentTx<'_, '_> {
         let site = head.site.clone();
         for (_, path) in std::mem::take(&mut head.gone) {
             let ours = matches!(
-                self.route(&site, &path),
+                self.route(&site, &path)?,
                 Some(RouteEntry { entity, kind: RouteKind::Gone, .. }) if entity == rid
             );
             if ours {
@@ -2183,7 +2251,7 @@ impl ContentTx<'_, '_> {
         if let Some(RouteEntry {
             kind: RouteKind::Page,
             ..
-        }) = self.route(site, from)
+        }) = self.route(site, from)?
         {
             return Err(Error::AlreadyExists { what: "path" });
         }
@@ -2218,7 +2286,7 @@ impl ContentTx<'_, '_> {
         if let Some(RouteEntry {
             kind: RouteKind::Page,
             ..
-        }) = self.route(site, path)
+        }) = self.route(site, path)?
         {
             return Err(Error::AlreadyExists { what: "path" });
         }
@@ -2242,7 +2310,7 @@ impl ContentTx<'_, '_> {
     /// [`Error::Invalid`] when an entity is served at `path`: unpublish it
     /// or give it another path instead.
     pub fn remove_route(&mut self, site: &str, path: &str) -> Result<bool> {
-        match self.route(site, path) {
+        match self.route(site, path)? {
             None => Ok(false),
             Some(RouteEntry {
                 kind: RouteKind::Page,
@@ -2572,15 +2640,11 @@ impl Content<'_> {
     ///
     /// # Errors
     ///
-    /// None in this version; the `Result` leaves room for routes that are
-    /// not held in memory.
+    /// [`Error::Storage`] or [`Error::Corrupt`] when the route is not cached and
+    /// reading it from the store fails.
     pub fn resolve(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
-        Ok(served(
-            self.db.observers(),
-            self.engine()
-                .routes
-                .get_visible(site, path, || self.db.visible()),
-        ))
+        let route = self.engine().route_at(site, path, self.db.visible())?;
+        Ok(served(self.db.observers(), route))
     }
 
     /// The first page of `listing`: published entities only, read from an
@@ -3112,10 +3176,8 @@ impl ContentRead<'_> {
     /// [`Error::SnapshotTooOld`] past the snapshot age limit.
     pub fn resolve(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
         let at = self.at()?;
-        Ok(served(
-            self.observers,
-            self.engine.routes.get_at(site, path, at),
-        ))
+        let route = self.engine.route_at(site, path, at)?;
+        Ok(served(self.observers, route))
     }
 }
 
@@ -3278,8 +3340,86 @@ mod tests {
         assert!(!entity_key(2, rid).starts_with(META_APPLIED));
         assert!(revision_key(2, rid, 7).starts_with(&revision_prefix(2, rid)));
         assert!(stored_route_key(2, "a", "/b").starts_with(&route_prefix(2)));
-        let name = &stored_route_key(2, "a.com", "/x/y")[route_prefix(2).len()..];
-        assert_eq!(split_route(name, 0).unwrap(), ("a.com", "/x/y"));
+    }
+
+    #[test]
+    fn test_a_commit_leaves_no_versions_for_its_own_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-own-snapshot-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            let rid = db.content().create(Entity::new("page").path("/a")).unwrap();
+            let _ = db.content().publish(rid).unwrap();
+            let content = db.content();
+            // Reads after the commit take the fast path: nothing tracked.
+            assert!(!content.engine().versions.tracks_any());
+            // A running snapshot keeps what it needs.
+            db.read(|r| {
+                std::thread::scope(|s| {
+                    s.spawn(|| db.content().unpublish(rid).unwrap())
+                        .join()
+                        .unwrap()
+                });
+                assert!(content.engine().versions.tracks_any());
+                assert!(r.content().resolve(crate::DEFAULT_SITE, "/a")?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_routes_past_the_cache_resolve_from_the_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-route-cache-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let pages = ROUTE_CACHE * 3;
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            let mut rids = Vec::new();
+            for n in 0..pages {
+                let rid = db
+                    .content()
+                    .create(Entity::new("page").path(format!("/p/{n}")))
+                    .unwrap();
+                let _ = db.content().publish(rid).unwrap();
+                rids.push(rid);
+            }
+            for _ in 0..2 {
+                for (n, rid) in rids.iter().enumerate() {
+                    let route = db
+                        .content()
+                        .resolve(crate::DEFAULT_SITE, &format!("/p/{n}"))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(route.entity(), *rid);
+                }
+                assert!(db.content().engine().routes.len() <= ROUTE_CACHE);
+            }
+            let missing = db.content().resolve(crate::DEFAULT_SITE, "/p/none");
+            assert!(missing.unwrap().is_none());
+            // A path removed while cached is gone at once.
+            let _ = db.content().unpublish(rids[0]).unwrap();
+            let first = db.content().resolve(crate::DEFAULT_SITE, "/p/0").unwrap();
+            assert!(first.is_none());
+        }
+        let db = crate::Database::open(&dir).unwrap();
+        assert_eq!(db.content().engine().routes.len(), 0);
+        let last = format!("/p/{}", pages - 1);
+        assert!(
+            db.content()
+                .resolve(crate::DEFAULT_SITE, &last)
+                .unwrap()
+                .is_some()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3317,7 +3457,10 @@ mod tests {
                     &mut Vec::new(),
                 )
                 .unwrap();
-            let route = engine.routes.get(crate::DEFAULT_SITE, "/old").unwrap();
+            let route = engine
+                .route_at(crate::DEFAULT_SITE, "/old", Seq::MAX)
+                .unwrap()
+                .unwrap();
             assert_eq!((route.entity, route.revision), (rid, 1));
             let _ = engine.checkpoint(1).unwrap();
         }
@@ -3332,7 +3475,12 @@ mod tests {
             store.flush().unwrap();
         }
         let engine = ContentEngine::open(&dir, 2, Arc::default()).unwrap();
-        assert!(engine.routes.get(crate::DEFAULT_SITE, "/old").is_some());
+        assert!(
+            engine
+                .route_at(crate::DEFAULT_SITE, "/old", Seq::MAX)
+                .unwrap()
+                .is_some()
+        );
         let entry = engine.published_in(rid, None, Seq::MAX).unwrap().unwrap();
         assert_eq!(entry.status(), Status::Published);
         assert_eq!(entry.revision(), 1);

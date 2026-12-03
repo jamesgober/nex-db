@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.3" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.4" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.3", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.4", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -850,6 +850,10 @@ Each locale has its own path; all of them point at the same `EntityId`.
 `resolve(site, path)` finds what a path points at. The site is the host name
 the application serves; the path is normalized by the application before the
 call. Routes are created with entities (`Entity::path`) and change with them.
+Routes are stored with the content. Up to 65,536 per space are kept decoded
+in memory, those resolved again since the cache last made room, so a path in
+use is answered without the store. Other paths, and paths that do not exist,
+are read from the store.
 
 ```rust
 use nex_db::{Entity, RouteKind};

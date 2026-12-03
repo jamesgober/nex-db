@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "nex-db"
-version = "0.9.0"
+version = "0.9.1"
 
 # Minimum Supported Rust Version (MSRV)
 # 1.85: the baseline of the db-collection crates nex-db builds on.
@@ -108,6 +108,11 @@ metrics-lib = { version = "2.1", default-features = false, features = ["count", 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 crypt-io = { version = "1.7", default-features = false, features = ["prebuilt-nasm"] }
 
+# The crash points (`crash_point!`), built only for the crash tests:
+# `RUSTFLAGS="--cfg outage" cargo test --test crash`. No dependency of its own.
+[target.'cfg(outage)'.dependencies]
+outage = "0.1"
+
 
 # DEV DEPENDENCIES
 # #################################
@@ -209,6 +214,10 @@ required-features = ["auth", "content"]
 
 [[test]]
 name = "attacks"
+required-features = ["auth", "content"]
+
+[[test]]
+name = "crash"
 required-features = ["auth", "content"]
 
 [[test]]

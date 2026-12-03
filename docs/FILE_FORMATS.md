@@ -150,8 +150,9 @@ changes reach a store as one batch that also writes the store's mark:
 |---|---|
 | `\0meta/applied` | `u64`: the last commit sequence number the store holds |
 
-On open, recovery replays the commit log from the lowest mark of all engines;
-a store skips the commits it already holds. A checkpoint writes `upto` (every
+On open, recovery replays the commit log from the lowest mark of all engines
+(from its start while a collection defined since the last truncation has no
+mark yet; see `LOG_FORMAT.md`); a store skips the commits it already holds. A checkpoint writes `upto` (every
 commit visible when it started) as the mark, flushes the store, and syncs its
 directory, so a store no recent commit touched does not hold the log back. A store whose mark is above the
 end of the log means the log lost records, and the database stays closed.

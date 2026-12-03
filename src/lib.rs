@@ -113,6 +113,18 @@
     )
 )]
 
+/// A point where the crash tests stop the process, as a kill would: the
+/// `nex.crash` failpoint of the `outage` crate. Built only with
+/// `RUSTFLAGS="--cfg outage"`; a release build has nothing here.
+macro_rules! crash_point {
+    () => {
+        #[cfg(outage)]
+        {
+            let _ = outage::failpoint::hit("nex.crash");
+        }
+    };
+}
+
 #[cfg(feature = "auth")]
 mod auth;
 mod backup;

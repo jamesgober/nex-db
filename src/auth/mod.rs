@@ -2198,7 +2198,9 @@ impl Engine for AuthEngine {
         self.accounts.flush()?;
         fs::sync_names(&self.dir)?;
         let _ = self.accounts_durable.fetch_max(mark, Ordering::AcqRel);
+        crash_point!();
         self.drop_orphan_keys(now_ms().saturating_sub(ORPHAN_KEY_MS))?;
+        crash_point!();
         self.save_sessions(upto)?;
         Ok(self.durable_through())
     }

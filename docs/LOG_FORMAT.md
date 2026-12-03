@@ -257,8 +257,11 @@ segments, so disk space comes back 16 MiB at a time.
 
 A truncated log starts at a later sequence number. Recovery accepts that only
 when every engine holds every commit before the first record; otherwise the
-database stays closed. The catalog file then holds every catalog change the
-log no longer has.
+database stays closed. The one exception is the engine of a collection
+defined after the truncation, which holds nothing from before its definition:
+it is accepted when the Catalog record that defines the collection is in the
+log ahead of every section of it, and recovery then replays the whole log.
+The catalog file then holds every catalog change the log no longer has.
 
 ## Reading a log
 

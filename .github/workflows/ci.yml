@@ -115,6 +115,35 @@ jobs:
           CC_x86_64_unknown_linux_gnu: /nonexistent/cc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
 
+  # Fault injection: the library's crash points (`crash_point!`, built only
+  # with `--cfg outage`) stop a child process at each one in turn, through
+  # collection definitions, checkpoints and log truncation; the database
+  # must then open and hold every commit acknowledged before the stop.
+  crash:
+    name: Crash points (${{ matrix.os }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable]
+        include:
+          - os: ubuntu-latest
+            rust: "1.85"
+    env:
+      RUSTFLAGS: "-D warnings --cfg outage"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (crash points built)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Crash-point sweep
+        run: cargo test --test crash -- --nocapture
+
   loom:
     name: Loom models
     runs-on: ubuntu-latest

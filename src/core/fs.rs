@@ -42,6 +42,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        crash_point!();
         fs::rename(&tmp, path)?;
         sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
     };

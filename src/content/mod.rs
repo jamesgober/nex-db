@@ -428,6 +428,17 @@ impl ContentEngine {
         self.applied.load(Ordering::Acquire)
     }
 
+    /// Revision `n` of `rid` as a snapshot at `at` sees it: the store
+    /// first, the versions second (see `core::versions`), as for heads.
+    fn revision_at(&self, rid: EntityId, n: u32, at: Seq) -> Result<Option<Revision>> {
+        let key = revision_key(self.collection, rid, n);
+        let stored = self.store.get(&key)?;
+        match self.versions.lookup(&key, at) {
+            Lookup::Untracked => stored.map(|b| Revision::decode(&b, 0)).transpose(),
+            Lookup::Tracked { value, .. } => value.map(|b| Revision::decode(&b, 0)).transpose(),
+        }
+    }
+
     fn revision(&self, rid: EntityId, n: u32) -> Result<Option<Revision>> {
         self.store
             .get(revision_key(self.collection, rid, n))?
@@ -537,10 +548,11 @@ impl ContentEngine {
         let mut body = if Head::is_legacy(&bytes) {
             variant.draft.clone()
         } else {
-            match self.revision(rid, published.revision)? {
+            match self.revision_at(rid, published.revision, at)? {
                 Some(revision) => revision.body,
-                // A delete that applied after the snapshot's head was read
-                // removes the revisions with the head.
+                // A plain read that took the head from the store before a
+                // delete, and the revision after the delete was visible and
+                // its kept versions gone: the entity is gone for it too.
                 None if self.store.get(entity_key(self.collection, rid))?.is_none() => {
                     return Ok(None);
                 }
@@ -806,8 +818,13 @@ impl Engine for ContentEngine {
                     }
                     self.versions.record(&key, seq, None, || Ok(old.clone()))?;
                     batch.delete(key);
+                    // A snapshot from before this commit reads the old head
+                    // from the kept versions, and the revision it names from
+                    // there too: kept as the head is, before the store
+                    // changes.
                     let start = revision_prefix(self.collection, *rid);
-                    for (rev, _) in self.store.scan_prefix(&start)? {
+                    for (rev, value) in self.store.scan_prefix(&start)? {
+                        self.versions.record(&rev, seq, None, || Ok(Some(value)))?;
                         batch.delete(rev);
                     }
                     for rev in written.remove(rid).unwrap_or_default() {
@@ -2546,6 +2563,11 @@ impl Content<'_> {
     /// # }
     /// ```
     ///
+    /// Each call reads the last visible commit, so a commit can land
+    /// between this call and the next: a route found here can point at an
+    /// entity a later [`get`](Self::get) no longer finds. Resolve and read
+    /// inside [`Database::read`](crate::Database::read) to see both at one commit.
+    ///
     /// # Errors
     ///
     /// None in this version; the `Result` leaves room for routes that are
@@ -2553,7 +2575,9 @@ impl Content<'_> {
     pub fn resolve(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
         Ok(served(
             self.db.observers(),
-            self.engine().routes.get(site, path),
+            self.engine()
+                .routes
+                .get_visible(site, path, || self.db.visible()),
         ))
     }
 
@@ -3192,6 +3216,44 @@ mod tests {
             assert_eq!(title_at(&engine, rid, 2).as_deref(), Some("2"));
             engine.reclaim(3);
             assert_eq!(title_at(&engine, rid, 1).as_deref(), Some("3"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot from before a commit that deletes an entity still reads
+    /// it whole: its head comes from the kept versions, and so must the
+    /// revision the head names, which the delete removes from the store.
+    #[test]
+    fn test_a_snapshot_before_a_delete_still_reads_the_deleted_entity() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-deleted-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        {
+            let engine = ContentEngine::open(&dir, 2, Arc::default()).unwrap();
+            let old = EntityId::from_bytes([6; 16]);
+            let new = EntityId::from_bytes([7; 16]);
+            apply_section(&engine, 1, &publish_section(old, 1));
+            engine.reclaim(1);
+            assert_eq!(title_at(&engine, old, 1).as_deref(), Some("1"));
+            // Commit 2 deletes `old` and publishes `new`; a snapshot at 1
+            // still runs, so the watermark stays at 1.
+            let mut body = vec![OP_DELETE_ENTITY];
+            body.extend_from_slice(old.as_bytes());
+            body.extend_from_slice(&publish_section(new, 1));
+            apply_section(&engine, 2, &body);
+            assert_eq!(title_at(&engine, old, 1).as_deref(), Some("1"));
+            assert_eq!(title_at(&engine, new, 1), None);
+            engine.reclaim(1);
+            assert_eq!(title_at(&engine, old, 1).as_deref(), Some("1"));
+            // At 2, the commit whole.
+            assert_eq!(title_at(&engine, old, 2), None);
+            assert_eq!(title_at(&engine, new, 2).as_deref(), Some("1"));
+            // Once no snapshot needs them, the kept versions go.
+            engine.reclaim(2);
+            assert_eq!(engine.versions.len(), 0);
+            assert_eq!(title_at(&engine, old, 2), None);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

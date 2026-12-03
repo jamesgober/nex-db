@@ -16,6 +16,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, MutexGuard},
 };
 
 use nex_db::{
@@ -23,6 +24,20 @@ use nex_db::{
 };
 
 const PASSWORD: &str = "crash test password";
+
+/// One test at a time in this binary. On Unix a child started from one
+/// thread holds a copy of every open file until it runs the new program,
+/// the lock of a database another thread has open included; a database
+/// closed and reopened in that moment would find its directory locked.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Hold this for the whole of a test that opens a database in this process
+/// or starts a child.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 struct TempDir(PathBuf);
 
@@ -266,6 +281,7 @@ fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
 
 #[test]
 fn test_collections_defined_after_truncation_survive_a_kill() {
+    let _serial = serial();
     let dir = TempDir::new("define");
     let define = run_child(&dir.0, "define", &[]);
     assert_eq!(define.code, Some(0), "{:?}", define.failure);
@@ -284,6 +300,7 @@ fn test_collections_defined_after_truncation_survive_a_kill() {
 
 #[test]
 fn test_a_collection_store_lost_after_truncation_keeps_the_database_closed() {
+    let _serial = serial();
     let dir = TempDir::new("lost");
     {
         let db = Database::open(&dir.0).unwrap();
@@ -353,6 +370,7 @@ mod sweep {
 
     #[test]
     fn test_every_crash_point_leaves_a_database_that_opens() {
+        let _serial = super::serial();
         let mut at = 1;
         loop {
             let dir = TempDir::new(&format!("sweep-{at}"));

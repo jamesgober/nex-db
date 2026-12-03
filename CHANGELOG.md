@@ -16,6 +16,7 @@ A fix for databases that would not open after a kill.
 - A stop in the middle of a checkpoint, after some engines had saved their progress and before a new collection's engine had, left a database that refused to open the same way: recovery skipped log records the new engine still needed.
 - When a collection's own files are lost and the log no longer holds its definition, the database still stays closed.
 - Two tests in `tests/commit.rs` could pick the same directory when run in parallel and fail with `Locked`; each test directory now takes a number of its own.
+- The crash tests run one at a time: on Unix a child started by one test held a copy of the lock file of a database another test was closing, so its reopen could fail with `Locked`.
 
 ### Added
 

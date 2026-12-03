@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.4" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.5" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.4", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.5", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -268,7 +268,10 @@ read several things as of one moment, use `db.read`:
 
 Every read inside the closure sees the same commit. A snapshot held longer
 than the configured maximum fails with `Error::SnapshotTooOld`, so a forgotten
-reader cannot hold memory without limit. Session state is the exception: a
+reader cannot hold memory without limit. Since 0.9.5 the versions kept for
+running snapshots are also capped at 64 MiB together: past it, the oldest
+snapshots end early and fail the same way, so a burst of writes under a long
+read cannot grow memory without limit either. Session state is the exception: a
 revoked session is revoked for every snapshot at once.
 
 ## Transactions
@@ -1036,6 +1039,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | Call | Since | Grade |
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
+| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed`, `listing_rows`, `unique_values`, `search_documents`, `search_words`, `children`, `scheduled`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes`; counts are exact, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only | 0.4 | P2 |
 
@@ -1162,7 +1166,7 @@ ever contains a token, password, hash, or key.
 | `Locked` | NEX-1006 | 0.1 | another owner holds the directory | stop it, or use another directory |
 | `Corrupt { what, at }` | NEX-1007 | 0.1 | stored data failed a check | restore from a backup |
 | `Storage { what, source }` | NEX-1008 | 0.1 | the operating system refused, or a write could not be made durable | check the disk; restart |
-| `SnapshotTooOld` | NEX-1009 | 0.3 | a `db.read` outlived its limit | read again |
+| `SnapshotTooOld` | NEX-1009 | 0.3 | a `db.read` outlived its age limit, or was ended early to keep snapshot memory under its cap | read again |
 | `Restricted { what }` | NEX-1010 | 0.4 | a reference rule refuses a delete | remove the references first |
 | `AuthHalted` | NEX-1011 | planned, with sealed mode | the auth engine refuses every call after a security event | an operator resumes it |
 | `FeedBehind { oldest }` | NEX-1012 | 0.4 | a change feed was asked for changes older than it keeps | drop what was built from the feed; start again from `db.position()` |

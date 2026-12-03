@@ -76,7 +76,7 @@ fn measure_memory_by_index() {
     let types = Types::default();
     for head in &heads {
         index
-            .update(&types, head, |_, _| Ok(head.base().draft.clone()))
+            .update(&types, head, true, |_, _| Ok(head.base().draft.clone()))
             .unwrap();
     }
     report("type index", live() - start, n);

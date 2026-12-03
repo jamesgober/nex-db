@@ -108,6 +108,12 @@ impl EngineId {
 pub(crate) struct Conflict;
 
 /// Implemented once per engine.
+/// The most one store's write buffer and block cache hold (lsm-db's
+/// defaults, which every store here uses).
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) const STORE_BUFFERS: usize =
+    lsm_db::DEFAULT_MEMTABLE_CAPACITY + lsm_db::DEFAULT_BLOCK_CACHE_CAPACITY;
+
 pub(crate) trait Engine: Send + Sync {
     /// The engine's fixed id.
     fn id(&self) -> EngineId;
@@ -162,6 +168,16 @@ pub(crate) trait Engine: Send + Sync {
     /// No running transaction has a snapshot below `watermark`: state kept
     /// only for older snapshots (conflict entries, old versions) may go.
     fn reclaim(&self, watermark: Seq);
+
+    /// Add what the engine holds in memory to `out`. Engines in another
+    /// process add nothing.
+    fn memory(&self, _out: &mut crate::observe::Memory) {}
+
+    /// Heap the engine keeps for running snapshots (its versions overlay),
+    /// for the cap on it. Engines in another process keep their own.
+    fn kept_bytes(&self) -> usize {
+        0
+    }
 
     /// Hand a backup the engine's files, called after a checkpoint while
     /// writes are stopped: each store's contents, and each other file.

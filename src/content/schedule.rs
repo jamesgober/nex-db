@@ -57,6 +57,11 @@ impl Schedules {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Scheduled changes waiting now.
+    pub(crate) fn len(&self) -> usize {
+        self.lock().rows.len()
+    }
+
     /// Place `head`'s schedules as they now are; wake the thread when the
     /// earliest one changed.
     pub(crate) fn update(&self, head: &Head) {

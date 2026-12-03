@@ -264,6 +264,52 @@ fn test_a_snapshot_keeps_the_routes_of_its_time() {
 }
 
 #[test]
+fn test_memory_counts_what_each_structure_holds() {
+    let dir = TempDir::new("memory");
+    let db = Database::open(&dir.0).unwrap();
+    let rids: Vec<_> = (0..10)
+        .map(|i| {
+            let rid = db
+                .content()
+                .create(Entity::new("page").path(format!("/m/{i}")))
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+            rid
+        })
+        .collect();
+    for (i, rid) in rids.iter().enumerate().take(3) {
+        let _ = db
+            .content()
+            .resolve(DEFAULT_SITE, &format!("/m/{i}"))
+            .unwrap();
+        let _ = db.content().get(*rid).unwrap();
+    }
+    let memory = db.memory();
+    assert_eq!(memory.routes_cached(), 3);
+    assert_eq!(memory.entries_cached(), 3);
+    assert_eq!(memory.listed(), 10);
+    assert!(memory.listing_rows() >= 10);
+    assert_eq!((memory.snapshot_keys(), memory.snapshot_bytes()), (0, 0));
+    assert!(memory.stores() >= 1);
+    // A running snapshot keeps the versions a later commit replaced.
+    db.read(|_| {
+        std::thread::scope(|s| {
+            s.spawn(|| db.content().unpublish(rids[0]).unwrap())
+                .join()
+                .unwrap()
+        });
+        let memory = db.memory();
+        assert!(memory.snapshot_keys() > 0);
+        assert!(memory.snapshot_bytes() > 0);
+        Ok(())
+    })
+    .unwrap();
+    let memory = db.memory();
+    assert_eq!((memory.snapshot_keys(), memory.snapshot_bytes()), (0, 0));
+    assert_eq!(memory.listed(), 9);
+}
+
+#[test]
 fn test_cached_routes_follow_every_change_and_snapshots_keep_theirs() {
     let dir = TempDir::new("route-cache");
     let db = Database::open(&dir.0).unwrap();

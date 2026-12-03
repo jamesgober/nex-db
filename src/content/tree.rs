@@ -36,6 +36,15 @@ impl Tree {
         Self::default()
     }
 
+    /// Entities with a parent now.
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .placed
+            .len()
+    }
+
     /// Drop `rid` as a child.
     pub(crate) fn remove(&self, rid: EntityId) {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);

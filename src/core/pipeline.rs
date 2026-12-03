@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -62,6 +62,12 @@ pub(crate) const ATTEMPTS: usize = 4;
 /// on a new snapshot. Older snapshots are left out of the watermark, so they
 /// hold no memory.
 pub(crate) const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(60);
+
+/// The most the engines together keep for running snapshots (the versions
+/// commits replaced while a snapshot runs): past it, the oldest snapshots
+/// end early, as if past [`MAX_SNAPSHOT_AGE`], so a burst of writes under a
+/// long read cannot grow memory without limit.
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 /// During recovery, engines drop their snapshot versions every this many
 /// records (no snapshot runs before recovery ends).
@@ -115,6 +121,15 @@ pub(crate) struct Core {
     /// Running snapshots: how many at each sequence number, and when the
     /// oldest of them started.
     snapshots: Mutex<BTreeMap<Seq, (usize, Instant)>>,
+    /// Snapshots below this sequence number were ended early to keep the
+    /// kept versions under `max_snapshot_bytes`: their reads fail.
+    ended_below: AtomicU64,
+    /// [`MAX_SNAPSHOT_BYTES`]; lower in tests.
+    max_snapshot_bytes: AtomicUsize,
+    /// Set when the oldest snapshot ends after commits landed during it:
+    /// versions kept only for it can go at the next
+    /// [`reclaim_if_pending`](Self::reclaim_if_pending).
+    reclaim_pending: AtomicBool,
     /// Serializes collection definitions (id choice and name check).
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     defining: Mutex<()>,
@@ -156,6 +171,9 @@ impl Core {
             commit: Mutex::new(CommitState::default()),
             order: Turnstile::new(),
             snapshots: Mutex::new(BTreeMap::new()),
+            ended_below: AtomicU64::new(0),
+            max_snapshot_bytes: AtomicUsize::new(MAX_SNAPSHOT_BYTES),
+            reclaim_pending: AtomicBool::new(false),
             defining: Mutex::new(()),
             checkpointing: Mutex::new(()),
             since_checkpoint: AtomicU64::new(0),
@@ -895,22 +913,56 @@ impl Core {
     /// Without this, the state a commit leaves for its own snapshot stays
     /// until the next commit, and every read until then takes the slower
     /// path of a tracked key.
+    ///
+    /// When the engines then keep more than [`MAX_SNAPSHOT_BYTES`], the
+    /// oldest running snapshots end, one sequence number at a time, until
+    /// they keep less or no snapshot is left.
     fn reclaim_past(&self, engines: &dyn Registry, done: Option<Seq>) {
-        let watermark = {
-            let snapshots = self
-                .snapshots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            snapshots
-                .iter()
-                .find(|(seq, (count, started))| {
-                    let only_done = done == Some(**seq) && *count == 1;
-                    !only_done && started.elapsed() < MAX_SNAPSHOT_AGE
-                })
-                .map(|(seq, _)| *seq)
-                .unwrap_or_else(|| self.order.visible())
-        };
-        engines.each(&mut |engine| engine.reclaim(watermark));
+        loop {
+            let oldest = {
+                let snapshots = self
+                    .snapshots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let ended_below = self.ended_below.load(Ordering::Acquire);
+                snapshots
+                    .range(ended_below..)
+                    .find(|(seq, (count, started))| {
+                        let only_done = done == Some(**seq) && *count == 1;
+                        !only_done && started.elapsed() < MAX_SNAPSHOT_AGE
+                    })
+                    .map(|(seq, _)| *seq)
+            };
+            let watermark = oldest.unwrap_or_else(|| self.order.visible());
+            engines.each(&mut |engine| engine.reclaim(watermark));
+            // A snapshot at the visible commit keeps nothing a commit has
+            // replaced: what is kept then belongs to commits in flight.
+            let Some(oldest) = oldest.filter(|s| *s < self.order.visible()) else {
+                return;
+            };
+            let mut kept = 0;
+            engines.each(&mut |engine| kept += engine.kept_bytes());
+            if kept <= self.max_snapshot_bytes.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = self.ended_below.fetch_max(oldest + 1, Ordering::AcqRel);
+        }
+    }
+
+    /// Lower the cap on versions kept for snapshots.
+    #[cfg(all(test, feature = "content"))]
+    pub(crate) fn set_max_snapshot_bytes(&self, bytes: usize) {
+        self.max_snapshot_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Reclaim if a snapshot that held versions back has ended since the
+    /// last reclaim (see [`SnapshotGuard`]'s drop). Cheap when none has.
+    pub(crate) fn reclaim_if_pending(&self, engines: &dyn Registry) {
+        if self.reclaim_pending.load(Ordering::Relaxed)
+            && self.reclaim_pending.swap(false, Ordering::AcqRel)
+        {
+            self.reclaim(engines);
+        }
     }
 }
 
@@ -1002,10 +1054,12 @@ impl SnapshotGuard<'_> {
         self.seq
     }
 
-    /// True once the snapshot has run past [`MAX_SNAPSHOT_AGE`]: its
-    /// versions may be gone.
+    /// True once the snapshot has run past [`MAX_SNAPSHOT_AGE`], or was
+    /// ended early to keep the kept versions under [`MAX_SNAPSHOT_BYTES`]:
+    /// its versions may be gone.
     pub(crate) fn expired(&self) -> bool {
-        self.started.elapsed() >= MAX_SNAPSHOT_AGE
+        self.seq < self.core.ended_below.load(Ordering::Acquire)
+            || self.started.elapsed() >= MAX_SNAPSHOT_AGE
     }
 }
 
@@ -1020,6 +1074,13 @@ impl Drop for SnapshotGuard<'_> {
             *count -= 1;
             if *count == 0 {
                 let _ = snapshots.remove(&self.seq);
+                // The oldest snapshot ended, and commits landed while it
+                // ran: versions may be kept for it alone. The next read or
+                // commit boundary reclaims them (this guard has no engines).
+                let was_oldest = snapshots.keys().next().is_none_or(|s| *s > self.seq);
+                if was_oldest && self.core.order.visible() > self.seq {
+                    self.core.reclaim_pending.store(true, Ordering::Release);
+                }
             }
         }
     }

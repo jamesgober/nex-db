@@ -65,6 +65,14 @@ impl EntryCache {
         }
     }
 
+    /// Entities cached now (takes each shard's read lock in turn).
+    pub(crate) fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.map.read().unwrap_or_else(PoisonError::into_inner).len())
+            .sum()
+    }
+
     fn shard(&self, rid: EntityId) -> &Shard {
         // Ids end in random bits.
         &self.shards[usize::from(rid.as_bytes()[15]) % SHARDS]

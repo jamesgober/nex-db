@@ -218,6 +218,14 @@ impl SearchIndex {
         Self::default()
     }
 
+    /// Documents (an entity in one locale) and distinct words held now.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        let shelves = self.shelves.read().unwrap_or_else(PoisonError::into_inner);
+        shelves.values().fold((0, 0), |(docs, words), shelf| {
+            (docs + shelf.docs.len(), words + shelf.words.len())
+        })
+    }
+
     /// Place `head` as it now is. `published` reads the body of one of its
     /// published revisions; it is called only for a type with searchable
     /// fields, and only for a locale whose published revision changed

@@ -2210,6 +2210,18 @@ impl Engine for AuthEngine {
         self.versions.prune(watermark);
     }
 
+    fn kept_bytes(&self) -> usize {
+        self.versions.bytes()
+    }
+
+    fn memory(&self, out: &mut crate::observe::Memory) {
+        out.sessions += self.sessions.len();
+        out.snapshot_keys += self.versions.len();
+        out.snapshot_bytes += self.versions.bytes();
+        out.stores += 1;
+        out.store_buffer_bytes += crate::engine::STORE_BUFFERS;
+    }
+
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
         let auth_dir = self.dir.parent().unwrap_or(&self.dir);
         out.file(&self.sessions_file)?;

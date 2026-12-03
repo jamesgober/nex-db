@@ -6,6 +6,31 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-03
+
+A report of what the database holds in memory, a cap on what snapshots keep, and a smaller type index.
+
+### Added
+
+- `Database::memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: routes and entries cached, entities and rows in the listing indexes, unique values, search documents and words, tree children, scheduled changes, sessions, the keys and bytes kept for snapshots, the stores open and the bound on their buffers. Counts are exact; it is for a metrics loop.
+
+### Changed
+
+- The versions kept for running snapshots are capped at 64 MiB together. Past it, the oldest snapshots end early: their next read fails with `Error::SnapshotTooOld`, as after the age limit, and a commit closure on one runs again. Until now only the age limit (60 s) bounded them, so a burst of large writes under a long read kept every replaced version for up to a minute.
+- The type index counts each type's entities on the write that creates an entity, and no longer keeps a set of every entity: 22 bytes per page at 100,000 pages and 35 at 1,000,000 down to none. Heap held by a reopened database (`src/content/measure.rs`): 208 to 185 bytes per page at 100,000, 255 to 220 at 1,000,000.
+
+### Fixed
+
+- When the oldest snapshot ended after commits landed during it, the versions kept for it stayed until the next commit. They are now dropped at the next read or commit.
+
+### Performance
+
+Reads and commits are unchanged within the noise of three interleaved rounds against 0.9.4 (Windows, release build): `content/resolve_exact` 39 to 50 ns against 39 to 62, `content/get_warm` 39 to 49 ns against 38 to 59, `content/list_latest` 0.65 to 0.87 µs against 0.64 to 0.71, `content/read_resolve_get` 182 to 228 ns against 184 to 210. A commit sums the engines' kept bytes only while a snapshot runs behind the visible commit.
+
+### Unchanged
+
+- On-disk formats. The public API only gains `Database::memory` and `Memory`.
+
 ## [0.9.4] - 2026-12-03
 
 Routes read from the store behind a bounded cache: route memory no longer grows with the number of routes.
@@ -357,7 +382,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.4...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/jamesgober/nex-db/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/jamesgober/nex-db/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/jamesgober/nex-db/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/jamesgober/nex-db/compare/v0.9.1...v0.9.2

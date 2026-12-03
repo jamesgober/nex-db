@@ -65,6 +65,26 @@ pub(crate) enum Lookup {
     },
 }
 
+/// Heap a tracked key costs besides its bytes: the key's `Vec`, the chain's
+/// `Vec`, and the hash table slot (estimated).
+const KEY_OVERHEAD: usize = 64;
+/// Heap a kept version costs besides its value: the chain entry and the
+/// value's reference count (estimated).
+const VERSION_OVERHEAD: usize = 40;
+
+fn version_bytes(value: Option<&Arc<[u8]>>) -> usize {
+    VERSION_OVERHEAD + value.map_or(0, |v| v.len())
+}
+
+fn chain_bytes(key: &[u8], chain: &Chain) -> usize {
+    KEY_OVERHEAD
+        + key.len()
+        + chain
+            .iter()
+            .map(|(_, v)| version_bytes(v.as_ref()))
+            .sum::<usize>()
+}
+
 /// Recent versions by key.
 #[derive(Debug, Default)]
 pub(crate) struct Versions {
@@ -72,6 +92,9 @@ pub(crate) struct Versions {
     /// Keys tracked, set under the write lock: zero lets a reader skip the
     /// lock.
     tracked: AtomicUsize,
+    /// Heap the kept versions hold: keys and values plus the estimated
+    /// overheads above. Changed under the write lock.
+    bytes: AtomicUsize,
 }
 
 impl Versions {
@@ -82,30 +105,49 @@ impl Versions {
     /// Record that `key` holds `value` from `seq` on (`None`: removed).
     /// `before` reads the value the store holds now; it is called only when
     /// the key is not tracked yet, and before the store is changed.
+    ///
+    /// Returns true when this is the first write of `seq` to the key and
+    /// the key held no value before it: for a head, a new entity.
     pub(crate) fn record(
         &self,
         key: &[u8],
         seq: Seq,
         value: Option<&[u8]>,
         before: impl FnOnce() -> Result<Option<Vec<u8>>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        let mut added = 0;
         if !keys.contains_key(key) {
-            let old = before()?.map(Arc::from);
+            let old: Option<Arc<[u8]>> = before()?.map(Arc::from);
+            added += KEY_OVERHEAD + key.len() + version_bytes(old.as_ref());
             let _ = keys.insert(key.to_vec(), vec![(0, old)]);
         }
+        let mut absent = false;
+        let mut removed = 0;
         if let Some(chain) = keys.get_mut(key) {
+            let value: Option<Arc<[u8]>> = value.map(Arc::from);
             match chain.last_mut() {
                 // A later commit is recorded already (a replay).
-                Some((last, _)) if *last > seq => return Ok(()),
+                Some((last, _)) if *last > seq => return Ok(false),
                 // A second write to the key in one commit: a snapshot at
                 // `seq` sees the last one, as the store will.
-                Some((last, held)) if *last == seq => *held = value.map(Arc::from),
-                _ => chain.push((seq, value.map(Arc::from))),
+                Some((last, held)) if *last == seq => {
+                    removed += version_bytes(held.as_ref());
+                    added += version_bytes(value.as_ref());
+                    *held = value;
+                }
+                newest => {
+                    absent = newest.is_none_or(|(_, held)| held.is_none());
+                    added += version_bytes(value.as_ref());
+                    chain.push((seq, value));
+                }
             }
         }
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        self.bytes
+            .store((bytes + added).saturating_sub(removed), Ordering::Relaxed);
         self.tracked.store(keys.len(), Ordering::Release);
-        Ok(())
+        Ok(absent)
     }
 
     /// True when any key is tracked; false lets a caller skip building a
@@ -164,7 +206,8 @@ impl Versions {
     /// below it and everything after.
     pub(crate) fn prune(&self, watermark: Seq) {
         let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
-        keys.retain(|_, chain| {
+        let mut bytes = 0;
+        keys.retain(|key, chain| {
             if chain.last().is_some_and(|(seq, _)| *seq <= watermark) {
                 return false;
             }
@@ -173,18 +216,21 @@ impl Versions {
                 .rposition(|(seq, _)| *seq <= watermark)
                 .unwrap_or(0);
             let _ = chain.drain(..keep_from);
+            bytes += chain_bytes(key, chain);
             true
         });
+        self.bytes.store(bytes, Ordering::Relaxed);
         self.tracked.store(keys.len(), Ordering::Release);
     }
 
     /// Keys tracked now.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.keys
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.tracked.load(Ordering::Acquire)
+    }
+
+    /// Heap the kept versions hold, with estimated overheads.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -210,6 +256,34 @@ mod tests {
         assert_eq!(bytes(&versions.at(b"k", 7)), Some(Some(&b"five"[..])));
         assert_eq!(bytes(&versions.at(b"k", 8)), Some(None));
         assert_eq!(versions.at(b"other", 8), None);
+    }
+
+    #[test]
+    fn test_bytes_follow_what_is_kept() {
+        let versions = Versions::new();
+        let recount = |v: &Versions| {
+            let keys = v.keys.read().unwrap();
+            keys.iter().map(|(k, c)| chain_bytes(k, c)).sum::<usize>()
+        };
+        assert!(versions.record(b"k", 2, Some(b"two"), || Ok(None)).unwrap());
+        assert!(!versions.record(b"k", 2, Some(b"2"), || Ok(None)).unwrap());
+        assert!(!versions.record(b"k", 3, None, || Ok(None)).unwrap());
+        assert!(
+            versions
+                .record(b"k", 4, Some(b"four"), || Ok(None))
+                .unwrap()
+        );
+        assert!(
+            !versions
+                .record(b"j", 4, Some(b"x"), || Ok(Some(b"old".to_vec())))
+                .unwrap()
+        );
+        assert_eq!(versions.bytes(), recount(&versions));
+        assert_eq!(versions.len(), 2);
+        versions.prune(3);
+        assert_eq!(versions.bytes(), recount(&versions));
+        versions.prune(4);
+        assert_eq!((versions.len(), versions.bytes()), (0, 0));
     }
 
     #[test]

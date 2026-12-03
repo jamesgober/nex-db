@@ -1,6 +1,14 @@
 //! Commits across engines, uniqueness, conflicts, and the auth operations.
 
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use nex_db::{
     Database, Entity, Error, PasswordCheck, RevokeReason, SessionSpec, SignIn, Standing,
@@ -9,11 +17,16 @@ use nex_db::{
 
 struct TempDir(PathBuf);
 
+/// Tests run in parallel and the clock can read the same on two threads, so
+/// each directory also takes a number of its own.
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
 impl TempDir {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "nex-db-test-{name}-{}-{}",
+            "nex-db-test-{name}-{}-{}-{}",
             std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1583,7 +1596,7 @@ fn test_a_validated_session_names_its_listed_id() {
 /// and never another account's.
 #[test]
 fn test_api_keys_are_listed_per_account() {
-    let dir = TempDir::new("api-keys");
+    let dir = TempDir::new("api-key-list");
     let db = Database::open(&dir.0).unwrap();
     let password = db.auth().hash_password("a long password").unwrap();
     let ann = db

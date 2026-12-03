@@ -15,6 +15,7 @@ A fix for databases that would not open after a kill.
 - A realm or space defined after a checkpoint had truncated the commit log, followed by a stop without a clean close (a kill, a crash, a power cut), left a database that refused to open with `NEX-1007: the commit log (records missing)`. The new collection's engine had saved nothing yet, and recovery took that to mean it had lost commits the log no longer held. Recovery now counts a collection's engine as holding nothing from before the collection was defined: when the definition is still in the log, the log holds everything the engine needs, and the database opens with every acknowledged commit. A database 0.9.0 left in this state opens with 0.9.1 as it is.
 - A stop in the middle of a checkpoint, after some engines had saved their progress and before a new collection's engine had, left a database that refused to open the same way: recovery skipped log records the new engine still needed.
 - When a collection's own files are lost and the log no longer holds its definition, the database still stays closed.
+- Two tests in `tests/commit.rs` could pick the same directory when run in parallel and fail with `Locked`; each test directory now takes a number of its own.
 
 ### Added
 

@@ -193,6 +193,7 @@ impl Registry for Engines {
                     return place(&self.realms, AuthSlot::Remote(remote));
                 }
                 let root = self.root.as_ref().ok_or(Error::KeyUnavailable)?;
+                crash_point!();
                 let dir = self.dir.join("auth").join("realms");
                 fs::create_dir(&dir)?;
                 let dir = dir.join(collection.id.to_string());
@@ -205,6 +206,7 @@ impl Registry for Engines {
                     collection.id,
                     self.max_sessions,
                 )?;
+                crash_point!();
                 engine.adopt(&collection.definition)?;
                 place(&self.realms, AuthSlot::Local(engine))
             }
@@ -213,12 +215,14 @@ impl Registry for Engines {
                 if let Some(engine) = self.space(collection.id) {
                     return engine.adopt(&collection.definition);
                 }
+                crash_point!();
                 let dir = self.dir.join("content").join("spaces");
                 fs::create_dir(&dir)?;
                 let dir = dir.join(collection.id.to_string());
                 fs::create_dir(&dir)?;
                 let engine =
                     ContentEngine::open(&dir.join("store"), collection.id, Arc::clone(&self.wake))?;
+                crash_point!();
                 engine.adopt(&collection.definition)?;
                 place(&self.spaces, engine)
             }

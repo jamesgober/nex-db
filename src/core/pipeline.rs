@@ -41,7 +41,7 @@ use std::{
 };
 
 use super::{
-    catalog::{Catalog, CatalogStaged, Collection, MAX_NAME},
+    catalog::{self, Catalog, CatalogStaged, Collection, MAX_NAME},
     fs::{self, DirLock},
     log::{CommitLog, MAX_RECORD},
     record::{self, Class, Kind, RecordView, RecordWriter, Seq},
@@ -182,6 +182,7 @@ impl Core {
         // checkpoint covers.
         let mut floor = Seq::MAX;
         engines.each(&mut |engine| floor = floor.min(engine.durable_through()));
+        crash_point!();
         self.truncate_held(floor)?;
         {
             let mut state = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
@@ -410,16 +411,21 @@ impl Core {
         let upto = self.visible();
         let mut floor = Seq::MAX;
         let mut failed = None;
-        engines.each(&mut |engine| match engine.checkpoint(upto) {
-            Ok(mark) => floor = floor.min(mark),
-            Err(err) => failed = failed.take().or(Some(err)),
+        engines.each(&mut |engine| {
+            crash_point!();
+            match engine.checkpoint(upto) {
+                Ok(mark) => floor = floor.min(mark),
+                Err(err) => failed = failed.take().or(Some(err)),
+            }
         });
         if let Some(err) = failed {
             return Err(err);
         }
         self.since_checkpoint.store(0, Ordering::Release);
         if truncate {
+            crash_point!();
             self.truncate_held(floor)?;
+            crash_point!();
         }
         Ok(())
     }
@@ -580,6 +586,7 @@ impl Core {
                     .and_then(|()| self.log.sync())
             })
             .map_err(stopped)?;
+        crash_point!();
         self.order
             .complete(seq, || {
                 let mut changes = Vec::new();
@@ -590,7 +597,9 @@ impl Core {
                 self.ship.push(seq, bytes);
                 Ok(())
             })
-            .map_err(stopped)
+            .map_err(stopped)?;
+        crash_point!();
+        Ok(())
     }
 
     /// Make this core a read replica's: from now on every local write is
@@ -736,16 +745,33 @@ impl Core {
 
     /// Replay the log into the engines. Returns the last sequence number
     /// and the latest record time.
+    ///
+    /// A log truncated by a checkpoint starts later than 1: every engine
+    /// must hold everything before its first record. The one exception is
+    /// the engine of a collection defined since that checkpoint, which holds
+    /// nothing from before its definition; the definition must then be in
+    /// the log, ahead of every section of the collection, or replay refuses.
     fn replay(&self, engines: &dyn Registry) -> Result<(Seq, u64)> {
-        // Engines skip what they hold; the catalog file holds every catalog
-        // change it applied, so replay never skips past it.
-        let mut engines_floor = Seq::MAX;
         let mut top = self.catalog.durable_through();
-        engines.each(&mut |engine| {
-            engines_floor = engines_floor.min(engine.durable_through());
-            top = top.max(engine.durable_through());
-        });
-        let floor = engines_floor.min(self.catalog.durable_through());
+        engines.each(&mut |engine| top = top.max(engine.durable_through()));
+        // The mark each collection's engine holds.
+        let marks: Vec<(u32, Seq)> = self
+            .catalog
+            .collections()
+            .iter()
+            .filter_map(|c| {
+                engines
+                    .get(c.engine, c.id)
+                    .map(|engine| (c.id, engine.durable_through()))
+            })
+            .collect();
+        // Set at the first record: records at or below it are skipped. Engines
+        // also skip what they hold themselves; the catalog file holds every
+        // catalog change it applied, so the floor never passes it.
+        let mut floor = 0;
+        let mut first = 0;
+        // Collections whose definition replay must still meet.
+        let mut defined_later: Vec<u32> = Vec::new();
         let mut last: Option<Seq> = None;
         let mut last_ms = 0;
         self.log.replay(|lsn, bytes| {
@@ -753,10 +779,26 @@ impl Core {
             last_ms = last_ms.max(view.time_ms);
             let expected = match last {
                 Some(last) => last + 1,
-                // A log truncated by a checkpoint starts later: every
-                // engine must hold everything before its first record.
-                None if view.seq == 1 || view.seq - 1 <= engines_floor => view.seq,
-                None => return Err(Error::corrupt("the commit log (records missing)", view.seq)),
+                None => {
+                    let held = view.seq.saturating_sub(1);
+                    let mut engines_floor = Seq::MAX;
+                    for &(id, mark) in &marks {
+                        if mark >= held {
+                            engines_floor = engines_floor.min(mark);
+                        } else {
+                            defined_later.push(id);
+                        }
+                    }
+                    floor = if defined_later.is_empty() {
+                        engines_floor.min(self.catalog.durable_through())
+                    } else {
+                        // Skip nothing: a definition still to meet may sit
+                        // below the other engines' marks.
+                        held
+                    };
+                    first = view.seq;
+                    view.seq
+                }
             };
             if view.seq != expected {
                 return Err(Error::corrupt("the commit log sequence", view.seq));
@@ -768,10 +810,24 @@ impl Core {
             if view.seq <= floor {
                 return Ok(());
             }
+            if !defined_later.is_empty() {
+                for section in &view.sections {
+                    if section.engine == EngineId::CATALOG {
+                        for id in catalog::defined_by(view.seq, section)? {
+                            defined_later.retain(|&later| later != id);
+                        }
+                    } else if defined_later.contains(&section.collection) {
+                        return Err(Error::corrupt("the commit log (records missing)", first));
+                    }
+                }
+            }
             // Changes replayed at open are not fed: a feed starts after
             // the last recovered commit.
             self.apply_record(engines, &view, &mut Vec::new())
         })?;
+        if !defined_later.is_empty() {
+            return Err(Error::corrupt("the commit log (records missing)", first));
+        }
         let last = last.unwrap_or(0);
         // An engine holding a commit the log does not have means the log
         // lost records: refuse to open rather than serve a mix.

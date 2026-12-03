@@ -151,6 +151,35 @@ impl Catalog {
     }
 }
 
+/// The ids of the collections a catalog section at `seq` defines.
+///
+/// # Errors
+///
+/// [`Error::Corrupt`] when the section does not decode.
+pub(crate) fn defined_by(seq: Seq, section: &Section<'_>) -> Result<Vec<u32>> {
+    if section.format != FORMAT || section.flags != 0 {
+        return Err(Error::corrupt("a catalog section format", seq));
+    }
+    let mut ids = Vec::new();
+    let mut r = Reader::new(section.body, "a catalog section", seq);
+    while !r.is_empty() {
+        match r.u8()? {
+            OP_DEFINE => {
+                ids.push(r.u32()?);
+                let _engine = r.u16()?;
+                let _name = r.str16()?;
+                let _definition = r.bytes32()?;
+            }
+            OP_REDEFINE => {
+                let _id = r.u32()?;
+                let _definition = r.bytes32()?;
+            }
+            _ => return Err(Error::corrupt("a catalog operation", seq)),
+        }
+    }
+    Ok(ids)
+}
+
 impl CatalogStaged {
     /// Work that defines `collections`.
     pub(crate) fn define(collections: Vec<Collection>) -> CatalogStaged {
@@ -234,6 +263,7 @@ impl Engine for Catalog {
             }
         }
         let bytes = encode_checkpoint(seq, &next)?;
+        crash_point!();
         fs::write_atomic(&self.path, &bytes)?;
         state.collections = next;
         state.through = seq;
@@ -371,6 +401,14 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
 #[cfg(any(fuzzing, test))]
 pub(crate) fn fuzz(data: &[u8]) {
     let _ = decode_checkpoint(data);
+    let section = Section {
+        engine: EngineId::CATALOG,
+        collection: 0,
+        format: FORMAT,
+        flags: 0,
+        body: data,
+    };
+    let _ = defined_by(1, &section);
 }
 
 #[cfg(test)]
@@ -444,6 +482,24 @@ mod tests {
         let notes = catalog.named("notes").unwrap();
         assert_eq!((notes.id, &*notes.definition), (7, &b"def"[..]));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_defined_by_lists_definitions_not_redefinitions() {
+        let mut body = bootstrap_body();
+        CatalogStaged::redefine(1, b"policy".to_vec())
+            .encode(2, &mut body)
+            .unwrap();
+        assert_eq!(defined_by(1, &section(&body)).unwrap(), vec![1, 2]);
+        let cut = &body[..body.len() - 1];
+        assert!(matches!(
+            defined_by(1, &section(cut)),
+            Err(Error::Corrupt { .. })
+        ));
+        assert!(matches!(
+            defined_by(1, &section(&[9])),
+            Err(Error::Corrupt { .. })
+        ));
     }
 
     #[test]

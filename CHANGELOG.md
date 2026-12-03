@@ -6,6 +6,24 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-03
+
+A fix for databases that would not open after a kill.
+
+### Fixed
+
+- A realm or space defined after a checkpoint had truncated the commit log, followed by a stop without a clean close (a kill, a crash, a power cut), left a database that refused to open with `NEX-1007: the commit log (records missing)`. The new collection's engine had saved nothing yet, and recovery took that to mean it had lost commits the log no longer held. Recovery now counts a collection's engine as holding nothing from before the collection was defined: when the definition is still in the log, the log holds everything the engine needs, and the database opens with every acknowledged commit. A database 0.9.0 left in this state opens with 0.9.1 as it is.
+- A stop in the middle of a checkpoint, after some engines had saved their progress and before a new collection's engine had, left a database that refused to open the same way: recovery skipped log records the new engine still needed.
+- When a collection's own files are lost and the log no longer holds its definition, the database still stays closed.
+
+### Added
+
+- Crash tests (`tests/crash.rs`). Built with `RUSTFLAGS="--cfg outage"`, the library has crash points (failpoints of the `outage` crate) in the commit path, collection definitions, checkpoints, and log truncation. The test stops a child process at each one in turn, reopens the database, kills it again, and checks that it opens and holds every acknowledged commit. CI runs it on Linux, macOS, and Windows. A normal build has no crash points and no `outage` dependency.
+
+### Unchanged
+
+- On-disk formats.
+
 ## [0.9.0] - 2026-11-20
 
 Two-step sign-in without a C compiler, and tighter account checks in the auth engine.
@@ -262,7 +280,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/jamesgober/nex-db/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/nex-db/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/jamesgober/nex-db/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jamesgober/nex-db/compare/v0.7.0...v0.8.0

@@ -8,6 +8,8 @@ use std::{env, process::Command};
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nex_file_lock)");
     println!("cargo::rustc-check-cfg=cfg(nex_loom)");
+    // Set by the memory measurement: `src/content/measure.rs`.
+    println!("cargo::rustc-check-cfg=cfg(nex_measure)");
     // Set by the crash tests: builds the crash points (`outage` failpoints).
     println!("cargo::rustc-check-cfg=cfg(outage)");
     // Set by `cargo fuzz`: builds the hidden decoder entry points.

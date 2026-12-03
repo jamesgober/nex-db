@@ -287,13 +287,57 @@ type Row = (u32, u8, u64, [u8; 16]);
 /// A group of rows: site, type, and filter (none for every entity).
 type Group = (String, String, Option<Filter>);
 
+/// An entity's rows, without its id (the map's key holds it): one group in
+/// both orders, the case of almost every entity, in the map's slot; any
+/// other set in one boxed list. Cost: a slot of 32 bytes instead of 24,
+/// against a vector of whole rows (64 bytes for the common two).
+#[derive(Debug)]
+enum Placed {
+    Two {
+        group: u32,
+        latest: u64,
+        updated: u64,
+    },
+    Rows(Box<[(u32, u8, u64)]>),
+}
+
+impl Placed {
+    fn new(rows: &[Row]) -> Self {
+        match rows {
+            [(g, ORDER_LATEST, latest, _), (u, ORDER_UPDATED, updated, _)] if g == u => {
+                Placed::Two {
+                    group: *g,
+                    latest: *latest,
+                    updated: *updated,
+                }
+            }
+            _ => Placed::Rows(rows.iter().map(|&(g, o, inv, _)| (g, o, inv)).collect()),
+        }
+    }
+
+    /// The rows again, with `rid`.
+    fn rows(&self, rid: [u8; 16]) -> Vec<Row> {
+        match self {
+            Placed::Two {
+                group,
+                latest,
+                updated,
+            } => vec![
+                (*group, ORDER_LATEST, *latest, rid),
+                (*group, ORDER_UPDATED, *updated, rid),
+            ],
+            Placed::Rows(rows) => rows.iter().map(|&(g, o, inv)| (g, o, inv, rid)).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     rows: BTreeSet<Row>,
     /// The group number of each (site, type, filter).
     groups: HashMap<Group, u32>,
     /// Each listed entity's rows, to remove them when it changes.
-    placed: HashMap<EntityId, Vec<Row>>,
+    placed: HashMap<EntityId, Placed>,
     /// The listed entities that are sticky.
     sticky: HashSet<[u8; 16]>,
 }
@@ -319,8 +363,8 @@ impl ListIndex {
     /// Drop `rid` from every listing.
     pub(crate) fn remove(&self, rid: EntityId) {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(rows) = inner.placed.remove(&rid) {
-            for row in rows {
+        if let Some(placed) = inner.placed.remove(&rid) {
+            for row in placed.rows(*rid.as_bytes()) {
                 let _ = inner.rows.remove(&row);
             }
         }
@@ -375,7 +419,7 @@ impl ListIndex {
         for row in &rows {
             let _ = inner.rows.insert(*row);
         }
-        let _ = inner.placed.insert(head.rid, rows);
+        let _ = inner.placed.insert(head.rid, Placed::new(&rows));
     }
 
     /// Up to `listing.limit` entity ids after `after`, and the place of the
@@ -488,6 +532,34 @@ mod tests {
         gone.variants[0].published = None;
         index.update(&gone);
         assert_eq!(n(ids(&Listing::latest("post"))), [3, 1]);
+    }
+
+    /// Rows kept without the id, inline or boxed, come back whole: every
+    /// row an update or a removal must take out is taken out.
+    #[test]
+    fn test_every_row_leaves_with_its_entity() {
+        let index = ListIndex::new();
+        let plain = head(1, 10, 20);
+        let mut busy = head(2, 30, 40);
+        busy.authors = vec![AccountId::from_bytes([9; 16])];
+        busy.sticky = true;
+        index.update(&plain);
+        index.update(&busy);
+        {
+            let inner = index.inner.read().unwrap();
+            assert!(matches!(inner.placed[&plain.rid], Placed::Two { .. }));
+            assert!(matches!(inner.placed[&busy.rid], Placed::Rows(_)));
+            // Two rows for the plain one; two orders in two groups, and
+            // the sticky copies, for the other.
+            assert_eq!(inner.rows.len(), 2 + 8);
+        }
+        busy.sticky = false;
+        index.update(&busy);
+        assert_eq!(index.inner.read().unwrap().rows.len(), 2 + 4);
+        index.remove(busy.rid);
+        index.remove(plain.rid);
+        let inner = index.inner.read().unwrap();
+        assert!(inner.rows.is_empty() && inner.placed.is_empty() && inner.sticky.is_empty());
     }
 
     #[test]

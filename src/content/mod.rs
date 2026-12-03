@@ -14,6 +14,8 @@ mod cache;
 pub(crate) mod entity;
 pub(crate) mod lists;
 pub(crate) mod locale;
+#[cfg(all(test, nex_measure))]
+mod measure;
 mod routes;
 pub(crate) mod schedule;
 pub(crate) mod search;

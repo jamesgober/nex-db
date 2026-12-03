@@ -14,17 +14,71 @@ use std::{
 use super::entity::RouteEntry;
 use crate::core::record::Seq;
 
-/// Versions of one path's route, oldest first: from each seq, the route
-/// (or none, after a removal).
-type Versions = Vec<(Seq, Option<RouteEntry>)>;
+/// One version of a path's route: from `seq` on, the route (or none, after
+/// a removal).
+type Version = (Seq, Option<RouteEntry>);
+
+/// The versions of one path's route, oldest first. Almost every path has
+/// one, kept in the map's own slot; a second (while a snapshot or a commit
+/// not yet visible still needs the first) moves them to a vector, and a
+/// prune that leaves one moves it back. Cost: a slot of 80 bytes instead of
+/// 24, against a vector that reserved room for four versions (288 bytes)
+/// and a pointer to follow on every read.
+#[derive(Debug)]
+enum Versions {
+    One(Version),
+    Many(Vec<Version>),
+}
+
+impl Versions {
+    fn as_slice(&self) -> &[Version] {
+        match self {
+            Versions::One(version) => std::slice::from_ref(version),
+            Versions::Many(versions) => versions,
+        }
+    }
+
+    /// Set the route from `since` on. A version at the same seq (one commit
+    /// setting a path twice) is replaced.
+    fn set(&mut self, since: Seq, entry: Option<RouteEntry>) {
+        match self {
+            Versions::One(version) if version.0 == since => version.1 = entry,
+            Versions::One(version) => {
+                let mut versions = vec![*version, (since, entry)];
+                versions.sort_by_key(|(s, _)| *s);
+                *self = Versions::Many(versions);
+            }
+            Versions::Many(versions) => {
+                versions.retain(|(s, _)| *s != since);
+                versions.push((since, entry));
+                versions.sort_by_key(|(s, _)| *s);
+            }
+        }
+    }
+
+    /// Drop what no snapshot at or after `watermark` reads: the versions
+    /// older than the newest one at or below it. False when nothing is left
+    /// worth keeping (a removal every snapshot sees).
+    fn prune(&mut self, watermark: Seq) -> bool {
+        if let Versions::Many(versions) = self {
+            if let Some(keep) = versions.iter().rposition(|(s, _)| *s <= watermark) {
+                let _ = versions.drain(..keep);
+            }
+            if let [only] = versions.as_slice() {
+                *self = Versions::One(*only);
+            }
+        }
+        !matches!(self, Versions::One((s, None)) if *s <= watermark)
+    }
+}
 
 /// A site's routes by path.
-type Paths = HashMap<String, Versions>;
+type Paths = HashMap<Box<str>, Versions>;
 
 /// Routes by site, then by path.
 #[derive(Debug, Default)]
 pub(crate) struct RouteTable {
-    sites: RwLock<HashMap<String, Paths>>,
+    sites: RwLock<HashMap<Box<str>, Paths>>,
 }
 
 impl RouteTable {
@@ -60,7 +114,13 @@ impl RouteTable {
         sites
             .get(site)
             .and_then(|paths| paths.get(path))
-            .and_then(|versions| versions.iter().rev().find(|(since, _)| *since <= at))
+            .and_then(|versions| {
+                versions
+                    .as_slice()
+                    .iter()
+                    .rev()
+                    .find(|(since, _)| *since <= at)
+            })
             .and_then(|(_, entry)| *entry)
     }
 
@@ -68,13 +128,16 @@ impl RouteTable {
     /// `since` on.
     pub(crate) fn set(&self, site: &str, path: &str, since: Seq, entry: Option<RouteEntry>) {
         let mut sites = self.sites.write().unwrap_or_else(PoisonError::into_inner);
-        let paths = sites.entry(site.to_owned()).or_default();
-        let versions = paths.entry(path.to_owned()).or_default();
-        // A version at the same seq (one commit setting a path twice) is
-        // replaced.
-        versions.retain(|(s, _)| *s != since);
-        versions.push((since, entry));
-        versions.sort_by_key(|(s, _)| *s);
+        let paths = match sites.get_mut(site) {
+            Some(paths) => paths,
+            None => sites.entry(Box::from(site)).or_default(),
+        };
+        match paths.get_mut(path) {
+            Some(versions) => versions.set(since, entry),
+            None => {
+                let _ = paths.insert(Box::from(path), Versions::One((since, entry)));
+            }
+        }
     }
 
     /// Drop versions no snapshot at or after `watermark` can read: for each
@@ -83,12 +146,7 @@ impl RouteTable {
     pub(crate) fn prune(&self, watermark: Seq) {
         let mut sites = self.sites.write().unwrap_or_else(PoisonError::into_inner);
         for paths in sites.values_mut() {
-            paths.retain(|_, versions| {
-                if let Some(keep) = versions.iter().rposition(|(s, _)| *s <= watermark) {
-                    let _ = versions.drain(..keep);
-                }
-                !(versions.len() == 1 && versions[0].1.is_none() && versions[0].0 <= watermark)
-            });
+            paths.retain(|_, versions| versions.prune(watermark));
         }
         sites.retain(|_, paths| !paths.is_empty());
     }
@@ -136,6 +194,33 @@ mod tests {
         table.set("s", "/b", 4, Some(entry(2)));
         assert_eq!(table.get_visible("s", "/b", || 3), None);
         assert_eq!(table.get_visible("s", "/b", || 4), Some(entry(2)));
+    }
+
+    /// A path keeps one version in its slot, more while snapshots need
+    /// them, and goes back to one when pruned.
+    #[test]
+    fn test_a_path_holds_one_version_inline_and_more_only_while_needed() {
+        let table = RouteTable::new();
+        table.set("s", "/a", 2, Some(entry(1)));
+        table.set("s", "/a", 2, Some(entry(2)));
+        let one =
+            |table: &RouteTable| matches!(table.sites.read().unwrap()["s"]["/a"], Versions::One(_));
+        assert!(one(&table));
+        assert_eq!(table.get("s", "/a"), Some(entry(2)));
+        table.set("s", "/a", 5, Some(entry(3)));
+        assert!(!one(&table));
+        assert_eq!(table.get_at("s", "/a", 4), Some(entry(2)));
+        assert_eq!(table.get_at("s", "/a", 5), Some(entry(3)));
+        table.prune(4);
+        assert!(!one(&table));
+        table.prune(5);
+        assert!(one(&table));
+        assert_eq!(table.get_at("s", "/a", 4), None);
+        assert_eq!(table.get("s", "/a"), Some(entry(3)));
+        // A removal every snapshot sees leaves nothing behind.
+        table.set("s", "/a", 7, None);
+        table.prune(7);
+        assert!(table.sites.read().unwrap().is_empty());
     }
 
     #[test]

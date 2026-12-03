@@ -6,6 +6,24 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-03
+
+Less memory per content entity.
+
+### Changed
+
+- The route index keeps a path's one route in the map's own slot, and a list of versions only while a running snapshot or a commit not yet visible still needs an older one. It kept a list for every path, with room reserved for four versions.
+- The listing index keeps each entity's rows without the entity's id, and the common case (one group, both orders) in the map's own slot.
+- Heap held by a database opened on published pages with routes (`src/content/measure.rs`): 635 to 335 bytes per page at 100,000 pages, 722 to 454 at 1,000,000. Route index 363 to 127 and 402 to 198; listing index 244 to 180 and 277 to 213.
+
+### Added
+
+- `src/content/measure.rs`: heap held per entity by each content index and by a reopened database, built only with `RUSTFLAGS="--cfg nex_measure"` (it installs a counting allocator for the test binary).
+
+### Unchanged
+
+- On-disk formats and the public API.
+
 ## [0.9.2] - 2026-12-03
 
 A fix for readers that could see a commit half applied.
@@ -300,7 +318,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/jamesgober/nex-db/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/jamesgober/nex-db/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/nex-db/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/nex-db/compare/v0.8.1...v0.9.0

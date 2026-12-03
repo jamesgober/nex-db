@@ -2,7 +2,7 @@
 
 > One milestone at a time, each ending with something that runs. Work only on the current milestone. Requirements (FR, NFR) are in [`PLAN.md`](./PLAN.md).
 
-**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.2 are released (GitHub pre-releases).**
+**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.3 are released (GitHub pre-releases).**
 
 ---
 
@@ -140,6 +140,7 @@ What a first production deploy on a shared host needs.
 - Released 2026-11-20 as 0.9.0.
 - [x] 0.9.1: a collection defined after log truncation, then a kill, no longer leaves a database that refuses to open; crash points and a crash-point sweep in CI (D-138).
 - [x] 0.9.2: a snapshot from before a commit that deletes an entity reads that entity whole, and a plain `resolve` reads the visible commit (D-139).
+- [x] 0.9.3: less heap per content entity: one route version in the map slot, listing rows without the id (D-140).
 
 ## 0.10.0 Beta
 

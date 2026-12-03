@@ -39,7 +39,24 @@ impl RouteTable {
 
     /// The route at `path` on `site` as a snapshot at `at` sees it.
     pub(crate) fn get_at(&self, site: &str, path: &str, at: Seq) -> Option<RouteEntry> {
+        self.get_visible(site, path, || at)
+    }
+
+    /// The route at `path` on `site` as of the last visible commit, which
+    /// `visible` reads. A commit's routes are set before it is visible, so
+    /// the newest version can belong to a commit readers must not see yet.
+    /// `visible` is read under the table's lock: a prune, which drops the
+    /// versions older than a watermark at or below the visible commit,
+    /// then cannot run between that read and this lookup. Allocates
+    /// nothing.
+    pub(crate) fn get_visible(
+        &self,
+        site: &str,
+        path: &str,
+        visible: impl FnOnce() -> Seq,
+    ) -> Option<RouteEntry> {
         let sites = self.sites.read().unwrap_or_else(PoisonError::into_inner);
+        let at = visible();
         sites
             .get(site)
             .and_then(|paths| paths.get(path))
@@ -105,6 +122,20 @@ mod tests {
         assert_eq!(table.get_at("example.com", "/a", 4), Some(entry(1)));
         assert_eq!(table.get("example.com", "/b"), None);
         assert_eq!(table.get("other.com", "/a"), None);
+    }
+
+    /// A commit's routes are set before it is visible: a plain read sees
+    /// the version of the last visible commit, not the newest.
+    #[test]
+    fn test_a_plain_read_sees_the_visible_commit_not_the_newest() {
+        let table = RouteTable::new();
+        table.set("s", "/a", 2, Some(entry(1)));
+        table.set("s", "/a", 3, None);
+        assert_eq!(table.get_visible("s", "/a", || 2), Some(entry(1)));
+        assert_eq!(table.get_visible("s", "/a", || 3), None);
+        table.set("s", "/b", 4, Some(entry(2)));
+        assert_eq!(table.get_visible("s", "/b", || 3), None);
+        assert_eq!(table.get_visible("s", "/b", || 4), Some(entry(2)));
     }
 
     #[test]

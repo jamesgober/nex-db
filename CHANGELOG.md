@@ -6,6 +6,24 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-03
+
+A fix for readers that could see a commit half applied.
+
+### Fixed
+
+- A commit that deletes an entity and creates another at the same path could be seen half applied: a read inside `Database::read`, at a snapshot from before the commit, resolved the path to the old entity and then found no entity behind it. A delete removed the entity's revisions from the store at once, while the snapshot still read the entity's old head. The deleted revisions are now kept for running snapshots as the old head is, so a snapshot sees the state before the commit whole.
+- `Content::resolve` outside a snapshot could return a route of a commit that was applied and not yet visible. It now reads the route of the last visible commit, as `Content::get` reads the entity.
+
+### Added
+
+- `tests/visibility.rs`: one writer replaces the entity at a path in one commit while four readers resolve the path and read the entity inside `Database::read`; a route must never point at an entity the same read cannot find. Before the fix about 10,000 of 6 to 9 million reads in each run did (Windows, release build).
+- Benchmarks `content/read_resolve_get` and `content/replace_at_path`.
+
+### Unchanged
+
+- On-disk formats.
+
 ## [0.9.1] - 2026-12-03
 
 A fix for databases that would not open after a kill.
@@ -282,7 +300,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/jamesgober/nex-db/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/nex-db/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/nex-db/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/jamesgober/nex-db/compare/v0.8.0...v0.8.1

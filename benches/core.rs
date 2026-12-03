@@ -204,6 +204,7 @@ fn content(c: &mut Criterion) {
                 .unwrap()
         });
     });
+    let route_entity = route.entity();
     c.bench_function("content/get_warm", |b| {
         b.iter(|| db.content().get(black_box(route.entity())).unwrap());
     });
@@ -232,6 +233,44 @@ fn content(c: &mut Criterion) {
         b.iter(|| {
             i = (i + 7_919) % many.len();
             db.content().get(black_box(many[i])).unwrap()
+        });
+    });
+    // A route and its entity read together at one snapshot.
+    c.bench_function("content/read_resolve_get", |b| {
+        b.iter(|| {
+            db.read(|r| {
+                let route = r
+                    .content()
+                    .resolve(nex_db::DEFAULT_SITE, black_box("/p/500"))?;
+                r.content().get(route.map_or(route_entity, |r| r.entity()))
+            })
+            .unwrap()
+        });
+    });
+    // Replace the entity at a path in one commit: delete the old one,
+    // create and publish a new one there.
+    let mut current = db
+        .commit(|tx| {
+            let rid = tx
+                .content()
+                .create(Entity::new("page").field("title", "0").path("/replaced"))?;
+            let _ = tx.content().publish(rid)?;
+            Ok(rid)
+        })
+        .unwrap();
+    c.bench_function("content/replace_at_path", |b| {
+        b.iter(|| {
+            let old = current;
+            current = db
+                .commit(|tx| {
+                    let mut content = tx.content();
+                    content.delete(old)?;
+                    let rid = content
+                        .create(Entity::new("page").field("title", "n").path("/replaced"))?;
+                    let _ = content.publish(rid)?;
+                    Ok(rid)
+                })
+                .unwrap();
         });
     });
     let query = nex_db::Search::new("river garden");

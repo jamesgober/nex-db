@@ -6,6 +6,45 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-03
+
+Routes read from the store behind a bounded cache: route memory no longer grows with the number of routes.
+
+### Changed
+
+- Routes are no longer all held in memory. Each space keeps up to 65,536 decoded routes in a cache; other paths, and paths that do not exist, are read from the content store, where every route was already kept. The cache keeps the routes read again since it last made room, so a client walking unknown or rarely used paths does not push out the routes in use.
+- Heap held by a database opened on published pages with routes (`src/content/measure.rs`): 335 to 208 bytes per page at 100,000 pages, 454 to 255 at 1,000,000. After every path is resolved once, the route cache and the store's block cache hold about 11 to 13 MB more, the same at both sizes.
+- Opening a database no longer reads every route. Entities stored by 0.1 to 0.3 have no route records: their routes are written as records at the first open.
+- `Content::resolve` can now return `Error::Storage` or `Error::Corrupt` from a store read.
+
+### Fixed
+
+- After a commit, the versions it left for running snapshots stayed until the next commit, because the committing transaction's own snapshot still counted. Every read until then took the slower path for tracked keys. They are now dropped when the commit is visible, unless another snapshot needs them.
+
+### Performance
+
+Read latency, Windows, release build, three interleaved rounds of the 0.9.3 build and this one (medians):
+
+| benchmark | 0.9.3 | 0.9.4 |
+|---|---|---|
+| `content/resolve_exact` (route in the cache) | 45 to 61 ns | 45 to 50 ns |
+| `content/resolve_rotating_100k` (100,000 paths in turn, more than the cache holds) | 0.16 to 0.35 µs | 5.0 to 6.2 µs |
+| `content/resolve_missing` | 38 to 44 ns | 375 to 488 ns |
+| `content/get_warm` | 63 to 88 ns | 42 to 48 ns |
+| `content/list_latest` | 0.84 to 1.10 µs | 0.64 to 0.84 µs |
+| `content/read_resolve_get` | 205 to 220 ns | 192 to 215 ns |
+
+A route not in the cache costs one store read: about 5 µs when its block is not in the store's block cache (8 MiB), under 0.5 µs when it is.
+
+### Added
+
+- Benchmarks `content/resolve_rotating_100k` and `content/resolve_missing`.
+- Tests: plain `resolve` never returns a route before its commit is visible (`tests/visibility.rs`); cached routes follow every change while snapshots keep theirs and survive a reopen (`tests/content.rs`).
+
+### Unchanged
+
+- On-disk formats and the public API.
+
 ## [0.9.3] - 2026-12-03
 
 Less memory per content entity.
@@ -318,7 +357,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/jamesgober/nex-db/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/jamesgober/nex-db/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/jamesgober/nex-db/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/nex-db/compare/v0.9.0...v0.9.1

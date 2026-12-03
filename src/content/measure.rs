@@ -1,4 +1,5 @@
-//! Heap held per entity, by index: a measurement, not a test.
+//! Heap held per entity, by index: a measurement, not a test. Routes are
+//! not among them: the store holds them, and memory holds a bounded cache.
 //!
 //! ```text
 //! RUSTFLAGS="--cfg nex_measure" cargo test --release --lib measure -- --nocapture --test-threads=1
@@ -65,22 +66,6 @@ fn measure_memory_by_index() {
     let n = n();
     let heads = heads(n);
     let start = live();
-    let routes = routes::RouteTable::new();
-    for (i, head) in heads.iter().enumerate() {
-        let path = head
-            .base()
-            .published
-            .as_ref()
-            .and_then(|p| p.path.as_deref());
-        routes.set(
-            &head.site,
-            path.unwrap(),
-            i as u64 + 1,
-            Some(page(head, Locale::EN, 1)),
-        );
-    }
-    report("route table", live() - start, n);
-    let start = live();
     let lists = lists::ListIndex::new();
     for head in &heads {
         lists.update(head);
@@ -95,7 +80,7 @@ fn measure_memory_by_index() {
             .unwrap();
     }
     report("type index", live() - start, n);
-    drop((routes, lists, index));
+    drop((lists, index));
 }
 
 #[test]
@@ -129,6 +114,23 @@ fn measure_memory_of_a_reopened_database() {
     let start = live();
     let db = crate::Database::open(&full).unwrap();
     report("reopened database", live() - start - none, n);
+    // Every path resolved once: the route cache full, the store's block
+    // cache warm. Bounded, whatever `n` is.
+    for i in 0..n {
+        let path = format!("/page/{i}");
+        assert!(
+            db.content()
+                .resolve(crate::DEFAULT_SITE, &path)
+                .unwrap()
+                .is_some()
+        );
+    }
+    let held = live() - start - none;
+    report("after resolving every path", held, n);
+    println!(
+        "memory after resolving every path: {} KiB in all",
+        held / 1024
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&base);
 }

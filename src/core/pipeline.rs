@@ -270,7 +270,7 @@ impl Core {
         if snapshot.expired() {
             return Err(Attempt::Conflict);
         }
-        self.write(engines, Kind::Commit, snapshot.seq(), &parts, staged)
+        self.write(engines, Kind::Commit, snapshot, &parts, staged)
             .map(Some)
     }
 
@@ -460,7 +460,7 @@ impl Core {
         snapshot: Seq,
         staged: &[&dyn Staged],
     ) -> Result<()> {
-        match self.write(engines, kind, snapshot, staged, &[]) {
+        match self.write(engines, kind, Snapshot::Unregistered(snapshot), staged, &[]) {
             Ok(_) => Ok(()),
             Err(Attempt::Failed(err)) => Err(err),
             Err(Attempt::Conflict) => Err(Error::Conflict),
@@ -469,21 +469,24 @@ impl Core {
 
     /// The commit pipeline (see the module documentation): sequence and
     /// append under the lock, sync outside it, apply and publish in turn.
-    fn write(
+    fn write<'s>(
         &self,
         engines: &dyn Registry,
         kind: Kind,
-        snapshot: Seq,
+        snapshot: impl Into<Snapshot<'s>>,
         staged: &[&dyn Staged],
         readers: &[&dyn Staged],
     ) -> std::result::Result<Seq, Attempt> {
-        let (seq, bytes) = self.sequence(engines, kind, snapshot, staged, readers)?;
+        let snapshot = snapshot.into();
+        let (seq, bytes) = self.sequence(engines, kind, snapshot.seq(), staged, readers)?;
         let result = self.complete(engines, seq, &bytes);
         let mut state = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
         state.in_flight -= 1;
         drop(state);
         if result.is_ok() {
-            self.reclaim(engines);
+            // The transaction is done reading: its own snapshot does not
+            // hold back the watermark.
+            self.reclaim_past(engines, snapshot.registered());
             self.maybe_checkpoint(engines);
         }
         result.map(|()| seq).map_err(Attempt::Failed)
@@ -884,6 +887,15 @@ impl Core {
     /// Let engines drop state kept for snapshots older than the oldest
     /// running one.
     fn reclaim(&self, engines: &dyn Registry) {
+        self.reclaim_past(engines, None);
+    }
+
+    /// As [`reclaim`](Self::reclaim), counting the registered snapshot
+    /// `done` (a transaction that has committed and reads no more) as ended.
+    /// Without this, the state a commit leaves for its own snapshot stays
+    /// until the next commit, and every read until then takes the slower
+    /// path of a tracked key.
+    fn reclaim_past(&self, engines: &dyn Registry, done: Option<Seq>) {
         let watermark = {
             let snapshots = self
                 .snapshots
@@ -891,7 +903,10 @@ impl Core {
                 .unwrap_or_else(PoisonError::into_inner);
             snapshots
                 .iter()
-                .find(|(_, (_, started))| started.elapsed() < MAX_SNAPSHOT_AGE)
+                .find(|(seq, (count, started))| {
+                    let only_done = done == Some(**seq) && *count == 1;
+                    !only_done && started.elapsed() < MAX_SNAPSHOT_AGE
+                })
                 .map(|(seq, _)| *seq)
                 .unwrap_or_else(|| self.order.visible())
         };
@@ -939,6 +954,36 @@ impl Frozen<'_> {
     /// Each record of the log, in order.
     pub(crate) fn records(&self, f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         self.core.log.replay(f)
+    }
+}
+
+/// The snapshot a write was staged at: a registered transaction snapshot,
+/// or a sequence number no snapshot holds (catalog writes).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Snapshot<'s> {
+    Registered(&'s SnapshotGuard<'s>),
+    Unregistered(Seq),
+}
+
+impl Snapshot<'_> {
+    fn seq(self) -> Seq {
+        match self {
+            Snapshot::Registered(guard) => guard.seq,
+            Snapshot::Unregistered(seq) => seq,
+        }
+    }
+
+    fn registered(self) -> Option<Seq> {
+        match self {
+            Snapshot::Registered(guard) => Some(guard.seq),
+            Snapshot::Unregistered(_) => None,
+        }
+    }
+}
+
+impl<'s> From<&'s SnapshotGuard<'s>> for Snapshot<'s> {
+    fn from(guard: &'s SnapshotGuard<'s>) -> Self {
+        Snapshot::Registered(guard)
     }
 }
 

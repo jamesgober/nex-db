@@ -6,6 +6,15 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-04
+
+The stores' write buffers hold their keys and values in large chunks (lsm-db 1.8).
+
+### Changed
+
+- Requires lsm-db 1.8. Each store's write buffer copies keys and values into chunks of 4 KiB growing to 256 KiB instead of two allocations per record, orders them with a B+ tree held in three vectors, and frees it all at each flush. In lsm-db's benchmarks puts into the buffer take about half the time and reads it answers about two thirds; on Linux a write loop through thousands of flushes held 3 MB less resident memory on glibc and 1.2 MB less on musl, and neither version grew over the run.
+- `Memory::store_write_buffer_bytes` counts the chunks, 40 to 50 bytes per record, and room the buffers have allocated but not yet filled.
+
 ## [0.9.7] - 2026-12-04
 
 `Memory` reports what the stores hold now, and the change feed holds at most 4 MiB.
@@ -430,7 +439,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.7...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.8...HEAD
+[0.9.8]: https://github.com/jamesgober/nex-db/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/jamesgober/nex-db/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/jamesgober/nex-db/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/jamesgober/nex-db/compare/v0.9.4...v0.9.5

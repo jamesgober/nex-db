@@ -172,9 +172,11 @@ impl Memory {
             + self.store_compaction_bytes
     }
 
-    /// The heap the stores' write buffers hold: their key and value bytes
-    /// and about 100 bytes per record. Each falls to zero when its store
-    /// flushes, at 4 MiB of key and value bytes.
+    /// The heap the stores' write buffers hold: the chunks their keys and
+    /// values are copied into (4 KiB growing to 256 KiB; a key or value of
+    /// 32 KiB or more has an allocation of its own), 40 to 50 bytes per
+    /// record, and room allocated but not yet filled. Each falls to zero when
+    /// its store flushes, at 4 MiB of key and value bytes.
     #[must_use]
     pub const fn store_write_buffer_bytes(&self) -> usize {
         self.store_write_buffer_bytes

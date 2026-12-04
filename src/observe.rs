@@ -25,6 +25,129 @@ pub enum Health {
     },
 }
 
+/// What a database holds in memory, by structure: from
+/// [`Database::memory`](crate::Database::memory), summed over every realm and
+/// space this process hosts (an auth engine in a separate process is not
+/// counted).
+///
+/// Counts are exact. Bounded structures say their bound; the others grow
+/// with the data. Measured on published pages with short paths, a listed
+/// entity holds about 180 to 215 bytes of listing index with its rows
+/// (100,000 to 1,000,000 entities). Poll it from a metrics loop: it takes
+/// each structure's lock briefly, and the entry cache's shard locks in
+/// turn.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub(crate) routes_cached: usize,
+    pub(crate) entries_cached: usize,
+    pub(crate) listed: usize,
+    pub(crate) listing_rows: usize,
+    pub(crate) unique_values: usize,
+    pub(crate) search_documents: usize,
+    pub(crate) search_words: usize,
+    pub(crate) children: usize,
+    pub(crate) scheduled: usize,
+    pub(crate) snapshot_keys: usize,
+    pub(crate) snapshot_bytes: usize,
+    pub(crate) sessions: usize,
+    pub(crate) stores: usize,
+    pub(crate) store_buffer_bytes: usize,
+}
+
+impl Memory {
+    /// Routes held decoded (bounded: 65,536 per space).
+    #[must_use]
+    pub const fn routes_cached(&self) -> usize {
+        self.routes_cached
+    }
+
+    /// Entities whose published entries are held decoded (bounded: 4,096
+    /// per space).
+    #[must_use]
+    pub const fn entries_cached(&self) -> usize {
+        self.entries_cached
+    }
+
+    /// Entities in the listing indexes: grows with published entities.
+    #[must_use]
+    pub const fn listed(&self) -> usize {
+        self.listed
+    }
+
+    /// Rows in the listing indexes (one per listing order an entity is in).
+    #[must_use]
+    pub const fn listing_rows(&self) -> usize {
+        self.listing_rows
+    }
+
+    /// Values of unique fields held for their checks: grows with published
+    /// entities of types that have unique fields.
+    #[must_use]
+    pub const fn unique_values(&self) -> usize {
+        self.unique_values
+    }
+
+    /// Entities indexed for search, counted once per locale: grows with
+    /// published entities of types that have searchable fields.
+    #[must_use]
+    pub const fn search_documents(&self) -> usize {
+        self.search_documents
+    }
+
+    /// Distinct words in the search indexes.
+    #[must_use]
+    pub const fn search_words(&self) -> usize {
+        self.search_words
+    }
+
+    /// Entities with a parent in a page tree.
+    #[must_use]
+    pub const fn children(&self) -> usize {
+        self.children
+    }
+
+    /// Scheduled changes waiting.
+    #[must_use]
+    pub const fn scheduled(&self) -> usize {
+        self.scheduled
+    }
+
+    /// Keys whose older versions are kept for running snapshots and commits
+    /// not yet visible. Empty when no snapshot runs.
+    #[must_use]
+    pub const fn snapshot_keys(&self) -> usize {
+        self.snapshot_keys
+    }
+
+    /// Heap those versions hold: keys and values, plus an estimated 64
+    /// bytes per key and 40 per version.
+    #[must_use]
+    pub const fn snapshot_bytes(&self) -> usize {
+        self.snapshot_bytes
+    }
+
+    /// Sessions held in memory (bounded by
+    /// [`Builder::max_sessions`](crate::Builder::max_sessions) per realm).
+    #[must_use]
+    pub const fn sessions(&self) -> usize {
+        self.sessions
+    }
+
+    /// Stores open (one per realm and per space).
+    #[must_use]
+    pub const fn stores(&self) -> usize {
+        self.stores
+    }
+
+    /// The most the stores' write buffers and block caches hold together
+    /// (12 MiB per store): a bound, not what they hold now.
+    #[must_use]
+    pub const fn store_buffer_bytes(&self) -> usize {
+        self.store_buffer_bytes
+    }
+}
+
 /// A commit that landed, as [`Observer::on_commit`] sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitInfo {

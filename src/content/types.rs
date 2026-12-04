@@ -571,22 +571,26 @@ pub(crate) struct TypeIndex {
     /// Each entity's unique keys by published locale, to drop them when it
     /// changes and to keep them while its published revision does not.
     held: HashMap<EntityId, Vec<Held>>,
-    /// Entities by type, counted, with one of them.
+    /// Entities by type, counted, with one of them. Counted on the write
+    /// that creates an entity (`new` in [`update`](Self::update)) and on
+    /// its delete, so no set of every entity is kept.
     kinds: HashMap<String, (usize, EntityId)>,
-    known: HashSet<EntityId>,
 }
 
 impl TypeIndex {
-    /// Place `head` as it now is. `published` reads the body of one of its
-    /// published revisions; it is called only for a type with a unique
-    /// field, and only for a locale whose published revision changed.
+    /// Place `head` as it now is; `new` when this is the entity's first
+    /// head (the store held none before the write). `published` reads the
+    /// body of one of its published revisions; it is called only for a type
+    /// with a unique field, and only for a locale whose published revision
+    /// changed.
     pub(crate) fn update(
         &mut self,
         types: &Types,
         head: &Head,
+        new: bool,
         mut published: impl FnMut(Locale, u32) -> Result<Body>,
     ) -> Result<()> {
-        if self.known.insert(head.rid) {
+        if new {
             let entry = self.kinds.entry(head.kind.clone()).or_insert((0, head.rid));
             entry.0 += 1;
         }
@@ -627,18 +631,21 @@ impl TypeIndex {
         }
     }
 
-    /// Forget `rid`: it was deleted.
+    /// Forget `rid`, of type `kind`: it was deleted.
     pub(crate) fn remove(&mut self, rid: EntityId, kind: &str) {
         let held = self.held.remove(&rid).unwrap_or_default();
         self.release(rid, held);
-        if self.known.remove(&rid) {
-            if let Some(entry) = self.kinds.get_mut(kind) {
-                entry.0 = entry.0.saturating_sub(1);
-                if entry.0 == 0 {
-                    let _ = self.kinds.remove(kind);
-                }
+        if let Some(entry) = self.kinds.get_mut(kind) {
+            entry.0 = entry.0.saturating_sub(1);
+            if entry.0 == 0 {
+                let _ = self.kinds.remove(kind);
             }
         }
+    }
+
+    /// Unique values held now.
+    pub(crate) fn unique_values(&self) -> usize {
+        self.unique.len()
     }
 
     /// The published entity holding unique `key`, if any.

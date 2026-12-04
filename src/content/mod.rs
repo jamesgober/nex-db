@@ -59,7 +59,7 @@ use crate::{
         record::{Section, Seq},
         versions::{Lookup, Versions},
     },
-    engine::{Conflict, Engine, EngineId, Staged},
+    engine::{Conflict, Engine, EngineId, STORE_BUFFERS, Staged},
     error::{Error, Result},
     feed::Change,
     ids::{AccountId, EntityId},
@@ -320,7 +320,7 @@ impl ContentEngine {
             schedules.update(&head);
             published_ms = published_ms.max(head.last_published_ms());
             let legacy = Head::is_legacy(&value);
-            type_index.update(&types, &head, |locale, n| {
+            type_index.update(&types, &head, true, |locale, n| {
                 published_body(&store, collection, &head, legacy, locale, n)
             })?;
             search.update(&types, &head, false, |locale, n| {
@@ -810,7 +810,8 @@ impl Engine for ContentEngine {
                 Op::Create(record) => {
                     let head = Head::decode(record, seq)?;
                     let key = entity_key(self.collection, head.rid);
-                    self.versions
+                    let new = self
+                        .versions
                         .record(&key, seq, Some(record), || Ok(self.store.get(&key)?))?;
                     batch.put(key, record);
                     for target in head.refs() {
@@ -831,11 +832,12 @@ impl Engine for ContentEngine {
                         batch.put(stored, value);
                         routes.push((head.site.clone(), path.to_owned()));
                     }
-                    heads.push((head, true));
+                    heads.push((head, true, new));
                 }
                 Op::PutHead(rid, value) => {
                     let key = entity_key(self.collection, *rid);
-                    self.versions
+                    let new = self
+                        .versions
                         .record(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
                     batch.put(key, *value);
                     let head = Head::decode(value, seq)?;
@@ -850,7 +852,7 @@ impl Engine for ContentEngine {
                         entity: *rid,
                         revision: head.base().published.as_ref().map_or(0, |p| p.revision),
                     });
-                    heads.push((head, false));
+                    heads.push((head, false, new));
                 }
                 Op::PutRevision(rid, n, value) => {
                     let key = revision_key(self.collection, *rid, *n);
@@ -921,7 +923,7 @@ impl Engine for ContentEngine {
             self.applied.store(seq, Ordering::Release);
         }
         // After the store holds the change, before the commit is visible.
-        for (head, _) in &heads {
+        for (head, _, _) in &heads {
             self.cache.forget(head.rid);
         }
         for (rid, _) in &deleted {
@@ -931,7 +933,7 @@ impl Engine for ContentEngine {
             self.routes.forget(&site, &path);
             changes.push(Change::RouteChanged { site, path });
         }
-        for (head, _) in &heads {
+        for (head, _, _) in &heads {
             self.lists.update(head);
             self.tree.update(head);
             self.schedules.update(head);
@@ -955,7 +957,7 @@ impl Engine for ContentEngine {
             // New unique fields index entities already stored.
             let mut index = TypeIndex::default();
             for (head, legacy) in self.all_heads()? {
-                index.update(&types, &head, |locale, n| {
+                index.update(&types, &head, true, |locale, n| {
                     published_body(&self.store, self.collection, &head, legacy, locale, n)
                 })?;
             }
@@ -968,7 +970,7 @@ impl Engine for ContentEngine {
                     })?;
                 }
             } else {
-                for (head, legacy) in &heads {
+                for (head, legacy, _) in &heads {
                     self.search.update(&types, head, false, |locale, n| {
                         published_body(&self.store, self.collection, head, *legacy, locale, n)
                     })?;
@@ -979,8 +981,8 @@ impl Engine for ContentEngine {
             // After the write: a revision this commit published is stored.
             let types = self.types();
             let mut index = self.type_index();
-            for (head, legacy) in &heads {
-                index.update(&types, head, |locale, n| {
+            for (head, legacy, new) in &heads {
+                index.update(&types, head, *new, |locale, n| {
                     published_body(&self.store, self.collection, head, *legacy, locale, n)
                 })?;
                 self.search.update(&types, head, false, |locale, n| {
@@ -1022,6 +1024,28 @@ impl Engine for ContentEngine {
     fn reclaim(&self, watermark: Seq) {
         self.conflicts.prune(watermark);
         self.versions.prune(watermark);
+    }
+
+    fn kept_bytes(&self) -> usize {
+        self.versions.bytes()
+    }
+
+    fn memory(&self, out: &mut crate::observe::Memory) {
+        let (listed, rows) = self.lists.size();
+        let (documents, words) = self.search.size();
+        out.routes_cached += self.routes.len();
+        out.entries_cached += self.cache.len();
+        out.listed += listed;
+        out.listing_rows += rows;
+        out.unique_values += self.type_index().unique_values();
+        out.search_documents += documents;
+        out.search_words += words;
+        out.children += self.tree.len();
+        out.scheduled += self.schedules.len();
+        out.snapshot_keys += self.versions.len();
+        out.snapshot_bytes += self.versions.bytes();
+        out.stores += 1;
+        out.store_buffer_bytes += STORE_BUFFERS;
     }
 }
 
@@ -3340,6 +3364,119 @@ mod tests {
         assert!(!entity_key(2, rid).starts_with(META_APPLIED));
         assert!(revision_key(2, rid, 7).starts_with(&revision_prefix(2, rid)));
         assert!(stored_route_key(2, "a", "/b").starts_with(&route_prefix(2)));
+    }
+
+    #[test]
+    fn test_kinds_are_counted_once_per_entity() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-kinds-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let count = |db: &crate::Database| db.content().engine().type_index().count("page").0;
+        let first;
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            let rids: Vec<EntityId> = (0..3)
+                .map(|i| {
+                    db.content()
+                        .create(Entity::new("page").path(format!("/k/{i}")))
+                        .unwrap()
+                })
+                .collect();
+            first = rids[0];
+            // Writes to an entity that exists do not count it again.
+            let _ = db.content().publish(rids[0]).unwrap();
+            let _ = db.content().unpublish(rids[0]).unwrap();
+            let _ = db.content().publish(rids[0]).unwrap();
+            assert_eq!(count(&db), 3);
+            // While a snapshot runs, the overlay tracks the heads: a new
+            // entity still counts once, and its next write not again.
+            db.read(|_| {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let rid = db.content().create(Entity::new("page")).unwrap();
+                        let _ = db.content().publish(rid).unwrap();
+                        // Created and changed in one commit: once.
+                        db.commit(|tx| {
+                            let mut content = tx.content();
+                            let rid = content.create(Entity::new("page"))?;
+                            content.publish(rid)
+                        })
+                        .unwrap();
+                    })
+                    .join()
+                    .unwrap()
+                });
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count(&db), 5);
+            db.content().delete(rids[1]).unwrap();
+            assert_eq!(count(&db), 4);
+        }
+        let db = crate::Database::open(&dir).unwrap();
+        assert_eq!(count(&db), 4);
+        db.content().delete(first).unwrap();
+        assert_eq!(count(&db), 3);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_snapshot_ends_when_its_versions_pass_the_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-snapshot-cap-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            db.core().set_max_snapshot_bytes(64 * 1024);
+            let rid = db
+                .content()
+                .create(Entity::new("page").path("/cap"))
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+            let big = "x".repeat(4096);
+            let write = |n: usize| {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        for _ in 0..n {
+                            db.content()
+                                .save_draft(rid, crate::Patch::new().set("title", big.as_str()))
+                                .unwrap();
+                        }
+                    })
+                    .join()
+                    .unwrap();
+                });
+            };
+            let seen = db
+                .read(|r| {
+                    // Under the cap: the snapshot reads, and memory holds
+                    // what it needs.
+                    write(2);
+                    assert!(r.content().get(rid)?.is_some());
+                    let kept = db.memory().snapshot_bytes();
+                    assert!(kept > 8 * 1024 && kept <= 64 * 1024, "{kept}");
+                    // Past the cap: the snapshot ends instead of memory
+                    // growing.
+                    write(40);
+                    assert!(db.memory().snapshot_bytes() <= 64 * 1024);
+                    Ok(r.content().get(rid).err())
+                })
+                .unwrap();
+            assert!(matches!(seen, Some(Error::SnapshotTooOld)), "{seen:?}");
+            assert_eq!(db.memory().snapshot_bytes(), 0);
+            // A new snapshot reads as before.
+            db.read(|r| {
+                assert!(r.content().get(rid)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

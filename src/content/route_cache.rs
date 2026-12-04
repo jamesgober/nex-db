@@ -159,7 +159,6 @@ impl RouteCache {
     }
 
     /// Routes cached now.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.inner
             .read()

@@ -360,6 +360,12 @@ impl ListIndex {
         Self::default()
     }
 
+    /// Entities listed and rows held now.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        (inner.placed.len(), inner.rows.len())
+    }
+
     /// Drop `rid` from every listing.
     pub(crate) fn remove(&self, rid: EntityId) {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);

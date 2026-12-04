@@ -674,6 +674,28 @@ impl Database {
         }
     }
 
+    /// What the database holds in memory now, by structure: see
+    /// [`Memory`](crate::Memory). For a metrics loop, not for each request.
+    ///
+    /// ```
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-memory-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// let db = nex_db::open(&dir)?;
+    /// let memory = db.memory();
+    /// assert_eq!(memory.snapshot_keys(), 0); // no snapshot is running
+    /// # drop(db);
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// # Ok::<(), nex_db::Error>(())
+    /// ```
+    #[must_use]
+    pub fn memory(&self) -> crate::Memory {
+        let mut out = crate::Memory::default();
+        self.inner
+            .engines
+            .each(&mut |engine| engine.memory(&mut out));
+        out
+    }
+
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub(crate) fn observers(&self) -> &Observers {
         &self.inner.observers
@@ -1082,13 +1104,23 @@ impl Database {
     {
         for attempt in 1..=ATTEMPTS {
             let snapshot = self.inner.core.snapshot();
-            let mut tx = Transaction::new(self, snapshot.seq(), serializable);
-            let value = f(&mut tx)?;
-            match self
-                .inner
-                .core
-                .commit(&self.inner.engines, &snapshot, &tx.staged())
-            {
+            // The transaction ends before the snapshot, and both before a
+            // pending reclaim, so neither holds back what it drops.
+            let outcome = {
+                let mut tx = Transaction::new(self, snapshot.seq(), serializable);
+                let value = f(&mut tx);
+                value.map(|value| {
+                    let committed =
+                        self.inner
+                            .core
+                            .commit(&self.inner.engines, &snapshot, &tx.staged());
+                    (value, committed)
+                })
+            };
+            drop(snapshot);
+            self.inner.core.reclaim_if_pending(&self.inner.engines);
+            let (value, committed) = outcome?;
+            match committed {
                 Ok(seq) => {
                     if let Some(seq) = seq {
                         self.inner.observers.commit(&CommitInfo {
@@ -1100,7 +1132,6 @@ impl Database {
                     return Ok(value);
                 }
                 Err(Attempt::Conflict) => {
-                    drop(snapshot);
                     self.inner.core.wait_for_sequenced();
                 }
                 Err(Attempt::Failed(err)) => return Err(err),
@@ -1149,7 +1180,10 @@ impl Database {
             db: self,
             snapshot: self.inner.core.snapshot(),
         };
-        f(&read)
+        let result = f(&read);
+        drop(read);
+        self.inner.core.reclaim_if_pending(&self.inner.engines);
+        result
     }
 }
 

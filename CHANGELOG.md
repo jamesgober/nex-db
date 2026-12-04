@@ -6,6 +6,35 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-04
+
+Listings read from the content store: the listing index no longer grows memory with the number of published entities.
+
+### Changed
+
+- Each listing row is a key in the content store, written in the same batch as the entity change it follows. A page is one scan of its rows from the cursor, at most the page size plus one. The in-memory listing index is gone.
+- Heap held by a database opened on published pages with routes (`src/content/measure.rs`): 185 to 7 bytes per page at 100,000 pages, 220 to 8 at 1,000,000. After every path is resolved once, the route cache and the store's block cache hold about 13 MB more, the same at both sizes.
+- Opening a store reads its entities a page at a time instead of all at once.
+- `Memory::listed` and `Memory::listing_rows` are deprecated and return 0.
+- Requires lsm-db 1.5 (`Lsm::scan_limit`).
+
+### Performance
+
+Windows, release build, three interleaved rounds of 0.9.5 and this build (medians):
+
+| benchmark | 0.9.5 | 0.9.6 |
+|---|---|---|
+| `content/list_latest` (a page of ten) | 0.62 to 0.83 µs | 1.66 to 2.78 µs |
+| `core/recovery/100000` | 161 to 168 ms | 121 to 149 ms |
+| `content/resolve_exact` | 38 to 44 ns | 37 to 38 ns |
+| `content/get_warm` | 38 to 45 ns | 38 to 41 ns |
+
+A commit that changes what an entity is listed under writes its rows in the same batch; one that does not writes none.
+
+### Upgrading
+
+- A database from 0.9.5 or earlier has its listing rows written at the first open, from the entities it holds (one pass over them, as every open already makes). A database a 0.9.5 or earlier build has written to since has them written again.
+
 ## [0.9.5] - 2026-12-03
 
 A report of what the database holds in memory, a cap on what snapshots keep, and a smaller type index.
@@ -382,7 +411,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/jamesgober/nex-db/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/jamesgober/nex-db/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/jamesgober/nex-db/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/jamesgober/nex-db/compare/v0.9.2...v0.9.3

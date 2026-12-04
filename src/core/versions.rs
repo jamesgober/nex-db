@@ -85,6 +85,15 @@ fn chain_bytes(key: &[u8], chain: &Chain) -> usize {
             .sum::<usize>()
 }
 
+/// What a key held just before a write, from [`Versions::record_prior`].
+#[derive(Debug)]
+pub(crate) struct Prior {
+    /// The first write of its commit to a key that held nothing.
+    pub(crate) new: bool,
+    /// The value before the write, `None` when the key held nothing.
+    pub(crate) value: Option<Arc<[u8]>>,
+}
+
 /// Recent versions by key.
 #[derive(Debug, Default)]
 pub(crate) struct Versions {
@@ -115,6 +124,22 @@ impl Versions {
         value: Option<&[u8]>,
         before: impl FnOnce() -> Result<Option<Vec<u8>>>,
     ) -> Result<bool> {
+        Ok(self
+            .record_prior(key, seq, value, before)?
+            .is_some_and(|prior| prior.new))
+    }
+
+    /// [`record`](Self::record), returning what the key held just before
+    /// this write: the store's value, or an earlier write of the same
+    /// commit. `None` when a later commit is recorded already (a replay):
+    /// the write changes nothing a snapshot sees.
+    pub(crate) fn record_prior(
+        &self,
+        key: &[u8],
+        seq: Seq,
+        value: Option<&[u8]>,
+        before: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<Prior>> {
         let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
         let mut added = 0;
         if !keys.contains_key(key) {
@@ -122,22 +147,26 @@ impl Versions {
             added += KEY_OVERHEAD + key.len() + version_bytes(old.as_ref());
             let _ = keys.insert(key.to_vec(), vec![(0, old)]);
         }
-        let mut absent = false;
+        let mut prior = Prior {
+            new: false,
+            value: None,
+        };
         let mut removed = 0;
         if let Some(chain) = keys.get_mut(key) {
             let value: Option<Arc<[u8]>> = value.map(Arc::from);
             match chain.last_mut() {
                 // A later commit is recorded already (a replay).
-                Some((last, _)) if *last > seq => return Ok(false),
+                Some((last, _)) if *last > seq => return Ok(None),
                 // A second write to the key in one commit: a snapshot at
                 // `seq` sees the last one, as the store will.
                 Some((last, held)) if *last == seq => {
                     removed += version_bytes(held.as_ref());
                     added += version_bytes(value.as_ref());
-                    *held = value;
+                    prior.value = std::mem::replace(held, value);
                 }
                 newest => {
-                    absent = newest.is_none_or(|(_, held)| held.is_none());
+                    prior.value = newest.and_then(|(_, held)| held.clone());
+                    prior.new = prior.value.is_none();
                     added += version_bytes(value.as_ref());
                     chain.push((seq, value));
                 }
@@ -147,7 +176,7 @@ impl Versions {
         self.bytes
             .store((bytes + added).saturating_sub(removed), Ordering::Relaxed);
         self.tracked.store(keys.len(), Ordering::Release);
-        Ok(absent)
+        Ok(Some(prior))
     }
 
     /// True when any key is tracked; false lets a caller skip building a

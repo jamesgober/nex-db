@@ -287,8 +287,18 @@ fn test_memory_counts_what_each_structure_holds() {
     let memory = db.memory();
     assert_eq!(memory.routes_cached(), 3);
     assert_eq!(memory.entries_cached(), 3);
-    assert_eq!(memory.listed(), 10);
-    assert!(memory.listing_rows() >= 10);
+    // Listings are read from the store.
+    #[allow(deprecated)]
+    let listed = (memory.listed(), memory.listing_rows());
+    assert_eq!(listed, (0, 0));
+    assert_eq!(
+        db.content()
+            .list(&Listing::latest("page").limit(100))
+            .unwrap()
+            .items()
+            .len(),
+        10
+    );
     assert_eq!((memory.snapshot_keys(), memory.snapshot_bytes()), (0, 0));
     assert!(memory.stores() >= 1);
     // A running snapshot keeps the versions a later commit replaced.
@@ -306,7 +316,14 @@ fn test_memory_counts_what_each_structure_holds() {
     .unwrap();
     let memory = db.memory();
     assert_eq!((memory.snapshot_keys(), memory.snapshot_bytes()), (0, 0));
-    assert_eq!(memory.listed(), 9);
+    assert_eq!(
+        db.content()
+            .list(&Listing::latest("page").limit(100))
+            .unwrap()
+            .items()
+            .len(),
+        9
+    );
 }
 
 #[test]

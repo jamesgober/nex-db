@@ -1,22 +1,24 @@
-//! The listing index: published entities by site and type, newest first.
+//! Listings: published entities by site and type, newest first.
 //!
-//! Derived, like the route index: rebuilt from the entity heads at open and
-//! updated as commits apply. Two orders per site and type: by first
+//! Each listing row is a key in the content store, written in the same batch
+//! as the head it comes from, so a listing holds no memory and a page is a
+//! bounded scan from its cursor. Two orders per site and type: by first
 //! publication (`latest`) and by the last publish (`updated`), and the same
 //! per author and per entity referred to (a term), and translations older
-//! than their source per locale. A page is a range read of an ordered set,
-//! so a listing never scans entities.
+//! than their source per locale.
 //!
 //! Sticky entities have a second row in each order with the top bit of the
 //! inverted time cleared, so they sort ahead of every other row. A listing
 //! that is not sticky-first starts at the top bit; one that is skips the
-//! ordinary rows of sticky entities.
+//! ordinary rows of sticky entities, which carry a mark in their value.
+//!
+//! A row's key: collection, `i`, the group (site and type with their
+//! lengths, then the filter), the order, the inverted time (big-endian),
+//! and the entity id. The lengths keep each group's rows contiguous.
 
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    fmt,
-    sync::{PoisonError, RwLock},
-};
+use std::{collections::HashMap, fmt, ops::Bound};
+
+use lsm_db::{Batch, Lsm};
 
 use super::{entity::Head, locale::Locale};
 use crate::{
@@ -281,193 +283,213 @@ impl<T> Page<T> {
     }
 }
 
-/// An entry's place in one order: (group, order, inverted time, id).
-type Row = (u32, u8, u64, [u8; 16]);
+/// Store tag of listing rows.
+const TAG: u8 = b'i';
 
-/// A group of rows: site, type, and filter (none for every entity).
-type Group = (String, String, Option<Filter>);
+/// Value of the ordinary row of a sticky entity: a sticky-first listing
+/// skips it (the entity is listed ahead already).
+const STICKY: &[u8] = &[1];
 
-/// An entity's rows, without its id (the map's key holds it): one group in
-/// both orders, the case of almost every entity, in the map's slot; any
-/// other set in one boxed list. Cost: a slot of 32 bytes instead of 24,
-/// against a vector of whole rows (64 bytes for the common two).
-#[derive(Debug)]
-enum Placed {
-    Two {
-        group: u32,
-        latest: u64,
-        updated: u64,
-    },
-    Rows(Box<[(u32, u8, u64)]>),
+/// Rows a page scan asks for at a time beyond the page, when sticky rows
+/// are skipped.
+const SKIP_BATCH: usize = 64;
+
+/// The key prefix of every listing row of `collection`.
+pub(crate) fn prefix(collection: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(48);
+    key.extend_from_slice(&collection.to_be_bytes());
+    key.push(TAG);
+    key
 }
 
-impl Placed {
-    fn new(rows: &[Row]) -> Self {
-        match rows {
-            [(g, ORDER_LATEST, latest, _), (u, ORDER_UPDATED, updated, _)] if g == u => {
-                Placed::Two {
-                    group: *g,
-                    latest: *latest,
-                    updated: *updated,
-                }
-            }
-            _ => Placed::Rows(rows.iter().map(|&(g, o, inv, _)| (g, o, inv)).collect()),
+/// The key prefix of one group and order.
+fn group_key(
+    collection: u32,
+    site: &str,
+    kind: &str,
+    filter: Option<Filter>,
+    order: u8,
+) -> Result<Vec<u8>> {
+    let len = |text: &str| {
+        u16::try_from(text.len()).map_err(|_| Error::invalid("listing", "a name is too long"))
+    };
+    let mut key = prefix(collection);
+    key.extend_from_slice(&len(site)?.to_be_bytes());
+    key.extend_from_slice(site.as_bytes());
+    key.extend_from_slice(&len(kind)?.to_be_bytes());
+    key.extend_from_slice(kind.as_bytes());
+    match filter {
+        None => key.push(0),
+        Some(Filter::Author(a)) => {
+            key.push(b'a');
+            key.extend_from_slice(a.as_bytes());
+        }
+        Some(Filter::Refers(r)) => {
+            key.push(b't');
+            key.extend_from_slice(r.as_bytes());
+        }
+        Some(Filter::Outdated(l)) => {
+            let tag = l.as_str();
+            key.push(b'o');
+            key.push(
+                u8::try_from(tag.len())
+                    .map_err(|_| Error::invalid("listing", "a locale is too long"))?,
+            );
+            key.extend_from_slice(tag.as_bytes());
         }
     }
-
-    /// The rows again, with `rid`.
-    fn rows(&self, rid: [u8; 16]) -> Vec<Row> {
-        match self {
-            Placed::Two {
-                group,
-                latest,
-                updated,
-            } => vec![
-                (*group, ORDER_LATEST, *latest, rid),
-                (*group, ORDER_UPDATED, *updated, rid),
-            ],
-            Placed::Rows(rows) => rows.iter().map(|&(g, o, inv)| (g, o, inv, rid)).collect(),
-        }
-    }
+    key.push(order);
+    Ok(key)
 }
 
-#[derive(Debug, Default)]
-struct Inner {
-    rows: BTreeSet<Row>,
-    /// The group number of each (site, type, filter).
-    groups: HashMap<Group, u32>,
-    /// Each listed entity's rows, to remove them when it changes.
-    placed: HashMap<EntityId, Placed>,
-    /// The listed entities that are sticky.
-    sticky: HashSet<[u8; 16]>,
+fn row_key(group: &[u8], inv: u64, rid: &[u8; 16]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(group.len() + 24);
+    key.extend_from_slice(group);
+    key.extend_from_slice(&inv.to_be_bytes());
+    key.extend_from_slice(rid);
+    key
 }
 
-impl Inner {
-    fn group(&mut self, key: Group) -> u32 {
-        let next = self.groups.len() as u32;
-        *self.groups.entry(key).or_insert(next)
+/// The rows `head` is listed under, with their values: none unless it is
+/// published.
+pub(crate) fn rows(collection: u32, head: &Head) -> Result<HashMap<Vec<u8>, &'static [u8]>> {
+    let mut out = HashMap::new();
+    if !head.is_published() {
+        return Ok(out);
     }
-}
-
-/// Published entities by site and type.
-#[derive(Debug, Default)]
-pub(crate) struct ListIndex {
-    inner: RwLock<Inner>,
-}
-
-impl ListIndex {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    let rid = *head.rid.as_bytes();
+    let latest = u64::MAX - head.first_published_ms;
+    let updated = u64::MAX - head.last_published_ms();
+    // Every entity a published body refers to.
+    let refers = super::entity::ref_set(
+        head.variants
+            .iter()
+            .filter_map(|v| v.published.as_ref())
+            .flat_map(|p| p.refs.iter().copied()),
+    );
+    let filters = std::iter::once(None)
+        .chain(head.authors.iter().map(|a| Some(Filter::Author(*a))))
+        .chain(refers.into_iter().map(|r| Some(Filter::Refers(r))));
+    let mut places: Vec<(Vec<u8>, u64)> = Vec::with_capacity(2 + 2 * head.authors.len());
+    for filter in filters {
+        let group = |order| group_key(collection, &head.site, &head.kind, filter, order);
+        places.push((group(ORDER_LATEST)?, latest));
+        places.push((group(ORDER_UPDATED)?, updated));
     }
-
-    /// Entities listed and rows held now.
-    pub(crate) fn size(&self) -> (usize, usize) {
-        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        (inner.placed.len(), inner.rows.len())
-    }
-
-    /// Drop `rid` from every listing.
-    pub(crate) fn remove(&self, rid: EntityId) {
-        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(placed) = inner.placed.remove(&rid) {
-            for row in placed.rows(*rid.as_bytes()) {
-                let _ = inner.rows.remove(&row);
-            }
-        }
-        let _ = inner.sticky.remove(rid.as_bytes());
-    }
-
-    /// Place `head` as it now is: listed when published, not otherwise.
-    pub(crate) fn update(&self, head: &Head) {
-        self.remove(head.rid);
-        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if !head.is_published() {
-            return;
-        }
-        let rid = *head.rid.as_bytes();
-        let latest = u64::MAX - head.first_published_ms;
-        let updated = u64::MAX - head.last_published_ms();
-        // Every entity a published body refers to.
-        let refers = super::entity::ref_set(
-            head.variants
-                .iter()
-                .filter_map(|v| v.published.as_ref())
-                .flat_map(|p| p.refs.iter().copied()),
-        );
-        let filters = std::iter::once(None)
-            .chain(head.authors.iter().map(|a| Some(Filter::Author(*a))))
-            .chain(refers.into_iter().map(|r| Some(Filter::Refers(r))));
-        let mut rows = Vec::with_capacity(2 + 2 * head.authors.len());
-        for filter in filters {
-            let group = inner.group((head.site.clone(), head.kind.clone(), filter));
-            rows.push((group, ORDER_LATEST, latest, rid));
-            rows.push((group, ORDER_UPDATED, updated, rid));
-        }
-        // Translations made from an older revision than the source
-        // publishes.
-        if let Some(source) = head.base().published.as_ref() {
-            for v in head.variants.iter().skip(1) {
-                if v.source < source.revision {
-                    let filter = Some(Filter::Outdated(v.locale));
-                    let group = inner.group((head.site.clone(), String::new(), filter));
-                    rows.push((group, ORDER_UPDATED, updated, rid));
-                }
+    // Translations made from an older revision than the source publishes.
+    if let Some(source) = head.base().published.as_ref() {
+        for v in head.variants.iter().skip(1) {
+            if v.source < source.revision {
+                let filter = Some(Filter::Outdated(v.locale));
+                let group = group_key(collection, &head.site, "", filter, ORDER_UPDATED)?;
+                places.push((group, updated));
             }
         }
+    }
+    let ordinary: &'static [u8] = if head.sticky { STICKY } else { &[] };
+    for (group, inv) in &places {
+        let _ = out.insert(row_key(group, *inv, &rid), ordinary);
         if head.sticky {
-            let ahead: Vec<Row> = rows
-                .iter()
-                .map(|&(g, o, inv, r)| (g, o, inv & !TOP, r))
-                .collect();
-            rows.extend(ahead);
-            let _ = inner.sticky.insert(rid);
+            let _ = out.insert(row_key(group, inv & !TOP, &rid), &[][..]);
         }
-        for row in &rows {
-            let _ = inner.rows.insert(*row);
-        }
-        let _ = inner.placed.insert(head.rid, Placed::new(&rows));
     }
+    Ok(out)
+}
 
-    /// Up to `listing.limit` entity ids after `after`, and the place of the
-    /// last one when more may follow.
-    pub(crate) fn page(
-        &self,
-        listing: &Listing,
-        after: Option<(u64, [u8; 16])>,
-    ) -> (Vec<EntityId>, Option<(u64, [u8; 16])>) {
-        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(group) = inner
-            .groups
-            .get(&(listing.site.clone(), listing.kind.clone(), listing.filter))
-            .copied()
-        else {
-            return (Vec::new(), None);
+/// Write into `batch` the change of an entity's rows from `old` to `new`
+/// (either `None` for no head): rows that go are deleted, rows that come or
+/// change are put, rows that stay are left alone.
+pub(crate) fn change(
+    batch: &mut Batch,
+    collection: u32,
+    old: Option<&Head>,
+    new: Option<&Head>,
+) -> Result<()> {
+    let before = match old {
+        Some(head) => rows(collection, head)?,
+        None => HashMap::new(),
+    };
+    let after = match new {
+        Some(head) => rows(collection, head)?,
+        None => HashMap::new(),
+    };
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            batch.delete(key.clone());
+        }
+    }
+    for (key, value) in after {
+        if before.get(&key) != Some(&value) {
+            batch.put(key, value);
+        }
+    }
+    Ok(())
+}
+
+/// A row's place in its order: inverted time and entity id.
+pub(crate) type Place = (u64, [u8; 16]);
+
+/// Up to `listing.limit` entity ids after `after`, and the place of the last
+/// one when more may follow: one scan of `limit + 1` rows, more only when a
+/// sticky-first listing skips the ordinary rows of sticky entities.
+pub(crate) fn page(
+    store: &Lsm,
+    collection: u32,
+    listing: &Listing,
+    after: Option<Place>,
+) -> Result<(Vec<EntityId>, Option<Place>)> {
+    let group = group_key(
+        collection,
+        &listing.site,
+        &listing.kind,
+        listing.filter,
+        listing.order,
+    )?;
+    let first = if listing.sticky { 0 } else { TOP };
+    let mut start = match after {
+        Some((inv, rid)) => Bound::Excluded(row_key(&group, inv.max(first), &rid)),
+        None => Bound::Included(row_key(&group, first, &[0; 16])),
+    };
+    let end = Bound::Included(row_key(&group, u64::MAX, &[u8::MAX; 16]));
+    let at = group.len();
+    let mut ids = Vec::with_capacity(listing.limit);
+    let mut last = None;
+    loop {
+        let want = listing.limit + 1 - ids.len();
+        let ask = if listing.sticky {
+            want + SKIP_BATCH
+        } else {
+            want
         };
-        let first = if listing.sticky { 0 } else { TOP };
-        let start = match after {
-            Some((inv, rid)) => {
-                std::ops::Bound::Excluded((group, listing.order, inv.max(first), rid))
-            }
-            None => std::ops::Bound::Included((group, listing.order, first, [0; 16])),
-        };
-        let end = std::ops::Bound::Included((group, listing.order, u64::MAX, [u8::MAX; 16]));
-        let mut ids = Vec::with_capacity(listing.limit);
-        let mut last = None;
-        let rows = inner
-            .rows
-            .range((start, end))
+        let scan = store.scan_limit((start.clone(), end.clone()), ask)?;
+        let got = scan.len();
+        let mut tail = None;
+        for (key, value) in scan {
+            let corrupt = || Error::corrupt("a listing row", 0);
+            let inv = u64::from_be_bytes(
+                key.get(at..at + 8)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(corrupt)?,
+            );
+            let rid: [u8; 16] = key
+                .get(at + 8..)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(corrupt)?;
+            tail = Some(key);
             // The ordinary row of a sticky entity, already listed ahead.
-            .filter(|(_, _, inv, rid)| {
-                !(listing.sticky && inv & TOP != 0 && inner.sticky.contains(rid))
-            });
-        for &(_, _, inv, rid) in rows.take(listing.limit + 1) {
+            if listing.sticky && inv & TOP != 0 && value == STICKY {
+                continue;
+            }
             if ids.len() == listing.limit {
-                return (ids, last);
+                return Ok((ids, last));
             }
             ids.push(EntityId::from_bytes(rid));
             last = Some((inv, rid));
         }
-        (ids, None)
+        match tail {
+            Some(key) if got == ask => start = Bound::Excluded(key),
+            _ => return Ok((ids, None)),
+        }
     }
 }
 
@@ -494,18 +516,82 @@ mod tests {
         head
     }
 
+    /// A store in a fresh directory, and the heads written to it, to apply
+    /// changes as the engine does.
+    struct Store {
+        dir: std::path::PathBuf,
+        lsm: Option<Lsm>,
+        heads: HashMap<EntityId, Head>,
+    }
+
+    impl Store {
+        fn new(name: &str) -> Store {
+            let dir =
+                std::env::temp_dir().join(format!("nex-db-lists-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lsm = Some(Lsm::open(&dir).unwrap());
+            Store {
+                dir,
+                lsm,
+                heads: HashMap::new(),
+            }
+        }
+
+        fn lsm(&self) -> &Lsm {
+            self.lsm.as_ref().unwrap()
+        }
+
+        fn update(&mut self, head: &Head) {
+            let mut batch = Batch::new();
+            change(&mut batch, 1, self.heads.get(&head.rid), Some(head)).unwrap();
+            self.lsm().write(batch).unwrap();
+            let _ = self.heads.insert(head.rid, head.clone());
+        }
+
+        fn remove(&mut self, rid: EntityId) {
+            let mut batch = Batch::new();
+            change(&mut batch, 1, self.heads.get(&rid), None).unwrap();
+            self.lsm().write(batch).unwrap();
+            let _ = self.heads.remove(&rid);
+        }
+
+        fn page(
+            &self,
+            listing: &Listing,
+            after: Option<(u64, [u8; 16])>,
+        ) -> (Vec<EntityId>, Option<(u64, [u8; 16])>) {
+            page(self.lsm(), 1, listing, after).unwrap()
+        }
+
+        fn rows(&self) -> usize {
+            self.lsm().scan_prefix(&prefix(1)).unwrap().len()
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            drop(self.lsm.take());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn test_pages_follow_each_order_and_drop_unpublished() {
-        let index = ListIndex::new();
+        let mut index = Store::new("orders");
         index.update(&head(1, 10, 50));
         index.update(&head(2, 20, 20));
         index.update(&head(3, 30, 30));
-        let ids = |listing: &Listing| index.page(listing, None).0;
+        let ids = |index: &Store, listing: &Listing| index.page(listing, None).0;
         let n = |v: Vec<EntityId>| v.iter().map(|r| r.as_bytes()[0]).collect::<Vec<_>>();
-        assert_eq!(n(ids(&Listing::latest("post"))), [3, 2, 1]);
-        assert_eq!(n(ids(&Listing::latest("post").updated())), [1, 3, 2]);
-        assert!(ids(&Listing::latest("page")).is_empty());
-        assert!(ids(&Listing::latest("post").site("other")).is_empty());
+        assert_eq!(n(ids(&index, &Listing::latest("post"))), [3, 2, 1]);
+        assert_eq!(
+            n(ids(&index, &Listing::latest("post").updated())),
+            [1, 3, 2]
+        );
+        assert!(ids(&index, &Listing::latest("page")).is_empty());
+        assert!(ids(&index, &Listing::latest("post").site("other")).is_empty());
+        // A type whose name extends another's is its own group.
+        assert!(ids(&index, &Listing::latest("pos")).is_empty());
 
         let first = Listing::latest("post").limit(2);
         let (page, after) = index.page(&first, None);
@@ -513,59 +599,85 @@ mod tests {
         let (page, after) = index.page(&first, after);
         assert_eq!(n(page), [1]);
         assert!(after.is_none());
+        // A page that ends exactly at the last row has no cursor.
+        let (page, after) = index.page(&Listing::latest("post").limit(3), None);
+        assert_eq!(n(page), [3, 2, 1]);
+        assert!(after.is_none());
 
         // By author.
         let ann = AccountId::from_bytes([9; 16]);
         let mut by_ann = head(4, 40, 40);
         by_ann.authors = vec![ann];
         index.update(&by_ann);
-        assert_eq!(n(ids(&Listing::latest("post").by_author(ann))), [4]);
-        assert_eq!(n(ids(&Listing::latest("post"))), [4, 3, 2, 1]);
+        assert_eq!(n(ids(&index, &Listing::latest("post").by_author(ann))), [4]);
+        assert_eq!(n(ids(&index, &Listing::latest("post"))), [4, 3, 2, 1]);
         by_ann.authors.clear();
         index.update(&by_ann);
-        assert!(ids(&Listing::latest("post").by_author(ann)).is_empty());
+        assert!(ids(&index, &Listing::latest("post").by_author(ann)).is_empty());
         // By an entity a published body refers to.
         let tag = EntityId::from_bytes([7; 16]);
         if let Some(p) = by_ann.variants[0].published.as_mut() {
             p.refs = vec![tag];
         }
         index.update(&by_ann);
-        assert_eq!(n(ids(&Listing::latest("post").term(tag))), [4]);
+        assert_eq!(n(ids(&index, &Listing::latest("post").term(tag))), [4]);
         index.remove(by_ann.rid);
-        assert!(ids(&Listing::latest("post").term(tag)).is_empty());
+        assert!(ids(&index, &Listing::latest("post").term(tag)).is_empty());
 
         let mut gone = head(2, 20, 20);
         gone.variants[0].published = None;
         index.update(&gone);
-        assert_eq!(n(ids(&Listing::latest("post"))), [3, 1]);
+        assert_eq!(n(ids(&index, &Listing::latest("post"))), [3, 1]);
     }
 
-    /// Rows kept without the id, inline or boxed, come back whole: every
-    /// row an update or a removal must take out is taken out.
+    /// Every row an update or a removal must take out is taken out.
     #[test]
     fn test_every_row_leaves_with_its_entity() {
-        let index = ListIndex::new();
+        let mut index = Store::new("rows");
         let plain = head(1, 10, 20);
         let mut busy = head(2, 30, 40);
         busy.authors = vec![AccountId::from_bytes([9; 16])];
         busy.sticky = true;
         index.update(&plain);
         index.update(&busy);
-        {
-            let inner = index.inner.read().unwrap();
-            assert!(matches!(inner.placed[&plain.rid], Placed::Two { .. }));
-            assert!(matches!(inner.placed[&busy.rid], Placed::Rows(_)));
-            // Two rows for the plain one; two orders in two groups, and
-            // the sticky copies, for the other.
-            assert_eq!(inner.rows.len(), 2 + 8);
-        }
+        // Two rows for the plain one; two orders in two groups, and the
+        // sticky copies, for the other.
+        assert_eq!(index.rows(), 2 + 8);
         busy.sticky = false;
         index.update(&busy);
-        assert_eq!(index.inner.read().unwrap().rows.len(), 2 + 4);
+        assert_eq!(index.rows(), 2 + 4);
         index.remove(busy.rid);
         index.remove(plain.rid);
-        let inner = index.inner.read().unwrap();
-        assert!(inner.rows.is_empty() && inner.placed.is_empty() && inner.sticky.is_empty());
+        assert_eq!(index.rows(), 0);
+    }
+
+    /// Sticky entities come first in a sticky-first listing, once, across
+    /// pages, and in their place otherwise.
+    #[test]
+    fn test_sticky_rows_list_once() {
+        let mut index = Store::new("sticky");
+        for n in 1..=100u8 {
+            let mut h = head(n, u64::from(n), u64::from(n));
+            h.sticky = n % 10 == 0;
+            index.update(&h);
+        }
+        let n = |v: &[EntityId]| v.iter().map(|r| r.as_bytes()[0]).collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        let listing = Listing::latest("post").sticky_first().limit(7);
+        let mut after = None;
+        loop {
+            let (page, next) = index.page(&listing, after);
+            seen.extend(n(&page));
+            match next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        let mut want: Vec<u8> = (1..=100u8).rev().filter(|n| n % 10 == 0).collect();
+        want.extend((1..=100u8).rev().filter(|n| n % 10 != 0));
+        assert_eq!(seen, want);
+        let (plain, _) = index.page(&Listing::latest("post").limit(3), None);
+        assert_eq!(n(&plain), [100, 99, 98]);
     }
 
     #[test]

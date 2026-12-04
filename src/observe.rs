@@ -31,11 +31,8 @@ pub enum Health {
 /// counted).
 ///
 /// Counts are exact. Bounded structures say their bound; the others grow
-/// with the data. Measured on published pages with short paths, a listed
-/// entity holds about 180 to 215 bytes of listing index with its rows
-/// (100,000 to 1,000,000 entities). Poll it from a metrics loop: it takes
-/// each structure's lock briefly, and the entry cache's shard locks in
-/// turn.
+/// with the data. Poll it from a metrics loop: it takes each structure's
+/// lock briefly, and the entry cache's shard locks in turn.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Memory {
@@ -69,13 +66,17 @@ impl Memory {
         self.entries_cached
     }
 
-    /// Entities in the listing indexes: grows with published entities.
+    /// Entities in the listing indexes. 0 since 0.9.6: listings are read
+    /// from the store and hold no memory.
+    #[deprecated(since = "0.9.6", note = "listings are read from the store; always 0")]
     #[must_use]
     pub const fn listed(&self) -> usize {
         self.listed
     }
 
-    /// Rows in the listing indexes (one per listing order an entity is in).
+    /// Rows in the listing indexes. 0 since 0.9.6, as
+    /// [`listed`](Self::listed).
+    #[deprecated(since = "0.9.6", note = "listings are read from the store; always 0")]
     #[must_use]
     pub const fn listing_rows(&self) -> usize {
         self.listing_rows

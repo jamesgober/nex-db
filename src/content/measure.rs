@@ -66,12 +66,6 @@ fn measure_memory_by_index() {
     let n = n();
     let heads = heads(n);
     let start = live();
-    let lists = lists::ListIndex::new();
-    for head in &heads {
-        lists.update(head);
-    }
-    report("listing index", live() - start, n);
-    let start = live();
     let mut index = TypeIndex::default();
     let types = Types::default();
     for head in &heads {
@@ -80,7 +74,7 @@ fn measure_memory_by_index() {
             .unwrap();
     }
     report("type index", live() - start, n);
-    drop((lists, index));
+    drop(index);
 }
 
 #[test]

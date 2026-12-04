@@ -91,8 +91,12 @@ impl Memory {
         self.listing_rows
     }
 
-    /// Values of unique fields held for their checks: grows with published
-    /// entities of types that have unique fields.
+    /// Values of unique fields held for their checks. 0 since 0.9.9: they
+    /// are read from the store and hold no memory.
+    #[deprecated(
+        since = "0.9.9",
+        note = "unique values are read from the store; always 0"
+    )]
     #[must_use]
     pub const fn unique_values(&self) -> usize {
         self.unique_values
@@ -111,13 +115,20 @@ impl Memory {
         self.search_words
     }
 
-    /// Entities with a parent in a page tree.
+    /// Entities with a parent in a page tree. 0 since 0.9.9: the page tree
+    /// is read from the store and holds no memory.
+    #[deprecated(
+        since = "0.9.9",
+        note = "the page tree is read from the store; always 0"
+    )]
     #[must_use]
     pub const fn children(&self) -> usize {
         self.children
     }
 
-    /// Scheduled changes waiting.
+    /// Scheduled changes waiting. 0 since 0.9.9: schedules are read from
+    /// the store and hold no memory.
+    #[deprecated(since = "0.9.9", note = "schedules are read from the store; always 0")]
     #[must_use]
     pub const fn scheduled(&self) -> usize {
         self.scheduled

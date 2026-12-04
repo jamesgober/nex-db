@@ -6,6 +6,24 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-12-04
+
+Unique values, the page tree, and schedules are read from the store, so they hold no memory.
+
+### Changed
+
+- Each unique value of a published entity, each entity's place under its parent, and each schedule is a key in the content store, written in the same batch as the entity. Memory no longer grows with entities that use them: a reopened database of 100,000 posts with a unique slug, a parent, and a schedule held 1,007 bytes per post in 0.9.8 and 9 now (1,071 and 10 at 1,000,000). A store from an older version has the keys written at its first open.
+- Costs, measured on Windows: a publish refused because another entity holds the value takes 2.6 us (1.9 before); the children of a page, 20 of them, take 3.2 us (0.17 before); a publish that changes a published unique value reads the old revision once.
+
+### Added
+
+- `Content::try_children(id) -> Result<Vec<EntityId>>`: the children of an entity, read from the store.
+
+### Deprecated
+
+- `Content::children`: use `try_children`. It returns no children when the store cannot be read.
+- `Memory::unique_values`, `Memory::children`, and `Memory::scheduled` return 0.
+
 ## [0.9.8] - 2026-12-04
 
 The stores' write buffers hold their keys and values in large chunks (lsm-db 1.8).
@@ -439,7 +457,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.8...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.9...HEAD
+[0.9.9]: https://github.com/jamesgober/nex-db/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/jamesgober/nex-db/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/jamesgober/nex-db/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/jamesgober/nex-db/compare/v0.9.5...v0.9.6

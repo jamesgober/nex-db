@@ -9,10 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{
-    entity::{Body, Head, Value},
-    locale::Locale,
-};
+use super::entity::{Body, Head, Value};
 use crate::{
     core::codec::{Reader, Writer},
     error::{Error, Result},
@@ -559,98 +556,54 @@ pub(crate) fn unique_key(kind: &str, field: &str, value: &Value) -> Vec<u8> {
     key
 }
 
-/// The unique keys one published locale of an entity holds: its locale,
-/// the revision they were read from, and the keys.
-type Held = (Locale, u32, Vec<Vec<u8>>);
+/// The key prefix of `collection`'s unique values in the content store.
+pub(crate) fn unique_prefix(collection: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(5);
+    key.extend_from_slice(&collection.to_be_bytes());
+    key.push(b'u');
+    key
+}
 
-/// Derived indexes over the heads that types need: unique values of
-/// published bodies, and the entity of each singleton type.
+/// The store key of unique key `key` (which starts with `u`) in
+/// `collection`. Its value is the id of the published entity holding it.
+pub(crate) fn unique_store_key(collection: u32, key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + key.len());
+    out.extend_from_slice(&collection.to_be_bytes());
+    out.extend_from_slice(key);
+    out
+}
+
+/// The entity a stored unique value names.
+pub(crate) fn decode_holder(value: &[u8]) -> Result<EntityId> {
+    <[u8; 16]>::try_from(value)
+        .map(EntityId::from_bytes)
+        .map_err(|_| Error::corrupt("a unique value's entity", 0))
+}
+
+/// Entities by type, counted, with one of them: for singleton types. The
+/// unique values are keys in the content store.
 #[derive(Debug, Default)]
 pub(crate) struct TypeIndex {
-    unique: HashMap<Vec<u8>, EntityId>,
-    /// Each entity's unique keys by published locale, to drop them when it
-    /// changes and to keep them while its published revision does not.
-    held: HashMap<EntityId, Vec<Held>>,
-    /// Entities by type, counted, with one of them. Counted on the write
-    /// that creates an entity (`new` in [`update`](Self::update)) and on
-    /// its delete, so no set of every entity is kept.
+    /// Counted on the write that creates an entity and on its delete, so no
+    /// set of every entity is kept.
     kinds: HashMap<String, (usize, EntityId)>,
 }
 
 impl TypeIndex {
-    /// Place `head` as it now is; `new` when this is the entity's first
-    /// head (the store held none before the write). `published` reads the
-    /// body of one of its published revisions; it is called only for a type
-    /// with a unique field, and only for a locale whose published revision
-    /// changed.
-    pub(crate) fn update(
-        &mut self,
-        types: &Types,
-        head: &Head,
-        new: bool,
-        mut published: impl FnMut(Locale, u32) -> Result<Body>,
-    ) -> Result<()> {
-        if new {
-            let entry = self.kinds.entry(head.kind.clone()).or_insert((0, head.rid));
-            entry.0 += 1;
-        }
-        let old = self.held.remove(&head.rid).unwrap_or_default();
-        let mut next = Vec::new();
-        if types.has_unique(&head.kind) {
-            for variant in &head.variants {
-                let Some(p) = &variant.published else {
-                    continue;
-                };
-                let kept = old
-                    .iter()
-                    .find(|(l, n, _)| *l == variant.locale && *n == p.revision);
-                let keys = match kept {
-                    Some((_, _, keys)) => keys.clone(),
-                    None => types.unique_keys(&head.kind, &published(variant.locale, p.revision)?),
-                };
-                next.push((variant.locale, p.revision, keys));
-            }
-        }
-        self.release(head.rid, old);
-        for (_, _, keys) in &next {
-            for key in keys {
-                let _ = self.unique.insert(key.clone(), head.rid);
-            }
-        }
-        if !next.is_empty() {
-            let _ = self.held.insert(head.rid, next);
-        }
-        Ok(())
+    /// Count `head`, a new entity (the store held no head for it before).
+    pub(crate) fn add(&mut self, head: &Head) {
+        let entry = self.kinds.entry(head.kind.clone()).or_insert((0, head.rid));
+        entry.0 += 1;
     }
 
-    fn release(&mut self, rid: EntityId, held: Vec<Held>) {
-        for key in held.into_iter().flat_map(|(_, _, keys)| keys) {
-            if self.unique.get(&key) == Some(&rid) {
-                let _ = self.unique.remove(&key);
-            }
-        }
-    }
-
-    /// Forget `rid`, of type `kind`: it was deleted.
-    pub(crate) fn remove(&mut self, rid: EntityId, kind: &str) {
-        let held = self.held.remove(&rid).unwrap_or_default();
-        self.release(rid, held);
+    /// Forget an entity of type `kind`: it was deleted.
+    pub(crate) fn remove(&mut self, kind: &str) {
         if let Some(entry) = self.kinds.get_mut(kind) {
             entry.0 = entry.0.saturating_sub(1);
             if entry.0 == 0 {
                 let _ = self.kinds.remove(kind);
             }
         }
-    }
-
-    /// Unique values held now.
-    pub(crate) fn unique_values(&self) -> usize {
-        self.unique.len()
-    }
-
-    /// The published entity holding unique `key`, if any.
-    pub(crate) fn holder(&self, key: &[u8]) -> Option<EntityId> {
-        self.unique.get(key).copied()
     }
 
     /// How many entities of `kind` exist, and one of them.

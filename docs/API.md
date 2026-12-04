@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.8" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.9" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.8", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.9", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -917,8 +917,10 @@ the content engine never checks auth data itself.
 
 An entity has an optional parent and an order among its parent's children,
 set with `Entity::parent(id)` and `Entity::order(i64)`, or later with
-`set_parent(id, Option<EntityId>)` and `set_order(id, i64)` (tx). `children(id)`
-lists the children in any status, lowest order first, ties by record id;
+`set_parent(id, Option<EntityId>)` and `set_order(id, i64)` (tx).
+`try_children(id)` lists the children in any status, lowest order first, ties
+by record id, with one store scan (`children(id)`, deprecated since 0.9.9,
+returns none on a read error);
 `ancestors(id)` gives the parent first and the root last. A parent is a
 reference that restricts: it cannot be deleted while it has children. A
 parent that would make a cycle, or a tree deeper than 64, is `Invalid`. The
@@ -964,7 +966,7 @@ or not.
 | `.by_author(a)` | 0.4 | P0 |
 | `.term(t)` | 0.4 | P0 |
 | `.sticky_first()`: sticky entities (`Entity::sticky()`, `set_sticky(id, bool)`, `Entry::sticky()`) first, then the others, each in the listing's order | 0.5 | P0 |
-| `children(id) -> Vec<EntityId>`, `ancestors(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
+| `try_children(id) -> Result<Vec<EntityId>>` (0.9.9; `children(id) -> Vec<EntityId>` deprecated), `ancestors(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
 | `referenced_by(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
 | `stream(Listing) -> Stream`, an iterator of `Result<Entry>` reading page by page, for sitemaps and feeds | 0.5 | P1 |
 | `search(locale, &Search) -> Result<Hits>` | 0.5 | P1 |
@@ -1042,7 +1044,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | Call | Since | Grade |
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
-| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `search_documents`, `search_words`, `children`, `scheduled`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
+| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only | 0.4 | P2 |
 

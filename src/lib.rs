@@ -128,6 +128,8 @@ macro_rules! crash_point {
 #[cfg(feature = "auth")]
 mod auth;
 mod backup;
+#[cfg(any(feature = "auth", feature = "content"))]
+mod budget;
 #[cfg(feature = "content")]
 mod content;
 mod core;

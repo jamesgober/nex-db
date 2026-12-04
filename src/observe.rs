@@ -59,20 +59,63 @@ pub struct Memory {
     pub(crate) ship_buffer_bytes: usize,
     pub(crate) feed_commits: usize,
     pub(crate) feed_bytes: usize,
+    pub(crate) budget_bytes: usize,
+    pub(crate) entry_cache_bytes: usize,
+    pub(crate) route_cache_bytes: usize,
 }
 
 impl Memory {
-    /// Routes held decoded (bounded: 65,536 per space).
+    /// The memory budget, in bytes (see
+    /// [`Builder::memory_budget`](crate::Builder::memory_budget)). Since
+    /// 0.9.11.
+    #[must_use]
+    pub const fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// What the parts the budget bounds hold now: the sum of
+    /// [`store_write_buffer_bytes`](Self::store_write_buffer_bytes),
+    /// [`store_cache_bytes`](Self::store_cache_bytes),
+    /// [`entry_cache_bytes`](Self::entry_cache_bytes), and
+    /// [`route_cache_bytes`](Self::route_cache_bytes). It stays within
+    /// [`budget_bytes`](Self::budget_bytes) but for the write buffers'
+    /// per-record overhead and the 256 KiB floor per store. Since 0.9.11.
+    #[must_use]
+    pub const fn budget_held_bytes(&self) -> usize {
+        self.store_write_buffer_bytes
+            + self.store_cache_bytes
+            + self.entry_cache_bytes
+            + self.route_cache_bytes
+    }
+
+    /// Routes held decoded (bounded in bytes by
+    /// [`route_cache_bytes`](Self::route_cache_bytes)'s share).
     #[must_use]
     pub const fn routes_cached(&self) -> usize {
         self.routes_cached
     }
 
-    /// Entities whose published entries are held decoded (bounded: 4,096
-    /// per space).
+    /// The bytes the spaces' route caches are charged: each route's path
+    /// and site plus a fixed allowance. Bounded by an eighth of the budget.
+    /// Since 0.9.11.
+    #[must_use]
+    pub const fn route_cache_bytes(&self) -> usize {
+        self.route_cache_bytes
+    }
+
+    /// Entities whose published entries are held decoded (bounded in bytes
+    /// by [`entry_cache_bytes`](Self::entry_cache_bytes)'s share).
     #[must_use]
     pub const fn entries_cached(&self) -> usize {
         self.entries_cached
+    }
+
+    /// The bytes the spaces' entry caches are charged: each entry's
+    /// estimated heap plus a fixed allowance. Bounded by an eighth of the
+    /// budget. Since 0.9.11.
+    #[must_use]
+    pub const fn entry_cache_bytes(&self) -> usize {
+        self.entry_cache_bytes
     }
 
     /// Entities in the listing indexes. 0 since 0.9.6: listings are read
@@ -161,10 +204,11 @@ impl Memory {
         self.stores
     }
 
-    /// The most the stores' write buffers and block caches hold together
-    /// (12 MiB per store, counting key and value bytes): a bound, not what
-    /// they hold now. [`store_held_bytes`](Self::store_held_bytes) is what
-    /// they hold now.
+    /// The most the stores' write buffers and block cache hold together,
+    /// counting key and value bytes: a bound, not what they hold now. Since
+    /// 0.9.11 the write buffers' shares of the budget plus the one block
+    /// cache (12 MiB per store before).
+    /// [`store_held_bytes`](Self::store_held_bytes) is what they hold now.
     #[must_use]
     pub const fn store_buffer_bytes(&self) -> usize {
         self.store_buffer_bytes
@@ -187,20 +231,26 @@ impl Memory {
     /// values are copied into (4 KiB growing to 256 KiB; a key or value of
     /// 32 KiB or more has an allocation of its own), 40 to 50 bytes per
     /// record, and room allocated but not yet filled. Each falls to zero when
-    /// its store flushes, at 4 MiB of key and value bytes.
+    /// its store flushes, at its share of the budget in key and value bytes
+    /// (at most 4 MiB).
     #[must_use]
     pub const fn store_write_buffer_bytes(&self) -> usize {
         self.store_write_buffer_bytes
     }
 
-    /// The bytes the stores' block caches hold (bounded: 8 MiB per store).
+    /// The bytes the block cache holds. Since 0.9.11 one cache, half the
+    /// budget, shared by every store (8 MiB per store before).
     #[must_use]
     pub const fn store_cache_bytes(&self) -> usize {
         self.store_cache_bytes
     }
 
-    /// The heap the block indexes of the stores' runs hold: one entry per
-    /// 4 KiB block on disk, so it grows with the data.
+    /// The heap the stores' runs' block indexes and bloom filters hold
+    /// (with those of runs retired but still being read): one index entry
+    /// per 4 KiB block on disk and about 10 bits of filter per key. It is
+    /// outside the memory budget and grows with the data: about 16 bytes
+    /// per entity, measured at 1,000,000 and 10,000,000 published pages
+    /// with a path.
     #[must_use]
     pub const fn store_index_bytes(&self) -> usize {
         self.store_index_bytes

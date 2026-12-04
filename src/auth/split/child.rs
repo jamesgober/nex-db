@@ -84,6 +84,7 @@ impl Host {
             &root,
             DEFAULT_REALM.id,
             max_sessions,
+            lsm_db::LsmConfig::default(),
         )?;
         Ok(Host {
             dir,
@@ -125,6 +126,7 @@ impl Host {
             &self.root.sub(&label),
             collection,
             self.max_sessions,
+            lsm_db::LsmConfig::default(),
         )?;
         engine.adopt(definition)?;
         let slot = self

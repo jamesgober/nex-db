@@ -107,21 +107,18 @@ impl EngineId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Conflict;
 
-/// Implemented once per engine.
-/// The most one store's write buffer and block cache hold (lsm-db's
-/// defaults, which every store here uses).
-#[cfg(any(feature = "auth", feature = "content"))]
-pub(crate) const STORE_BUFFERS: usize =
-    lsm_db::DEFAULT_MEMTABLE_CAPACITY + lsm_db::DEFAULT_BLOCK_CACHE_CAPACITY;
-
-/// Add what `store` holds in memory to `out`.
+/// Add what `store` holds in memory to `out`. A block cache shared by the
+/// database's stores is counted once, by [`Database::memory`](crate::Database::memory).
 #[cfg(any(feature = "auth", feature = "content"))]
 pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     let usage = store.memory();
     out.stores += 1;
-    out.store_buffer_bytes += STORE_BUFFERS;
+    out.store_buffer_bytes += usage.memtable_capacity();
     out.store_write_buffer_bytes += usage.memtable_bytes() + usage.memtable_reserved_bytes();
-    out.store_cache_bytes += usage.block_cache_bytes();
+    if !usage.block_cache_shared() {
+        out.store_buffer_bytes += usage.block_cache_capacity();
+        out.store_cache_bytes += usage.block_cache_bytes();
+    }
     out.store_index_bytes +=
         usage.run_index_bytes() + usage.run_filter_bytes() + usage.retired_bytes();
     out.store_compaction_bytes += usage.compaction_bytes();
@@ -129,6 +126,7 @@ pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     out.store_retired_runs += usage.retired_runs();
 }
 
+/// Implemented once per engine.
 pub(crate) trait Engine: Send + Sync {
     /// The engine's fixed id.
     fn id(&self) -> EngineId;
@@ -187,6 +185,24 @@ pub(crate) trait Engine: Send + Sync {
     /// Add what the engine holds in memory to `out`. Engines in another
     /// process add nothing.
     fn memory(&self, _out: &mut crate::observe::Memory) {}
+
+    /// The stores this engine opens in this process, and how many of them
+    /// are a space's, for dividing the memory budget.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    fn budget_parts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Take this engine's part of the memory budget: its store's write
+    /// buffer and, for a space, its caches.
+    ///
+    /// # Errors
+    ///
+    /// A store's error when lowering its write buffer flushes it.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    fn set_shares(&self, _shares: crate::budget::Shares) -> Result<()> {
+        Ok(())
+    }
 
     /// Heap the engine keeps for running snapshots (its versions overlay),
     /// for the cap on it. Engines in another process keep their own.

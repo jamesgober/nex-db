@@ -1,7 +1,8 @@
 //! Routes kept decoded, so a path resolved before takes no store read.
 //!
-//! The store holds every route; this cache holds at most `capacity` of
-//! them, as the store holds them now (the latest state). A reader uses a
+//! The store holds every route; this cache holds at most `capacity` bytes
+//! of them (each route charged its path, its site, and a fixed allowance
+//! for its slot), as the store holds them now (the latest state). A reader uses a
 //! cached route only for a path the snapshot overlay does not track;
 //! otherwise the overlay answers (see `ContentEngine::route_at`).
 //!
@@ -17,11 +18,11 @@
 //! cache drops every route not used since the last sweep and clears the
 //! marks of the rest, then, if that left more than seven eighths, drops
 //! more in map order. A sweep visits every route, at most once per
-//! `capacity / 8` fills. A path that does not exist is never cached: the
-//! store's bloom filters answer it.
+//! `capacity / 8` bytes of fills. A path that does not exist is never
+//! cached: the store's bloom filters answer it. The capacity is the space's
+//! share of the database's memory budget and changes when spaces are added.
 //!
-//! Cost: memory for up to `capacity` routes (with the store's block cache,
-//! about 11 to 13 MB measured with every path of a large space read once);
+//! Cost: memory for up to `capacity` bytes of routes;
 //! a read-locked lookup on every read; on every apply, one write-locked
 //! removal per changed path; a miss is one store read (about 5 µs when the
 //! store's block is not cached, under 0.5 µs when it is).
@@ -30,7 +31,7 @@ use std::{
     collections::HashMap,
     sync::{
         PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -42,11 +43,23 @@ struct Cached {
     used: AtomicBool,
 }
 
+/// What a cached route is charged besides its path and site bytes: the
+/// cached value, the path's box, and the hash table slot with the
+/// allocator's overhead (an estimate).
+const ROUTE_OVERHEAD: usize = std::mem::size_of::<Cached>() + std::mem::size_of::<Box<str>>() + 48;
+
+/// The bytes a route at `path` on `site` is charged.
+fn charge(site: &str, path: &str) -> usize {
+    ROUTE_OVERHEAD + site.len() + path.len()
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     /// Routes by site, then path.
     sites: HashMap<Box<str>, HashMap<Box<str>, Cached>>,
     len: usize,
+    /// The routes' charges.
+    bytes: usize,
 }
 
 impl Inner {
@@ -54,6 +67,7 @@ impl Inner {
         if let Some(paths) = self.sites.get_mut(site) {
             if paths.remove(path).is_some() {
                 self.len -= 1;
+                self.bytes -= charge(site, path);
                 if paths.is_empty() {
                     let _ = self.sites.remove(site);
                 }
@@ -61,36 +75,49 @@ impl Inner {
         }
     }
 
-    /// Make room for one more: drop the routes not used since the last
-    /// sweep, then more if needed, down to `keep`.
+    /// Make room: drop the routes not used since the last sweep, then more
+    /// if needed, down to `keep` bytes.
     fn sweep(&mut self, keep: usize) {
-        let mut len = 0;
-        for paths in self.sites.values_mut() {
-            paths.retain(|_, cached| cached.used.swap(false, Ordering::Relaxed));
-            len += paths.len();
+        let (mut len, mut bytes) = (0, 0);
+        for (site, paths) in &mut self.sites {
+            paths.retain(|path, cached| {
+                let used = cached.used.swap(false, Ordering::Relaxed);
+                if used {
+                    len += 1;
+                    bytes += charge(site, path);
+                }
+                used
+            });
         }
-        for paths in self.sites.values_mut() {
-            if len <= keep {
+        for (site, paths) in &mut self.sites {
+            if bytes <= keep {
                 break;
             }
-            let over = len - keep;
-            let doomed: Vec<Box<str>> = paths.keys().take(over).cloned().collect();
+            let mut doomed = Vec::new();
+            for path in paths.keys() {
+                if bytes <= keep {
+                    break;
+                }
+                bytes -= charge(site, path);
+                len -= 1;
+                doomed.push(path.clone());
+            }
             for path in doomed {
                 let _ = paths.remove(&path);
-                len -= 1;
             }
         }
         self.sites.retain(|_, paths| !paths.is_empty());
         self.len = len;
+        self.bytes = bytes;
     }
 }
 
-/// Decoded routes by site and path, at most `capacity` of them.
+/// Decoded routes by site and path, at most `capacity` bytes of them.
 #[derive(Debug)]
 pub(crate) struct RouteCache {
     inner: RwLock<Inner>,
     generation: AtomicU64,
-    capacity: usize,
+    capacity: AtomicUsize,
 }
 
 /// The generation seen before a store read, for [`RouteCache::fill`].
@@ -98,18 +125,28 @@ pub(crate) struct RouteCache {
 pub(crate) struct Ticket(u64);
 
 impl RouteCache {
-    /// A cache of up to `capacity` routes (0: none).
+    /// A cache of up to `capacity` bytes of routes (0: none).
     pub(crate) fn new(capacity: usize) -> Self {
         RouteCache {
             inner: RwLock::new(Inner::default()),
             generation: AtomicU64::new(0),
-            capacity,
+            capacity: AtomicUsize::new(capacity),
+        }
+    }
+
+    /// Hold at most `capacity` bytes from now on, dropping routes now if
+    /// it holds more.
+    pub(crate) fn set_capacity(&self, capacity: usize) {
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        self.capacity.store(capacity, Ordering::Relaxed);
+        if inner.bytes > capacity {
+            inner.sweep(capacity - capacity.div_ceil(8));
         }
     }
 
     /// The cached route at `path` on `site`. Allocates nothing.
     pub(crate) fn get(&self, site: &str, path: &str) -> Option<RouteEntry> {
-        if self.capacity == 0 {
+        if self.capacity.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
@@ -127,18 +164,17 @@ impl RouteCache {
 
     /// Cache `entry`, read after `ticket`, unless a route changed since.
     pub(crate) fn fill(&self, ticket: Ticket, site: &str, path: &str, entry: RouteEntry) {
-        if self.capacity == 0 {
-            return;
-        }
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if self.generation.load(Ordering::Acquire) != ticket.0 {
-            return;
+        let capacity = self.capacity.load(Ordering::Relaxed);
+        let cost = charge(site, path);
+        if cost > capacity / 8 || self.generation.load(Ordering::Acquire) != ticket.0 {
+            return; // off, too large for the cache, or changed since
         }
         if inner.sites.get(site).is_some_and(|p| p.contains_key(path)) {
             return;
         }
-        if inner.len >= self.capacity {
-            inner.sweep(self.capacity - self.capacity.div_ceil(8));
+        if inner.bytes + cost > capacity {
+            inner.sweep(capacity - capacity.div_ceil(8));
         }
         let _ = inner.sites.entry(Box::from(site)).or_default().insert(
             Box::from(path),
@@ -148,6 +184,7 @@ impl RouteCache {
             },
         );
         inner.len += 1;
+        inner.bytes += cost;
     }
 
     /// Forget `path` on `site`: after an apply wrote its change to the
@@ -164,6 +201,15 @@ impl RouteCache {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .len
+    }
+
+    /// The bytes the cached routes are charged now; never above the
+    /// capacity.
+    pub(crate) fn bytes(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes
     }
 }
 
@@ -191,7 +237,7 @@ mod tests {
 
     #[test]
     fn test_a_fill_after_a_change_is_refused() {
-        let cache = RouteCache::new(8);
+        let cache = RouteCache::new(1 << 20);
         let ticket = cache.ticket();
         cache.forget("s", "/other");
         cache.fill(ticket, "s", "/a", entry(1));
@@ -200,27 +246,37 @@ mod tests {
         assert_eq!(cache.get("s", "/a"), Some(entry(1)));
         cache.forget("s", "/a");
         assert_eq!(cache.get("s", "/a"), None);
-        assert_eq!(cache.len(), 0);
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
     }
 
     #[test]
     fn test_the_cache_stays_within_capacity_and_keeps_what_is_used() {
-        let cache = RouteCache::new(64);
-        for i in 0..64u8 {
+        // Room for 64 routes of paths "/100" to "/163".
+        let capacity = 64 * charge("s", "/100");
+        let cache = RouteCache::new(capacity);
+        for i in 100..164u8 {
             cache.fill(cache.ticket(), "s", &format!("/{i}"), entry(i));
         }
-        assert_eq!(cache.len(), 64);
+        assert_eq!((cache.len(), cache.bytes()), (64, capacity));
         // Read between every two sweeps: kept through all of them.
-        for i in 64..200u8 {
-            for j in 0..8u8 {
+        for i in 164..=255u8 {
+            for j in 100..108u8 {
                 assert!(cache.get("s", &format!("/{j}")).is_some());
             }
             cache.fill(cache.ticket(), "s", &format!("/{i}"), entry(i));
-            assert!(cache.len() <= 64);
+            assert!(cache.bytes() <= capacity);
         }
-        for i in 0..8u8 {
+        for i in 100..108u8 {
             assert_eq!(cache.get("s", &format!("/{i}")), Some(entry(i)));
         }
+        // Lowering the capacity drops routes now.
+        cache.set_capacity(capacity / 4);
+        assert!(cache.bytes() <= capacity / 4);
+        assert!(cache.len() < 16 + 1);
+        // A route larger than an eighth of the capacity is not cached.
+        let long = "/".repeat(capacity / 8);
+        cache.fill(cache.ticket(), "s", &long, entry(1));
+        assert_eq!(cache.get("s", &long), None);
         let off = RouteCache::new(0);
         off.fill(off.ticket(), "s", "/a", entry(1));
         assert_eq!(off.get("s", "/a"), None);

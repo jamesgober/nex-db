@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.10" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.11" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.10", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.11", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -209,9 +209,28 @@ From 0.3 the builder configures what `open` takes by default:
 | `.max_sessions(n)`: sessions and revocations held at once; past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | planned (fixed at the defaults until then) | 4,096; one per CPU |
 | `.idempotency_window(Duration)` | planned, with `commit_with` | 24 hours |
-| `.cache(bytes)` | planned (until then 4,096 entities per space) | 256 MiB |
+| `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
 | `.observer(impl Observer)` | 0.4 | none |
 | `.open() -> Result<Database>` | 0.3 | |
+
+The memory budget is split as follows, and set again whenever a realm or
+space is added, so it holds however many there are:
+
+- Half is one block cache, shared by every store (a realm's accounts, a
+  space's content), so a busy store takes the room an idle one leaves.
+- A quarter is the stores' write buffers, divided evenly, at most 4 MiB and
+  at least 256 KiB each (so 32 stores at the smallest budget take 8 MiB).
+- An eighth is the spaces' entry caches and an eighth their route caches,
+  divided evenly and bounded in bytes.
+
+Outside the budget, each bounded on its own and reported by `db.memory()`:
+the versions kept for snapshots (64 MiB), the change feed (4 MiB), sessions
+(`max_sessions`), and a compaction's buffers. Two parts grow with the data
+instead: the stores' block indexes and bloom filters (`store_index_bytes`,
+about 16 bytes per entity, so about 160 MiB at 10,000,000 entities) and the
+search index (with searchable fields). Size a deployment for the budget plus
+these. An auth engine in a separate process keeps lsm-db's own
+defaults.
 
 Keys are named, never given in configuration. A key the database needs and
 cannot get keeps it closed (`Error::KeyUnavailable`).
@@ -1044,7 +1063,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | Call | Since | Grade |
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
-| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
+| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only | 0.4 | P2 |
 

@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.6" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.7" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.6", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.7", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -1007,8 +1007,8 @@ carry ids and kinds only.
 A `Feed` is an iterator that blocks for the next change; `next_timeout(d)` and
 `try_next()` return `None` when nothing came. `db.position()` returns the
 position of the last visible commit, to start a feed from now. The feed keeps
-the changes of the last 65,536 commits that changed something, since the
-database opened; resuming from an older position fails with
+the changes of the last 65,536 commits that changed something, and since 0.9.7
+at most about 4 MiB of them, since the database opened; resuming from an older position fails with
 `Error::FeedBehind`, and the consumer drops what it built and starts again from
 `db.position()`. Typical use: drop cached pages when an entity they were built
 from changes. Locales and the paths of an entity join `EntityChanged` with
@@ -1042,7 +1042,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | Call | Since | Grade |
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
-| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `search_documents`, `search_words`, `children`, `scheduled`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes`; counts are exact, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
+| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `search_documents`, `search_words`, `children`, `scheduled`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only | 0.4 | P2 |
 

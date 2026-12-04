@@ -114,6 +114,21 @@ pub(crate) struct Conflict;
 pub(crate) const STORE_BUFFERS: usize =
     lsm_db::DEFAULT_MEMTABLE_CAPACITY + lsm_db::DEFAULT_BLOCK_CACHE_CAPACITY;
 
+/// Add what `store` holds in memory to `out`.
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
+    let usage = store.memory();
+    out.stores += 1;
+    out.store_buffer_bytes += STORE_BUFFERS;
+    out.store_write_buffer_bytes += usage.memtable_bytes();
+    out.store_cache_bytes += usage.block_cache_bytes();
+    out.store_index_bytes +=
+        usage.run_index_bytes() + usage.run_filter_bytes() + usage.retired_bytes();
+    out.store_compaction_bytes += usage.compaction_bytes();
+    out.store_runs += usage.runs();
+    out.store_retired_runs += usage.retired_runs();
+}
+
 pub(crate) trait Engine: Send + Sync {
     /// The engine's fixed id.
     fn id(&self) -> EngineId;

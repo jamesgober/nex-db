@@ -2,7 +2,7 @@
 
 > One milestone at a time, each ending with something that runs. Work only on the current milestone. Requirements (FR, NFR) are in [`PLAN.md`](./PLAN.md).
 
-**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.6 are released (GitHub pre-releases).**
+**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.7 are released (GitHub pre-releases).**
 
 ---
 
@@ -146,6 +146,8 @@ What a first production deploy on a shared host needs.
 - [x] 0.9.5: the type index counts kinds without a set of every entity (D-142); `Database::memory` (D-143); versions kept for snapshots capped at 64 MiB, and reclaimed when the oldest snapshot ends (D-144); the memory budget deferred until listings are in the store (D-145).
 - [x] 0.9.6: listings read from the store, a page a bounded scan (D-146).
   - [x] lsm-db 1.5 `scan_limit` (the blocker recorded under 0.4): a scan whose cost follows the rows it returns.
+- [x] 0.9.7: `Memory` reports what the stores hold now, the ship buffer, and the change feed (D-147); the change feed holds at most 4 MiB (D-148).
+  - [x] lsm-db 1.6 (in-place block search on a cache miss) and 1.7 (`Lsm::memory`; a compaction drops the removed runs' cached blocks).
 
 ## 0.10.0 Beta
 

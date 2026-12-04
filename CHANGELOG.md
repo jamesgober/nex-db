@@ -6,6 +6,25 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-04
+
+`Memory` reports what the stores hold now, and the change feed holds at most 4 MiB.
+
+### Added
+
+- `Memory` figures from each store (lsm-db 1.7 `Lsm::memory`), summed: `store_held_bytes`, `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, `store_runs`, and `store_retired_runs`. `store_buffer_bytes` stays, as the bound it always was.
+- `Memory::ship_buffer_bytes`: the buffer of recent commits kept for read replicas after the first `Database::ship` (bounded: 32 MiB of records).
+- `Memory::feed_commits` and `Memory::feed_bytes`: what the change feed keeps.
+
+### Changed
+
+- The change feed keeps at most about 4 MiB of changes as well as at most 65,536 commits. It held about 8 MB at its commit bound in a write loop of content publishes (about 120 bytes per commit), more with long paths, whether or not anything read it. A feed reader that falls further behind gets `Error::FeedBehind` sooner and starts again from `Database::position`, as past the commit bound.
+- Requires lsm-db 1.7. Through it: a point lookup that misses the block cache searches the block it read in place (lsm-db 1.6), and a compaction drops the removed runs' blocks from the cache (lsm-db 1.7).
+
+### Checked
+
+- A write loop of content publishes and sessions under a counting allocator: live heap levels off at 15 to 22 MB with the store on disk going from 40 to 130 MB and back through checkpoints and compactions. With this release `Memory` accounts for all but 0.1 to 0.6 MB of it, against about 8 MB unaccounted before (the change feed).
+
 ## [0.9.6] - 2026-12-04
 
 Listings read from the content store: the listing index no longer grows memory with the number of published entities.
@@ -411,7 +430,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.6...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/jamesgober/nex-db/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/jamesgober/nex-db/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/jamesgober/nex-db/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/jamesgober/nex-db/compare/v0.9.3...v0.9.4

@@ -3,7 +3,7 @@
 //!
 //! Engines report what each commit changed while they apply it; the core
 //! keeps the changes of the last [`FEED_COMMITS`] commits that changed
-//! anything. A reader asks for every change after a [`Position`] and gets
+//! anything, and at most [`FEED_BYTES`] of heap for them. A reader asks for every change after a [`Position`] and gets
 //! [`Error::FeedBehind`] when that is older than what is kept (or than the
 //! last open): it then drops what it built from the feed and starts again
 //! from [`Database::position`](crate::Database::position). Auth changes name
@@ -25,6 +25,29 @@ use crate::{
 /// Commits kept, counting only those that changed something the feed
 /// reports.
 pub(crate) const FEED_COMMITS: usize = 65_536;
+
+/// Heap the kept changes hold at most, as [`commit_bytes`] estimates it.
+/// Small commits reach this bound first (about 35,000 commits of one or two
+/// changes each); commits that name long paths reach it sooner.
+pub(crate) const FEED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The heap a kept commit holds, estimated: its slot in the ring, its shared
+/// slice of changes, and the text a change names, with 16 bytes for the
+/// allocator's own overhead per allocation.
+fn commit_bytes(changes: &[Change]) -> usize {
+    let text = changes
+        .iter()
+        .map(|change| match change {
+            Change::RouteChanged { site, path } => site.capacity() + path.capacity() + 32,
+            _ => 0,
+        })
+        .sum::<usize>();
+    std::mem::size_of::<(Seq, Arc<[Change]>)>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of_val(changes)
+        + 16
+        + text
+}
 
 /// A point in the commit order: a feed resumes after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,6 +119,8 @@ pub enum Change {
 #[derive(Debug, Default)]
 struct Ring {
     commits: VecDeque<(Seq, Arc<[Change]>)>,
+    /// What the kept commits hold, as [`commit_bytes`] counts it.
+    bytes: usize,
     /// Changes at or below this are not kept.
     kept_after: Seq,
     /// The newest commit pushed (with or without changes).
@@ -116,6 +141,7 @@ impl FeedLog {
         FeedLog {
             ring: Mutex::new(Ring {
                 commits: VecDeque::new(),
+                bytes: 0,
                 kept_after: last,
                 last,
             }),
@@ -127,8 +153,17 @@ impl FeedLog {
     pub(crate) fn reset(&self, last: Seq) {
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         ring.commits.clear();
+        ring.commits.shrink_to_fit();
+        ring.bytes = 0;
         ring.kept_after = last;
         ring.last = last;
+    }
+
+    /// The heap the kept changes hold, estimated (at most [`FEED_BYTES`]
+    /// plus one commit), and how many commits they are.
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        (ring.bytes, ring.commits.len())
     }
 
     /// Record what commit `seq` changed. Called in commit order.
@@ -136,11 +171,17 @@ impl FeedLog {
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         ring.last = ring.last.max(seq);
         if !changes.is_empty() {
-            if ring.commits.len() >= FEED_COMMITS {
-                if let Some((dropped, _)) = ring.commits.pop_front() {
+            let bytes = commit_bytes(&changes);
+            // The newest commit is always kept, however large.
+            while !ring.commits.is_empty()
+                && (ring.commits.len() >= FEED_COMMITS || ring.bytes + bytes > FEED_BYTES)
+            {
+                if let Some((dropped, old)) = ring.commits.pop_front() {
+                    ring.bytes -= commit_bytes(&old);
                     ring.kept_after = dropped;
                 }
             }
+            ring.bytes += bytes;
             ring.commits.push_back((seq, changes.into()));
         }
         drop(ring);
@@ -319,19 +360,51 @@ mod tests {
         ));
     }
 
+    /// Past either bound the oldest commits go, a read from before them is
+    /// told how far back the feed reaches, and the rest read in full.
     #[test]
     fn test_a_full_ring_drops_the_oldest_and_says_so() {
         let log = FeedLog::starting_after(0);
+        let each = commit_bytes(&[created(1)]);
+        let kept = FEED_COMMITS.min(FEED_BYTES / each);
         for seq in 1..=(FEED_COMMITS as u64 + 2) {
             log.push(seq, vec![created(1)]);
         }
+        assert_eq!(log.usage(), (kept * each, kept));
+        let oldest = FEED_COMMITS as u64 + 2 - kept as u64;
         let mut out = VecDeque::new();
         assert!(matches!(
-            log.read(1, Some(Duration::ZERO), &mut out),
-            Err(Error::FeedBehind { oldest: 2 })
+            log.read(oldest - 1, Some(Duration::ZERO), &mut out),
+            Err(Error::FeedBehind { oldest: o }) if o == oldest
         ));
-        log.read(2, Some(Duration::ZERO), &mut out).unwrap();
-        assert_eq!(out.len(), FEED_COMMITS);
+        log.read(oldest, Some(Duration::ZERO), &mut out).unwrap();
+        assert_eq!(out.len(), kept);
+    }
+
+    /// Commits naming long paths reach the byte bound first; a commit
+    /// larger than the bound is still kept, alone.
+    #[test]
+    fn test_the_feed_holds_at_most_its_byte_bound() {
+        let route = |len: usize| Change::RouteChanged {
+            site: "main".to_owned(),
+            path: "p".repeat(len),
+        };
+        let log = FeedLog::starting_after(0);
+        for seq in 1..=10 {
+            log.push(seq, vec![route(FEED_BYTES / 4)]);
+        }
+        let (bytes, commits) = log.usage();
+        assert!(bytes <= FEED_BYTES, "{bytes}");
+        assert_eq!(commits, 3);
+        let mut out = VecDeque::new();
+        assert!(log.read(6, Some(Duration::ZERO), &mut out).is_err());
+        log.read(7, Some(Duration::ZERO), &mut out).unwrap();
+        assert_eq!(out.len(), 3);
+
+        log.push(11, vec![route(FEED_BYTES * 2)]);
+        assert_eq!(log.usage().1, 1);
+        log.reset(11);
+        assert_eq!(log.usage(), (0, 0));
     }
 
     #[test]

@@ -24,6 +24,11 @@ use super::record::Seq;
 /// Bytes of records the buffer holds at most.
 pub(crate) const SHIP_BUFFER: usize = 32 * 1024 * 1024;
 
+/// The heap a kept record holds besides its bytes, estimated: its slot in
+/// the queue, the shared allocation's counts, and the allocator's own
+/// overhead.
+const RECORD_OVERHEAD: usize = 64;
+
 #[derive(Debug, Default)]
 struct Held {
     records: VecDeque<(Seq, Arc<[u8]>)>,
@@ -69,6 +74,13 @@ impl ShipBuffer {
         }
     }
 
+    /// The heap the buffer holds, estimated: its records' bytes and
+    /// [`RECORD_OVERHEAD`] each. 0 until the first shipment.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.bytes + held.records.len() * RECORD_OVERHEAD
+    }
+
     /// The records from `from` on, if the buffer holds `from` itself, in
     /// order; `None` when `from` is older than the buffer (or newer than
     /// its last record).
@@ -96,9 +108,11 @@ mod tests {
         let buffer = ShipBuffer::default();
         buffer.push(1, &record(10));
         assert!(buffer.from(1).is_none());
+        assert_eq!(buffer.heap_bytes(), 0);
         buffer.start();
         buffer.push(2, &record(10));
         buffer.push(3, &record(10));
+        assert_eq!(buffer.heap_bytes(), 2 * (10 + RECORD_OVERHEAD));
         let got: Vec<Seq> = buffer.from(2).unwrap().iter().map(|(s, _)| *s).collect();
         assert_eq!(got, [2, 3]);
         assert_eq!(buffer.from(3).unwrap().len(), 1);

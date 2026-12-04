@@ -50,6 +50,15 @@ pub struct Memory {
     pub(crate) sessions: usize,
     pub(crate) stores: usize,
     pub(crate) store_buffer_bytes: usize,
+    pub(crate) store_write_buffer_bytes: usize,
+    pub(crate) store_cache_bytes: usize,
+    pub(crate) store_index_bytes: usize,
+    pub(crate) store_compaction_bytes: usize,
+    pub(crate) store_runs: usize,
+    pub(crate) store_retired_runs: usize,
+    pub(crate) ship_buffer_bytes: usize,
+    pub(crate) feed_commits: usize,
+    pub(crate) feed_bytes: usize,
 }
 
 impl Memory {
@@ -142,10 +151,86 @@ impl Memory {
     }
 
     /// The most the stores' write buffers and block caches hold together
-    /// (12 MiB per store): a bound, not what they hold now.
+    /// (12 MiB per store, counting key and value bytes): a bound, not what
+    /// they hold now. [`store_held_bytes`](Self::store_held_bytes) is what
+    /// they hold now.
     #[must_use]
     pub const fn store_buffer_bytes(&self) -> usize {
         self.store_buffer_bytes
+    }
+
+    /// The heap the stores hold now, estimated: the sum of
+    /// [`store_write_buffer_bytes`](Self::store_write_buffer_bytes),
+    /// [`store_cache_bytes`](Self::store_cache_bytes),
+    /// [`store_index_bytes`](Self::store_index_bytes), and
+    /// [`store_compaction_bytes`](Self::store_compaction_bytes).
+    #[must_use]
+    pub const fn store_held_bytes(&self) -> usize {
+        self.store_write_buffer_bytes
+            + self.store_cache_bytes
+            + self.store_index_bytes
+            + self.store_compaction_bytes
+    }
+
+    /// The heap the stores' write buffers hold: their key and value bytes
+    /// and about 100 bytes per record. Each falls to zero when its store
+    /// flushes, at 4 MiB of key and value bytes.
+    #[must_use]
+    pub const fn store_write_buffer_bytes(&self) -> usize {
+        self.store_write_buffer_bytes
+    }
+
+    /// The bytes the stores' block caches hold (bounded: 8 MiB per store).
+    #[must_use]
+    pub const fn store_cache_bytes(&self) -> usize {
+        self.store_cache_bytes
+    }
+
+    /// The heap the block indexes of the stores' runs hold: one entry per
+    /// 4 KiB block on disk, so it grows with the data.
+    #[must_use]
+    pub const fn store_index_bytes(&self) -> usize {
+        self.store_index_bytes
+    }
+
+    /// The heap the stores' running compactions hold; 0 when none runs.
+    #[must_use]
+    pub const fn store_compaction_bytes(&self) -> usize {
+        self.store_compaction_bytes
+    }
+
+    /// Sorted runs on disk, over every store.
+    #[must_use]
+    pub const fn store_runs(&self) -> usize {
+        self.store_runs
+    }
+
+    /// Runs a compaction replaced that a read in progress still holds.
+    /// Normally 0; a figure that stays up means a read that does not end.
+    #[must_use]
+    pub const fn store_retired_runs(&self) -> usize {
+        self.store_retired_runs
+    }
+
+    /// The heap the buffer of recent commits for read replicas holds
+    /// (bounded: 32 MiB of records). 0 until the first
+    /// [`Database::ship`](crate::Database::ship).
+    #[must_use]
+    pub const fn ship_buffer_bytes(&self) -> usize {
+        self.ship_buffer_bytes
+    }
+
+    /// Recent commits whose changes the change feed keeps for
+    /// [`Database::feed`](crate::Database::feed) (bounded: 65,536).
+    #[must_use]
+    pub const fn feed_commits(&self) -> usize {
+        self.feed_commits
+    }
+
+    /// The heap those changes hold, estimated (bounded: 4 MiB).
+    #[must_use]
+    pub const fn feed_bytes(&self) -> usize {
+        self.feed_bytes
     }
 }
 

@@ -60,7 +60,7 @@ use crate::{
         record::{Section, Seq},
         versions::{Lookup, Prior, Versions},
     },
-    engine::{Conflict, Engine, EngineId, STORE_BUFFERS, Staged},
+    engine::{Conflict, Engine, EngineId, Staged},
     error::{Error, Result},
     feed::Change,
     ids::{AccountId, EntityId},
@@ -1153,8 +1153,7 @@ impl Engine for ContentEngine {
         out.scheduled += self.schedules.len();
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
-        out.stores += 1;
-        out.store_buffer_bytes += STORE_BUFFERS;
+        crate::engine::add_store(out, &self.store);
     }
 }
 

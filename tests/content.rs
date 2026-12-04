@@ -326,6 +326,59 @@ fn test_memory_counts_what_each_structure_holds() {
     );
 }
 
+/// The store figures follow what the stores hold: writes fill the write
+/// buffers, a close flushes them to runs whose indexes stay in memory, and
+/// the ship buffer holds nothing until the first shipment.
+#[test]
+fn test_memory_reports_what_the_stores_hold() {
+    let dir = TempDir::new("store-memory");
+    {
+        let db = Database::open(&dir.0).unwrap();
+        for i in 0..50 {
+            let rid = db
+                .content()
+                .create(
+                    Entity::new("page")
+                        .field("body", "x".repeat(200))
+                        .path(format!("/s/{i}")),
+                )
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+        }
+        let memory = db.memory();
+        assert!(memory.stores() >= 1);
+        assert!(memory.store_write_buffer_bytes() > 50 * 200, "{memory:?}");
+        assert!(memory.store_cache_bytes() <= memory.stores() * (8 << 20));
+        assert_eq!(memory.store_compaction_bytes(), 0);
+        assert_eq!(memory.store_retired_runs(), 0);
+        assert_eq!(
+            memory.store_held_bytes(),
+            memory.store_write_buffer_bytes()
+                + memory.store_cache_bytes()
+                + memory.store_index_bytes()
+                + memory.store_compaction_bytes()
+        );
+        assert_eq!(memory.ship_buffer_bytes(), 0);
+        // Every create and publish changed something the feed reports.
+        assert_eq!(memory.feed_commits(), 100);
+        assert!(memory.feed_bytes() > 100 * 40, "{memory:?}");
+
+        // The ship buffer keeps commits from the first shipment on.
+        let mut shipment = Vec::new();
+        let _ = db.ship(db.position(), &mut shipment).unwrap();
+        let rid = db.content().create(Entity::new("page")).unwrap();
+        let _ = db.content().publish(rid).unwrap();
+        assert!(db.memory().ship_buffer_bytes() > 0);
+    }
+    // The close flushed the write buffers to runs.
+    let db = Database::open(&dir.0).unwrap();
+    let memory = db.memory();
+    assert!(memory.store_runs() >= 1, "{memory:?}");
+    assert!(memory.store_index_bytes() > 0, "{memory:?}");
+    assert_eq!(memory.ship_buffer_bytes(), 0);
+    assert_eq!((memory.feed_commits(), memory.feed_bytes()), (0, 0));
+}
+
 #[test]
 fn test_cached_routes_follow_every_change_and_snapshots_keep_theirs() {
     let dir = TempDir::new("route-cache");

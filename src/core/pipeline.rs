@@ -706,6 +706,11 @@ impl Core {
         Ok(last)
     }
 
+    /// The heap the ship buffer holds (0 until the first shipment).
+    pub(crate) fn ship_buffer_bytes(&self) -> usize {
+        self.ship.heap_bytes()
+    }
+
     /// The records a replica at `from` is missing, with the record `from`
     /// itself first (a replica checks that it holds the same one): from the
     /// ship buffer when it holds `from`, otherwise read from the log while

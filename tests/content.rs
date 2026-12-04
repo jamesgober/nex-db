@@ -1077,7 +1077,7 @@ fn test_page_tree_and_authors() {
             .content()
             .create(Entity::new("page").path("/docs/intro").parent(docs))
             .unwrap();
-        assert_eq!(db.content().children(root), vec![about, docs]);
+        assert_eq!(db.content().try_children(root).unwrap(), vec![about, docs]);
         assert_eq!(db.content().ancestors(intro).unwrap(), vec![docs, root]);
         assert!(db.content().ancestors(root).unwrap().is_empty());
         assert_eq!(
@@ -1095,10 +1095,10 @@ fn test_page_tree_and_authors() {
         );
         // Reorder and move.
         db.commit(|tx| tx.content().set_order(docs, 0)).unwrap();
-        assert_eq!(db.content().children(root), vec![docs, about]);
+        assert_eq!(db.content().try_children(root).unwrap(), vec![docs, about]);
         db.content().set_parent(about, Some(docs)).unwrap();
-        assert_eq!(db.content().children(root), vec![docs]);
-        assert_eq!(db.content().children(docs), vec![intro, about]);
+        assert_eq!(db.content().try_children(root).unwrap(), vec![docs]);
+        assert_eq!(db.content().try_children(docs).unwrap(), vec![intro, about]);
         db.content().set_parent(about, None).unwrap();
 
         // A parent stays while it has children.
@@ -1148,7 +1148,7 @@ fn test_page_tree_and_authors() {
     };
     // Rebuilt at open.
     let db = Database::open(&dir.0).unwrap();
-    assert_eq!(db.content().children(root), vec![docs]);
+    assert_eq!(db.content().try_children(root).unwrap(), vec![docs]);
     assert_eq!(db.content().ancestors(intro).unwrap(), vec![docs, root]);
     assert_eq!(
         db.content()

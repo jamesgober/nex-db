@@ -1,80 +1,93 @@
 //! The page tree: each entity's children, in order.
 //!
-//! Derived, like the listing index: rebuilt from the entity heads at open and
-//! updated as commits apply. Children of one parent are a range of an ordered
-//! set, so `children` never scans entities.
+//! Derived, like the listings: each entity with a parent has one row in the
+//! content store, written in the same batch as its head, so the tree holds
+//! no memory. A row's key: collection, `c`, the parent, the order (as a key
+//! that sorts like the signed number), and the child. The children of one
+//! parent are one range of keys, so `children` never scans entities.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{PoisonError, RwLock},
-};
+use lsm_db::{Batch, Lsm};
 
 use super::entity::Head;
-use crate::ids::EntityId;
+use crate::{
+    error::{Error, Result},
+    ids::EntityId,
+};
+
+const TAG: u8 = b'c';
+/// Bytes of a row's key after its prefix: parent, order, child.
+const ROW: usize = 16 + 8 + 16;
 
 /// An order as a key that sorts like the signed number.
 fn order_key(order: i64) -> u64 {
     (order as u64) ^ (1 << 63)
 }
 
-#[derive(Debug, Default)]
-struct Inner {
-    /// (parent, order, child).
-    rows: BTreeSet<([u8; 16], u64, [u8; 16])>,
-    /// Each child's row, to remove it when the child changes.
-    placed: HashMap<EntityId, ([u8; 16], u64)>,
+/// The key prefix of every row of `collection`.
+pub(crate) fn prefix(collection: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(5 + ROW);
+    key.extend_from_slice(&collection.to_be_bytes());
+    key.push(TAG);
+    key
 }
 
-/// Children by parent.
-#[derive(Debug, Default)]
-pub(crate) struct Tree {
-    inner: RwLock<Inner>,
+/// The key prefix of the rows of `parent`'s children.
+fn parent_prefix(collection: u32, parent: EntityId) -> Vec<u8> {
+    let mut key = prefix(collection);
+    key.extend_from_slice(parent.as_bytes());
+    key
 }
 
-impl Tree {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
+/// `head`'s row, if it has a parent.
+fn row(collection: u32, head: &Head) -> Option<Vec<u8>> {
+    let parent = head.parent?;
+    let mut key = parent_prefix(collection, parent);
+    key.extend_from_slice(&order_key(head.order).to_be_bytes());
+    key.extend_from_slice(head.rid.as_bytes());
+    Some(key)
+}
 
-    /// Entities with a parent now.
-    pub(crate) fn len(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .placed
-            .len()
+/// Write into `batch` the row change of a head changing from `old` to
+/// `new` (`None`: none, or deleted). True when a row changed.
+pub(crate) fn change(
+    batch: &mut Batch,
+    collection: u32,
+    old: Option<&Head>,
+    new: Option<&Head>,
+) -> bool {
+    let before = old.and_then(|h| row(collection, h));
+    let after = new.and_then(|h| row(collection, h));
+    if before == after {
+        return false;
     }
+    if let Some(key) = before {
+        batch.delete(key);
+    }
+    if let Some(key) = after {
+        batch.put(key, []);
+    }
+    true
+}
 
-    /// Drop `rid` as a child.
-    pub(crate) fn remove(&self, rid: EntityId) {
-        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some((parent, order)) = inner.placed.remove(&rid) {
-            let _ = inner.rows.remove(&(parent, order, *rid.as_bytes()));
-        }
+/// Put `head`'s row into `batch`, when it has one (a rebuild).
+pub(crate) fn put(batch: &mut Batch, collection: u32, head: &Head) {
+    if let Some(key) = row(collection, head) {
+        batch.put(key, []);
     }
+}
 
-    /// Place `head` under its parent, if it has one.
-    pub(crate) fn update(&self, head: &Head) {
-        self.remove(head.rid);
-        let Some(parent) = head.parent else {
-            return;
-        };
-        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        let row = (*parent.as_bytes(), order_key(head.order));
-        let _ = inner.rows.insert((row.0, row.1, *head.rid.as_bytes()));
-        let _ = inner.placed.insert(head.rid, row);
-    }
-
-    /// The children of `parent`, lowest order first, ties by record id.
-    pub(crate) fn children(&self, parent: EntityId) -> Vec<EntityId> {
-        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        let p = *parent.as_bytes();
-        inner
-            .rows
-            .range((p, 0, [0; 16])..=(p, u64::MAX, [u8::MAX; 16]))
-            .map(|(_, _, child)| EntityId::from_bytes(*child))
-            .collect()
-    }
+/// The children of `parent`, lowest order first, ties by record id.
+pub(crate) fn children(store: &Lsm, collection: u32, parent: EntityId) -> Result<Vec<EntityId>> {
+    let start = parent_prefix(collection, parent);
+    store
+        .scan_prefix(&start)?
+        .map(|(key, _)| {
+            key.get(start.len() + 8..)
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                .map(EntityId::from_bytes)
+                .ok_or_else(|| Error::corrupt("a page tree key", 0))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -94,23 +107,42 @@ mod tests {
 
     #[test]
     fn test_children_follow_order_then_id_and_moves() {
-        let tree = Tree::new();
-        tree.update(&head(1, None, 0));
-        tree.update(&head(2, Some(1), 5));
-        tree.update(&head(3, Some(1), -5));
-        tree.update(&head(4, Some(1), 5));
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-tree-{}-{}",
+            std::process::id(),
+            crate::core::now_ms()
+        ));
+        let store = Lsm::open(&dir).unwrap();
+        let apply = |old: Option<&Head>, new: Option<&Head>| {
+            let mut batch = Batch::new();
+            let _ = change(&mut batch, 1, old, new);
+            store.write(batch).unwrap();
+        };
         let ids = |p: u8| {
-            tree.children(EntityId::from_bytes([p; 16]))
+            children(&store, 1, EntityId::from_bytes([p; 16]))
+                .unwrap()
                 .iter()
                 .map(|r| r.as_bytes()[0])
                 .collect::<Vec<_>>()
         };
+        apply(None, Some(&head(1, None, 0)));
+        apply(None, Some(&head(2, Some(1), 5)));
+        apply(None, Some(&head(3, Some(1), -5)));
+        apply(None, Some(&head(4, Some(1), 5)));
         assert_eq!(ids(1), [3, 2, 4]);
-        tree.update(&head(3, Some(2), 0));
+        apply(Some(&head(3, Some(1), -5)), Some(&head(3, Some(2), 0)));
         assert_eq!(ids(1), [2, 4]);
         assert_eq!(ids(2), [3]);
-        tree.remove(EntityId::from_bytes([2; 16]));
+        apply(Some(&head(2, Some(1), 5)), None);
         assert_eq!(ids(1), [4]);
+        // Another collection's rows are apart.
+        assert!(
+            children(&store, 2, EntityId::from_bytes([1; 16]))
+                .unwrap()
+                .is_empty()
+        );
         assert!(order_key(-1) < order_key(0) && order_key(0) < order_key(1));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

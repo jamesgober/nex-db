@@ -67,11 +67,8 @@ fn measure_memory_by_index() {
     let heads = heads(n);
     let start = live();
     let mut index = TypeIndex::default();
-    let types = Types::default();
     for head in &heads {
-        index
-            .update(&types, head, true, |_, _| Ok(head.base().draft.clone()))
-            .unwrap();
+        index.add(head);
     }
     report("type index", live() - start, n);
     drop(index);
@@ -124,6 +121,59 @@ fn measure_memory_of_a_reopened_database() {
     println!(
         "memory after resolving every path: {} KiB in all",
         held / 1024
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A reopened database of posts that use the indexes derived from heads:
+/// each has a unique slug, a parent, and a schedule.
+#[test]
+fn measure_memory_of_a_reopened_database_with_indexes() {
+    let n = n();
+    let base = std::env::temp_dir().join(format!("nex-db-measure-ix-{}", std::process::id()));
+    let (full, empty) = (base.join("full"), base.join("empty"));
+    let later = SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
+    {
+        let db = crate::Database::open(&full).unwrap();
+        db.content()
+            .define(
+                Type::new("post")
+                    .field("slug", crate::FieldType::Text)
+                    .unique(),
+            )
+            .unwrap();
+        let root = db.content().create(Entity::new("page")).unwrap();
+        let mut done = 0;
+        while done < n {
+            let batch = (n - done).min(1_000);
+            db.commit(|tx| {
+                for i in done..done + batch {
+                    let rid = tx.content().create(
+                        Entity::new("post")
+                            .field("slug", format!("post-number-{i}"))
+                            .parent(root),
+                    )?;
+                    let _ = tx.content().publish(rid)?;
+                    tx.content().schedule(rid, Action::Unpublish, later)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    }
+    drop(crate::Database::open(&empty).unwrap());
+    let start = live();
+    let db = crate::Database::open(&empty).unwrap();
+    let none = live() - start;
+    drop(db);
+    let start = live();
+    let db = crate::Database::open(&full).unwrap();
+    report(
+        "reopened database, unique slug, parent, schedule",
+        live() - start - none,
+        n,
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&base);

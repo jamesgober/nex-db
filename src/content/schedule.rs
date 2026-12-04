@@ -1,17 +1,25 @@
-//! Scheduled publishing: the schedule index and the thread that fires it.
+//! Scheduled publishing: the schedule rows and the thread that fires them.
 //!
 //! Each locale of an entity can hold one schedule (publish or unpublish at a
-//! time), kept in its head. The index orders every schedule by time; it is
-//! rebuilt from the heads at open and updated as commits apply. One thread
-//! per open database sleeps until the earliest schedule is due (or a commit
-//! changes the earliest), then fires each due schedule in its own commit.
+//! time), kept in its head. Each schedule also has a row in the content
+//! store, written in the same batch as the head, so the schedules hold no
+//! memory: the key is collection, `s`, the time (big-endian), the entity,
+//! the action, and the locale tag, so rows sort by time. The space keeps
+//! only the earliest time in memory. One thread per open database sleeps
+//! until the earliest schedule is due (or a commit changes the schedules),
+//! then fires each due schedule in its own commit.
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    ops::Bound,
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
     time::Duration,
 };
+
+use lsm_db::{Batch, Lsm};
 
 use super::{entity::Action, entity::Head, locale::Locale};
 use crate::{
@@ -27,20 +35,95 @@ use crate::{
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 /// Pause after a schedule could not fire, so a failing one does not spin.
 const BACKOFF: Duration = Duration::from_secs(1);
+/// Due schedules read at a time; the thread reads again after firing them.
+const DUE_PAGE: usize = 1024;
+/// The earliest time when no schedule waits.
+const NONE: u64 = u64::MAX;
 
-/// One schedule as the index orders it: time, entity, locale, action.
-type Row = (u64, EntityId, Locale, Action);
+const TAG: u8 = b's';
 
-#[derive(Debug, Default)]
-struct Index {
-    rows: BTreeSet<Row>,
-    placed: HashMap<EntityId, Vec<Row>>,
+/// One schedule: time, entity, locale, action.
+pub(crate) type Row = (u64, EntityId, Locale, Action);
+
+/// The key prefix of every row of `collection`.
+pub(crate) fn prefix(collection: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(48);
+    key.extend_from_slice(&collection.to_be_bytes());
+    key.push(TAG);
+    key
 }
 
-/// Every schedule of one space, earliest first.
+fn row_key(collection: u32, (at, rid, locale, action): Row) -> Vec<u8> {
+    let mut key = prefix(collection);
+    key.extend_from_slice(&at.to_be_bytes());
+    key.extend_from_slice(rid.as_bytes());
+    key.push(action.code());
+    key.extend_from_slice(locale.as_str().as_bytes());
+    key
+}
+
+fn decode(prefix_len: usize, key: &[u8]) -> Result<Row> {
+    let bad = || Error::corrupt("a schedule key", 0);
+    let rest = key.get(prefix_len..).ok_or_else(bad)?;
+    if rest.len() < 8 + 16 + 1 {
+        return Err(bad());
+    }
+    let (at, rest) = rest.split_at(8);
+    let (rid, rest) = rest.split_at(16);
+    let at = u64::from_be_bytes(at.try_into().map_err(|_| bad())?);
+    let rid = EntityId::from_bytes(rid.try_into().map_err(|_| bad())?);
+    let action = Action::of(rest[0], 0)?.ok_or_else(bad)?;
+    let tag = std::str::from_utf8(&rest[1..]).map_err(|_| bad())?;
+    let locale = Locale::new(tag).map_err(|_| bad())?;
+    Ok((at, rid, locale, action))
+}
+
+/// `head`'s schedules.
+fn rows(head: &Head) -> Vec<Row> {
+    head.variants
+        .iter()
+        .filter_map(|v| v.schedule.map(|(a, at)| (at, head.rid, v.locale, a)))
+        .collect()
+}
+
+/// Write into `batch` the row changes of a head changing from `old` to
+/// `new` (`None`: none, or deleted). True when a row changed.
+pub(crate) fn change(
+    batch: &mut Batch,
+    collection: u32,
+    old: Option<&Head>,
+    new: Option<&Head>,
+) -> bool {
+    let before = old.map(rows).unwrap_or_default();
+    let after = new.map(rows).unwrap_or_default();
+    let mut changed = false;
+    for row in &before {
+        if !after.contains(row) {
+            batch.delete(row_key(collection, *row));
+            changed = true;
+        }
+    }
+    for row in &after {
+        if !before.contains(row) {
+            batch.put(row_key(collection, *row), []);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Put `head`'s rows into `batch` (a rebuild).
+pub(crate) fn put(batch: &mut Batch, collection: u32, head: &Head) {
+    for row in rows(head) {
+        batch.put(row_key(collection, row), []);
+    }
+}
+
+/// The earliest schedule of one space, and the wake signal.
 #[derive(Debug)]
 pub(crate) struct Schedules {
-    inner: Mutex<Index>,
+    /// When the earliest schedule is due; [`NONE`] when none waits.
+    earliest: AtomicU64,
     /// Shared by every space of the database.
     wake: Arc<Wake>,
 }
@@ -48,73 +131,55 @@ pub(crate) struct Schedules {
 impl Schedules {
     pub(crate) fn new(wake: Arc<Wake>) -> Self {
         Schedules {
-            inner: Mutex::new(Index::default()),
+            earliest: AtomicU64::new(NONE),
             wake,
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Index> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Scheduled changes waiting now.
-    pub(crate) fn len(&self) -> usize {
-        self.lock().rows.len()
-    }
-
-    /// Place `head`'s schedules as they now are; wake the thread when the
-    /// earliest one changed.
-    pub(crate) fn update(&self, head: &Head) {
-        let rows: Vec<Row> = head
-            .variants
-            .iter()
-            .filter_map(|v| v.schedule.map(|(a, at)| (at, head.rid, v.locale, a)))
-            .collect();
-        let earlier = {
-            let mut inner = self.lock();
-            let first = inner.rows.first().copied();
-            for row in inner.placed.remove(&head.rid).unwrap_or_default() {
-                let _ = inner.rows.remove(&row);
-            }
-            for row in &rows {
-                let _ = inner.rows.insert(*row);
-            }
-            if !rows.is_empty() {
-                let _ = inner.placed.insert(head.rid, rows);
-            }
-            inner.rows.first().copied() != first
+    /// Read the earliest schedule of `collection` from `store`; wake the
+    /// thread when it changed.
+    pub(crate) fn refresh(&self, store: &Lsm, collection: u32) -> Result<()> {
+        let start = prefix(collection);
+        let end = super::prefix_end(&start);
+        let first = store.scan_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
+        let at = match first.into_iter().next() {
+            Some((key, _)) => decode(start.len(), &key)?.0,
+            None => NONE,
         };
-        if earlier {
+        if self.earliest.swap(at, Ordering::AcqRel) != at {
             self.wake.notify();
         }
-    }
-
-    /// Forget `rid`'s schedules: it was deleted.
-    pub(crate) fn remove(&self, rid: EntityId) {
-        let mut inner = self.lock();
-        for row in inner.placed.remove(&rid).unwrap_or_default() {
-            let _ = inner.rows.remove(&row);
-        }
+        Ok(())
     }
 
     /// When the earliest schedule is due, if there is one.
-    fn next(&self) -> Option<u64> {
-        self.lock().rows.first().map(|r| r.0)
+    pub(crate) fn next(&self) -> Option<u64> {
+        Some(self.earliest.load(Ordering::Acquire)).filter(|at| *at != NONE)
     }
 
-    /// Every schedule due at `now`, earliest first.
-    pub(crate) fn due(&self, now: u64) -> Vec<(u64, EntityId, Locale, Action)> {
-        self.lock()
-            .rows
-            .iter()
-            .take_while(|r| r.0 <= now)
-            .copied()
+    /// Schedules due at `now`, earliest first: at most [`DUE_PAGE`].
+    pub(crate) fn due(store: &Lsm, collection: u32, now: u64) -> Result<Vec<Row>> {
+        let start = prefix(collection);
+        let end = match now.checked_add(1) {
+            Some(after) => {
+                let mut end = start.clone();
+                end.extend_from_slice(&after.to_be_bytes());
+                end
+            }
+            None => super::prefix_end(&start),
+        };
+        store
+            .scan_limit(
+                (Bound::Included(start.clone()), Bound::Excluded(end)),
+                DUE_PAGE,
+            )?
+            .map(|(key, _)| decode(start.len(), &key))
             .collect()
     }
 }
 
-/// Wakes the scheduling thread: a commit changed the earliest schedule, or
-/// the database is closing.
+/// Wakes the scheduling thread: a commit changed the schedules, or the
+/// database is closing.
 #[derive(Debug, Default)]
 pub(crate) struct Wake {
     /// (woken, stopping).

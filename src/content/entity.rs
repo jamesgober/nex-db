@@ -659,7 +659,7 @@ impl Action {
         }
     }
 
-    fn of(code: u8, at: u64) -> Result<Option<Action>> {
+    pub(crate) fn of(code: u8, at: u64) -> Result<Option<Action>> {
         Ok(match code {
             0 => None,
             1 => Some(Action::Publish),

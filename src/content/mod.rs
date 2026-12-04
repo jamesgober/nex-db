@@ -12,6 +12,8 @@
 
 mod cache;
 pub(crate) mod entity;
+#[cfg(all(test, nex_latency))]
+mod latency;
 pub(crate) mod lists;
 pub(crate) mod locale;
 #[cfg(all(test, nex_measure))]
@@ -29,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::SystemTime,
 };
@@ -47,7 +49,6 @@ use self::{
     route_cache::RouteCache,
     schedule::{Schedules, Wake},
     search::{Hits, Search, SearchIndex},
-    tree::Tree,
     types::{Rule, Type, TypeIndex, Types},
 };
 use crate::{
@@ -129,6 +130,12 @@ const META_APPLIED: &[u8] = b"\0meta/applied";
 /// rows, or one a build without them wrote to, has another value or none,
 /// and its rows are built again at open.
 const META_LISTS: &[u8] = b"\0meta/lists";
+
+/// Key of the sequence number the page tree, schedule, and unique value
+/// rows were last written at: equal to [`META_APPLIED`] when they follow
+/// every head. A store from before them, or one a build without them wrote
+/// to, has another value or none, and its rows are built again at open.
+const META_INDEXES: &[u8] = b"\0meta/indexes";
 
 /// Heads read at a time when a store opens, and listing rows written at a
 /// time when they are built.
@@ -310,17 +317,19 @@ pub(crate) struct ContentEngine {
     /// Keeps a checkpoint's mark from interleaving with an apply's batch.
     writing: Mutex<()>,
     routes: RouteCache,
-    /// Children by parent.
-    tree: Tree,
     /// Published bodies by locale, word by word.
     search: SearchIndex,
-    /// Every schedule, earliest first.
+    /// The earliest schedule; the schedules are rows in the store.
     schedules: Schedules,
     /// The space's default locale and fallback chains.
     space: RwLock<SpaceSpec>,
     /// The space's types, and what they index.
     types: RwLock<Types>,
     type_index: Mutex<TypeIndex>,
+    /// False while the unique value rows are written again for changed
+    /// types: a checkpoint then leaves [`META_INDEXES`] behind, so a crash
+    /// before they are done builds them again at open.
+    indexes_follow: AtomicBool,
     /// Entity head versions kept for running snapshots.
     versions: Versions,
     /// Published entries read lately, decoded.
@@ -346,7 +355,6 @@ impl ContentEngine {
     pub(crate) fn open(dir: &Path, collection: u32, wake: Arc<Wake>) -> Result<Self> {
         let store = Lsm::open(dir)?;
         let applied = read_mark(&store, META_APPLIED)?.unwrap_or(0);
-        let tree = Tree::new();
         let search = SearchIndex::new();
         let schedules = Schedules::new(wake);
         let types = match store.get(types_key(collection))? {
@@ -360,6 +368,13 @@ impl ContentEngine {
         let rebuild = read_mark(&store, META_LISTS)? != Some(applied);
         if rebuild {
             drop_rows(&store, &lists::prefix(collection))?;
+        }
+        // The same for the page tree, schedule, and unique value rows.
+        let reindex = read_mark(&store, META_INDEXES)? != Some(applied);
+        if reindex {
+            drop_rows(&store, &tree::prefix(collection))?;
+            drop_rows(&store, &schedule::prefix(collection))?;
+            drop_rows(&store, &types::unique_prefix(collection))?;
         }
         let mut rows = Batch::new();
         let mut pending = 0;
@@ -379,21 +394,40 @@ impl ContentEngine {
             for (key, value) in heads {
                 last = Some(key);
                 let head = Head::decode(&value, applied)?;
+                let legacy = Head::is_legacy(&value);
                 if rebuild {
                     lists::change(&mut rows, collection, None, Some(&head))?;
+                }
+                if reindex {
+                    tree::put(&mut rows, collection, &head);
+                    schedule::put(&mut rows, collection, &head);
+                    for (locale, n) in unique_published(&types, &head) {
+                        let keys = unique_keys_at(
+                            &store,
+                            collection,
+                            &types,
+                            (&head, legacy),
+                            locale,
+                            n,
+                            &HashMap::new(),
+                        )?;
+                        for key in keys {
+                            rows.put(
+                                types::unique_store_key(collection, &key),
+                                head.rid.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                if rebuild || reindex {
                     pending += 1;
                     if pending == OPEN_PAGE {
                         store.write(std::mem::take(&mut rows))?;
                         pending = 0;
                     }
                 }
-                tree.update(&head);
-                schedules.update(&head);
                 published_ms = published_ms.max(head.last_published_ms());
-                let legacy = Head::is_legacy(&value);
-                type_index.update(&types, &head, true, |locale, n| {
-                    published_body(&store, collection, &head, legacy, locale, n)
-                })?;
+                type_index.add(&head);
                 search.update(&types, &head, false, |locale, n| {
                     published_body(&store, collection, &head, legacy, locale, n)
                 })?;
@@ -424,8 +458,14 @@ impl ContentEngine {
         }
         if rebuild {
             rows.put(META_LISTS, applied.to_le_bytes());
+        }
+        if reindex {
+            rows.put(META_INDEXES, applied.to_le_bytes());
+        }
+        if rebuild || reindex {
             store.write(rows)?;
         }
+        schedules.refresh(&store, collection)?;
         let space = match store.get(space_key(collection))? {
             Some(bytes) => SpaceSpec::decode(&bytes, applied)?,
             None => SpaceSpec::default(),
@@ -441,12 +481,12 @@ impl ContentEngine {
             durable: AtomicU64::new(applied),
             writing: Mutex::new(()),
             routes: RouteCache::new(ROUTE_CACHE),
-            tree,
             search,
             schedules,
             space: RwLock::new(space),
             types: RwLock::new(types),
             type_index: Mutex::new(type_index),
+            indexes_follow: AtomicBool::new(true),
             versions: Versions::new(),
             cache: EntryCache::new(ENTRY_CACHE),
             conflicts: ConflictTable::new(),
@@ -622,25 +662,152 @@ impl ContentEngine {
 
     /// Every head in the store, each with whether it is a record from 0.1
     /// to 0.3.
-    /// Write into `batch` the listing rows of the head at `key` changing
-    /// to `new` (`None`: deleted). `prior` is what the versions held before
-    /// the write; without it (a replay of a commit recorded already) the
-    /// store's head is the one replaced. Returns whether the entity is new.
-    fn list_change(
+    /// Write into `batch` the rows derived from the head at `key` changing
+    /// to `new` (`None`: deleted; with whether its bodies are its drafts):
+    /// listing, page tree, and schedule rows; and note in `derived` the
+    /// unique values it releases and claims. `prior` is what the versions
+    /// held before the write; without it (a replay of a commit recorded
+    /// already) the store's head is the one replaced. Returns whether the
+    /// entity is new.
+    fn derive(
         &self,
         batch: &mut Batch,
+        derived: &mut Derived<'_>,
         key: &[u8],
         prior: Option<Prior>,
-        new: Option<&Head>,
+        new: Option<(&Head, bool)>,
         seq: Seq,
     ) -> Result<bool> {
         let (old, created) = match prior {
             Some(prior) => (prior.value, prior.new),
             None => (self.store.get(key)?.map(Arc::from), false),
         };
+        let legacy = old.as_deref().is_some_and(Head::is_legacy);
         let old = old.map(|value| Head::decode(&value, seq)).transpose()?;
-        lists::change(batch, self.collection, old.as_ref(), new)?;
+        let head = new.map(|(head, _)| head);
+        lists::change(batch, self.collection, old.as_ref(), head)?;
+        let _ = tree::change(batch, self.collection, old.as_ref(), head);
+        derived.schedules |= schedule::change(batch, self.collection, old.as_ref(), head);
+        self.unique_change(derived, old.as_ref().map(|h| (h, legacy)), new)?;
         Ok(created)
+    }
+
+    /// Note in `derived` the unique values a head changing from `old` to
+    /// `new` releases and claims. A published locale whose revision stays
+    /// keeps its values without a read.
+    fn unique_change(
+        &self,
+        derived: &mut Derived<'_>,
+        old: Option<(&Head, bool)>,
+        new: Option<(&Head, bool)>,
+    ) -> Result<()> {
+        let types = &derived.types;
+        let before = old.map_or_else(Vec::new, |(h, _)| unique_published(types, h));
+        let after = new.map_or_else(Vec::new, |(h, _)| unique_published(types, h));
+        let mut released = Vec::new();
+        if let Some((head, legacy)) = old {
+            for (locale, n) in before.iter().filter(|p| !after.contains(p)) {
+                released.extend(unique_keys_at(
+                    &self.store,
+                    self.collection,
+                    types,
+                    (head, legacy),
+                    *locale,
+                    *n,
+                    &derived.written,
+                )?);
+            }
+        }
+        let mut claimed = Vec::new();
+        if let Some((head, legacy)) = new {
+            for (locale, n) in after.iter().filter(|p| !before.contains(p)) {
+                claimed.extend(unique_keys_at(
+                    &self.store,
+                    self.collection,
+                    types,
+                    (head, legacy),
+                    *locale,
+                    *n,
+                    &derived.written,
+                )?);
+            }
+        }
+        if let Some((head, _)) = old {
+            for key in released {
+                // Only the entity's own claim is released: another may
+                // have taken the value earlier in the commit.
+                let holder = match derived.unique.get(&key) {
+                    Some(holder) => *holder,
+                    None => self.unique_holder(&key)?,
+                };
+                if holder == Some(head.rid) {
+                    let _ = derived.unique.insert(key, None);
+                }
+            }
+        }
+        if let Some((head, _)) = new {
+            for key in claimed {
+                let _ = derived.unique.insert(key, Some(head.rid));
+            }
+        }
+        Ok(())
+    }
+
+    /// The published entity holding unique `key` in the store.
+    fn unique_holder(&self, key: &[u8]) -> Result<Option<EntityId>> {
+        self.store
+            .get(types::unique_store_key(self.collection, key))?
+            .map(|value| types::decode_holder(&value))
+            .transpose()
+    }
+
+    /// Write every unique value of every head again, for types that now
+    /// have more unique fields (types only grow, so none is dropped), then
+    /// the mark at `seq`.
+    fn rewrite_unique(&self, types: &Types, seq: Seq) -> Result<()> {
+        let start = entity_prefix(self.collection);
+        let mut from = Bound::Included(start.clone());
+        let end = Bound::Excluded(prefix_end(&start));
+        let mut rows = Batch::new();
+        loop {
+            let heads = self
+                .store
+                .scan_limit((from.clone(), end.clone()), OPEN_PAGE)?;
+            let full = heads.len() == OPEN_PAGE;
+            let mut last = None;
+            for (key, value) in heads {
+                last = Some(key);
+                let head = Head::decode(&value, seq)?;
+                let legacy = Head::is_legacy(&value);
+                for (locale, n) in unique_published(types, &head) {
+                    let keys = unique_keys_at(
+                        &self.store,
+                        self.collection,
+                        types,
+                        (&head, legacy),
+                        locale,
+                        n,
+                        &HashMap::new(),
+                    )?;
+                    for key in keys {
+                        rows.put(
+                            types::unique_store_key(self.collection, &key),
+                            head.rid.as_bytes(),
+                        );
+                    }
+                }
+            }
+            if rows.len() >= OPEN_PAGE {
+                self.store.write(std::mem::take(&mut rows))?;
+            }
+            match last {
+                Some(key) if full => from = Bound::Excluded(key),
+                _ => break,
+            }
+        }
+        rows.put(META_INDEXES, seq.to_le_bytes());
+        self.store.write(rows)?;
+        Ok(())
     }
 
     fn all_heads(&self) -> Result<Vec<(Head, bool)>> {
@@ -796,6 +963,56 @@ fn published_body(
     }
 }
 
+/// The published locales and revisions of `head` whose bodies hold unique
+/// values: none when its type has no unique field.
+fn unique_published(types: &Types, head: &Head) -> Vec<(Locale, u32)> {
+    if !types.has_unique(&head.kind) {
+        return Vec::new();
+    }
+    head.variants
+        .iter()
+        .filter_map(|v| v.published.as_ref().map(|p| (v.locale, p.revision)))
+        .collect()
+}
+
+/// The unique keys the body `head` publishes in `locale` at revision `n`
+/// holds. A revision the applying commit writes is read from `written`
+/// (revision key to record), any other from the store.
+fn unique_keys_at(
+    store: &Lsm,
+    collection: u32,
+    types: &Types,
+    (head, legacy): (&Head, bool),
+    locale: Locale,
+    n: u32,
+    written: &HashMap<Vec<u8>, &[u8]>,
+) -> Result<Vec<Vec<u8>>> {
+    let own = if legacy || written.is_empty() {
+        None
+    } else {
+        written.get(&revision_key(collection, head.rid, n))
+    };
+    let body = match own {
+        Some(bytes) => Revision::decode(bytes, 0)?.body,
+        None => published_body(store, collection, head, legacy, locale, n)?,
+    };
+    Ok(types.unique_keys(&head.kind, &body))
+}
+
+/// What one apply changes in the rows derived from heads, beyond those it
+/// writes into its batch at once.
+struct Derived<'a> {
+    /// The types before the commit. When it changes them, the values of
+    /// fields that become unique are written after it.
+    types: Types,
+    /// Unique values released (`None`) and claimed, by key.
+    unique: HashMap<Vec<u8>, Option<EntityId>>,
+    /// The revisions the commit writes, by store key.
+    written: HashMap<Vec<u8>, &'a [u8]>,
+    /// A schedule row changed.
+    schedules: bool,
+}
+
 /// `route` as a reader gets it: `None`, and an event, for a canary.
 fn served(observers: &crate::observe::Observers, route: Option<RouteEntry>) -> Option<RouteEntry> {
     match route {
@@ -905,6 +1122,21 @@ impl Engine for ContentEngine {
         // Revisions this commit writes, by entity: a delete later in the same
         // commit removes them too (they are not in the store yet).
         let mut written: HashMap<EntityId, Vec<Vec<u8>>> = HashMap::new();
+        let changes_types = ops.iter().any(|op| matches!(op, Op::SetTypes(_)));
+        let mut derived = Derived {
+            types: self.types(),
+            unique: HashMap::new(),
+            written: ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::PutRevision(rid, n, value) => {
+                        Some((revision_key(self.collection, *rid, *n), *value))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            schedules: false,
+        };
         for op in &ops {
             match op {
                 Op::Create(record) => {
@@ -913,7 +1145,14 @@ impl Engine for ContentEngine {
                     let prior = self
                         .versions
                         .record_prior(&key, seq, Some(record), || Ok(self.store.get(&key)?))?;
-                    let new = self.list_change(&mut batch, &key, prior, Some(&head), seq)?;
+                    let new = self.derive(
+                        &mut batch,
+                        &mut derived,
+                        &key,
+                        prior,
+                        Some((&head, true)),
+                        seq,
+                    )?;
                     batch.put(key, record);
                     for target in head.refs() {
                         batch.put(link_key(self.collection, target, head.rid), []);
@@ -941,7 +1180,15 @@ impl Engine for ContentEngine {
                     let prior = self
                         .versions
                         .record_prior(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
-                    let new = self.list_change(&mut batch, &key, prior, Some(&head), seq)?;
+                    let legacy = Head::is_legacy(value);
+                    let new = self.derive(
+                        &mut batch,
+                        &mut derived,
+                        &key,
+                        prior,
+                        Some((&head, legacy)),
+                        seq,
+                    )?;
                     batch.put(key, *value);
                     // A head of the format before records no references
                     // in its section.
@@ -1000,7 +1247,7 @@ impl Engine for ContentEngine {
                     if let Some(removed) = &removed {
                         deleted.push((*rid, Head::decode(removed, seq)?.kind));
                     }
-                    let _ = self.list_change(&mut batch, &key, prior, None, seq)?;
+                    let _ = self.derive(&mut batch, &mut derived, &key, prior, None, seq)?;
                     batch.delete(key);
                     // A snapshot from before this commit reads the old head
                     // from the kept versions, and the revision it names from
@@ -1027,12 +1274,33 @@ impl Engine for ContentEngine {
                 }
             }
         }
+        for (key, holder) in derived.unique {
+            let key = types::unique_store_key(self.collection, &key);
+            match holder {
+                Some(rid) => batch.put(key, rid.as_bytes()),
+                None => batch.delete(key),
+            }
+        }
         batch.put(META_APPLIED, seq.to_le_bytes());
         batch.put(META_LISTS, seq.to_le_bytes());
+        if !changes_types {
+            batch.put(META_INDEXES, seq.to_le_bytes());
+        }
         {
             let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            if changes_types {
+                self.indexes_follow.store(false, Ordering::Release);
+            }
             self.store.write(batch)?;
             self.applied.store(seq, Ordering::Release);
+            if let Some(types) = &types {
+                // New unique fields hold the values of entities stored.
+                self.rewrite_unique(types, seq)?;
+                self.indexes_follow.store(true, Ordering::Release);
+            }
+        }
+        if derived.schedules {
+            self.schedules.refresh(&self.store, self.collection)?;
         }
         // After the store holds the change, before the commit is visible.
         for (head, _, _) in &heads {
@@ -1045,17 +1313,21 @@ impl Engine for ContentEngine {
             self.routes.forget(&site, &path);
             changes.push(Change::RouteChanged { site, path });
         }
-        for (head, _, _) in &heads {
-            self.tree.update(head);
-            self.schedules.update(head);
-            let _ = self
-                .published_ms
-                .fetch_max(head.last_published_ms(), Ordering::AcqRel);
+        {
+            let mut index = self.type_index();
+            for (head, _, new) in &heads {
+                if *new {
+                    index.add(head);
+                }
+                let _ = self
+                    .published_ms
+                    .fetch_max(head.last_published_ms(), Ordering::AcqRel);
+            }
+            for (_, kind) in &deleted {
+                index.remove(kind);
+            }
         }
-        for (rid, kind) in &deleted {
-            self.tree.remove(*rid);
-            self.schedules.remove(*rid);
-            self.type_index().remove(*rid, kind);
+        for (rid, _) in &deleted {
             self.search.remove(*rid);
         }
         if let Some(space) = space {
@@ -1064,14 +1336,6 @@ impl Engine for ContentEngine {
             self.cache.clear();
         }
         if let Some(types) = types {
-            // New unique fields index entities already stored.
-            let mut index = TypeIndex::default();
-            for (head, legacy) in self.all_heads()? {
-                index.update(&types, &head, true, |locale, n| {
-                    published_body(&self.store, self.collection, &head, legacy, locale, n)
-                })?;
-            }
-            *self.type_index() = index;
             // Changed searchable fields index every entity again.
             if self.types().search_differs(&types) {
                 for (head, legacy) in self.all_heads()? {
@@ -1090,11 +1354,7 @@ impl Engine for ContentEngine {
         } else if !heads.is_empty() {
             // After the write: a revision this commit published is stored.
             let types = self.types();
-            let mut index = self.type_index();
-            for (head, legacy, new) in &heads {
-                index.update(&types, head, *new, |locale, n| {
-                    published_body(&self.store, self.collection, head, *legacy, locale, n)
-                })?;
+            for (head, legacy, _) in &heads {
                 self.search.update(&types, head, false, |locale, n| {
                     published_body(&self.store, self.collection, head, *legacy, locale, n)
                 })?;
@@ -1123,6 +1383,9 @@ impl Engine for ContentEngine {
             batch.put(META_APPLIED, mark.to_le_bytes());
             // No head changes here: the rows still follow every head.
             batch.put(META_LISTS, mark.to_le_bytes());
+            if self.indexes_follow.load(Ordering::Acquire) {
+                batch.put(META_INDEXES, mark.to_le_bytes());
+            }
             self.store.write(batch)?;
             self.applied.store(mark, Ordering::Release);
             mark
@@ -1146,11 +1409,8 @@ impl Engine for ContentEngine {
         let (documents, words) = self.search.size();
         out.routes_cached += self.routes.len();
         out.entries_cached += self.cache.len();
-        out.unique_values += self.type_index().unique_values();
         out.search_documents += documents;
         out.search_words += words;
-        out.children += self.tree.len();
-        out.scheduled += self.schedules.len();
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
         crate::engine::add_store(out, &self.store);
@@ -1541,7 +1801,7 @@ impl ContentTx<'_, '_> {
         for key in keys {
             let holder = match self.staged.unique.get(&key) {
                 Some(rid) => Some(*rid),
-                None => self.staged.engine.type_index().holder(&key),
+                None => self.staged.engine.unique_holder(&key)?,
             };
             if holder.is_some_and(|r| r != head.rid) {
                 return Err(Error::AlreadyExists {
@@ -3095,11 +3355,26 @@ impl Content<'_> {
 
     /// The children of `rid` in the page tree, in any status, lowest
     /// [`order`](crate::Entry::order) first (ties by record id): for menus
-    /// and section pages. An index read; read each with
+    /// and section pages. One store scan; read each with
     /// [`get`](Self::get) to serve only published ones.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] or [`Error::Corrupt`] from the store.
+    pub fn try_children(&self, rid: EntityId) -> Result<Vec<EntityId>> {
+        let engine = self.engine();
+        tree::children(&engine.store, engine.collection, rid)
+    }
+
+    /// The children of `rid`, as [`try_children`](Self::try_children), or
+    /// none when the store cannot be read.
+    #[deprecated(
+        since = "0.9.9",
+        note = "the page tree is read from the store; use `try_children`"
+    )]
     #[must_use]
     pub fn children(&self, rid: EntityId) -> Vec<EntityId> {
-        self.engine().tree.children(rid)
+        self.try_children(rid).unwrap_or_default()
     }
 
     /// The ancestors of `rid`, its parent first and the root last: for
@@ -3153,8 +3428,12 @@ impl Content<'_> {
     /// whose commit fails is dropped (the failure goes to the observer).
     /// False when a schedule could neither run nor be dropped.
     pub(crate) fn fire_due(&self, now: u64) -> bool {
+        let engine = self.engine();
+        let Ok(due) = Schedules::due(&engine.store, engine.collection, now) else {
+            return false;
+        };
         let mut done = true;
-        for (at, rid, locale, action) in self.engine().schedules.due(now) {
+        for (at, rid, locale, action) in due {
             let fired = self.db.commit(|tx| {
                 tx.content_of(self.engine.collection)
                     .fire(rid, locale, action, at)
@@ -3895,5 +4174,189 @@ mod tests {
         assert!(decode_ops(1, FORMAT, &link).is_ok());
         assert!(decode_ops(1, FORMAT, &link[..20]).is_err());
         assert!(decode_ops(1, FORMAT_CREATE_ONLY, &link).is_err());
+    }
+
+    /// The keys under `prefix` in the default space's content store.
+    fn stored_keys(dir: &Path, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let store = Lsm::open(dir.join("content").join("store")).unwrap();
+        store.scan_prefix(prefix).unwrap().collect()
+    }
+
+    /// The keys under `prefix` in the open default space's store.
+    fn live_keys(db: &crate::Database, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        db.content()
+            .engine()
+            .store
+            .scan_prefix(prefix)
+            .unwrap()
+            .collect()
+    }
+
+    fn default_space() -> u32 {
+        crate::core::catalog::DEFAULT_SPACE.id
+    }
+
+    /// Unique values, page tree rows, and schedules that do not follow the
+    /// heads (no mark: a store from before them, or one an older build
+    /// wrote to) are built again at open; with the mark, nothing is.
+    #[test]
+    fn test_index_rows_are_built_again_when_the_mark_differs() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-index-rebuild-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let space = default_space();
+        let later = SystemTime::now() + Duration::from_secs(86_400);
+        let (root, kids) = {
+            let db = crate::Database::open(&dir).unwrap();
+            db.content()
+                .define(
+                    Type::new("post")
+                        .field("slug", crate::FieldType::Text)
+                        .unique(),
+                )
+                .unwrap();
+            for i in 0..20 {
+                let rid = db
+                    .content()
+                    .create(Entity::new("post").field("slug", format!("s{i}")))
+                    .unwrap();
+                let _ = db.content().publish(rid).unwrap();
+            }
+            let root = db.content().create(Entity::new("page")).unwrap();
+            let kids: Vec<EntityId> = (0..5)
+                .map(|i| {
+                    db.content()
+                        .create(Entity::new("page").parent(root).order(5 - i))
+                        .unwrap()
+                })
+                .collect();
+            db.content()
+                .schedule(kids[0], Action::Publish, later)
+                .unwrap();
+            (root, kids)
+        };
+        let want: Vec<EntityId> = kids.iter().rev().copied().collect();
+        let unique = stored_keys(&dir, &types::unique_prefix(space));
+        let tree = stored_keys(&dir, &tree::prefix(space));
+        let sched = stored_keys(&dir, &schedule::prefix(space));
+        assert_eq!((unique.len(), tree.len(), sched.len()), (20, 5, 1));
+        {
+            // An older build's writes: the mark is gone, rows are lost, and
+            // stale rows are left behind.
+            let store = Lsm::open(dir.join("content").join("store")).unwrap();
+            let mut batch = Batch::new();
+            batch.delete(META_INDEXES);
+            batch.delete(unique[3].0.clone());
+            batch.delete(tree[1].0.clone());
+            batch.delete(sched[0].0.clone());
+            let mut stale = unique[0].0.clone();
+            stale.extend_from_slice(b"-stale");
+            batch.put(stale, [0xEE; 16]);
+            let mut stale = tree[0].0.clone();
+            let len = stale.len();
+            stale[len - 16..].copy_from_slice(&[0xEE; 16]);
+            batch.put(stale, []);
+            store.write(batch).unwrap();
+        }
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            assert_eq!(db.content().try_children(root).unwrap(), want);
+            assert!(db.content().engine().schedules.next().is_some());
+        }
+        assert_eq!(stored_keys(&dir, &types::unique_prefix(space)), unique);
+        assert_eq!(stored_keys(&dir, &tree::prefix(space)), tree);
+        assert_eq!(stored_keys(&dir, &schedule::prefix(space)), sched);
+        // A reopen with the mark in place builds nothing: a row removed now
+        // stays removed.
+        {
+            let store = Lsm::open(dir.join("content").join("store")).unwrap();
+            let mut batch = Batch::new();
+            batch.delete(tree[1].0.clone());
+            store.write(batch).unwrap();
+        }
+        drop(crate::Database::open(&dir).unwrap());
+        assert_eq!(stored_keys(&dir, &tree::prefix(space)).len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A field that becomes unique holds the values already published, in
+    /// the store, and a delete in the same commit leaves none behind.
+    #[test]
+    fn test_a_new_unique_field_stores_the_published_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-unique-new-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let space = default_space();
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            db.content()
+                .define(Type::new("post").field("slug", crate::FieldType::Text))
+                .unwrap();
+            let mut posts = Vec::new();
+            for i in 0..3 {
+                let rid = db
+                    .content()
+                    .create(Entity::new("post").field("slug", format!("s{i}")))
+                    .unwrap();
+                let _ = db.content().publish(rid).unwrap();
+                posts.push(rid);
+            }
+            assert!(live_keys(&db, &types::unique_prefix(space)).is_empty());
+            db.commit(|tx| {
+                tx.content().delete(posts[2])?;
+                tx.content().define(
+                    Type::new("post")
+                        .field("slug", crate::FieldType::Text)
+                        .unique(),
+                )
+            })
+            .unwrap();
+            let rows = live_keys(&db, &types::unique_prefix(space));
+            let holders: Vec<[u8; 16]> = rows
+                .iter()
+                .map(|(_, v)| <[u8; 16]>::try_from(v.as_slice()).unwrap())
+                .collect();
+            assert_eq!(holders.len(), 2);
+            assert!(holders.contains(posts[0].as_bytes()));
+            assert!(holders.contains(posts[1].as_bytes()));
+            let again = db
+                .content()
+                .create(Entity::new("post").field("slug", "s1"))
+                .unwrap();
+            assert!(db.content().publish(again).is_err());
+            // The deleted entity's value is free.
+            let freed = db
+                .content()
+                .create(Entity::new("post").field("slug", "s2"))
+                .unwrap();
+            let _ = db.content().publish(freed).unwrap();
+            // Deleting frees a value and drops its schedule.
+            let later = SystemTime::now() + std::time::Duration::from_secs(3_600);
+            db.content()
+                .schedule(posts[0], Action::Unpublish, later)
+                .unwrap();
+            assert_eq!(live_keys(&db, &schedule::prefix(space)).len(), 1);
+            db.content().delete(posts[0]).unwrap();
+            assert!(live_keys(&db, &schedule::prefix(space)).is_empty());
+            assert!(db.content().engine().schedules.next().is_none());
+        }
+        let db = crate::Database::open(&dir).unwrap();
+        let s0 = db
+            .content()
+            .create(Entity::new("post").field("slug", "s0"))
+            .unwrap();
+        let _ = db.content().publish(s0).unwrap();
+        let s1 = db
+            .content()
+            .create(Entity::new("post").field("slug", "s1"))
+            .unwrap();
+        assert!(db.content().publish(s1).is_err());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -328,6 +328,55 @@ fn routes(c: &mut Criterion) {
     });
 }
 
+/// Reads of the indexes derived from heads: the holder of a unique value,
+/// and the children of a page.
+fn indexes(c: &mut Criterion) {
+    let t = TempDb::new("indexes");
+    let db = t.db();
+    db.content()
+        .define(
+            nex_db::Type::new("post")
+                .field("slug", nex_db::FieldType::Text)
+                .unique(),
+        )
+        .unwrap();
+    for chunk in 0..10 {
+        db.commit(|tx| {
+            let mut content = tx.content();
+            for i in chunk * 1_000..(chunk + 1) * 1_000 {
+                let rid = content.create(Entity::new("post").field("slug", format!("slug-{i}")))?;
+                let _ = content.publish(rid)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let parent = db.content().create(Entity::new("page")).unwrap();
+    db.commit(|tx| {
+        let mut content = tx.content();
+        for i in 0..20 {
+            let _ = content.create(Entity::new("page").parent(parent).order(i))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    // A publish refused because another entity holds the value: the
+    // holder's lookup and the staging, with no write.
+    let taken = db
+        .content()
+        .create(Entity::new("post").field("slug", "slug-500"))
+        .unwrap();
+    c.bench_function("content/unique_taken", |b| {
+        b.iter(|| {
+            let refused = db.commit(|tx| tx.content().publish(black_box(taken)));
+            assert!(refused.is_err());
+        });
+    });
+    c.bench_function("content/children_20", |b| {
+        b.iter(|| db.content().try_children(black_box(parent)).unwrap());
+    });
+}
+
 fn core(c: &mut Criterion) {
     let t = TempDb::new("core");
     let db = t.db();
@@ -531,7 +580,7 @@ fn replica(c: &mut Criterion) {
 }
 
 criterion_group!(
-    benches, auth, split, content, routes, core, recovery, replica
+    benches, auth, split, content, routes, indexes, core, recovery, replica
 );
 
 // The bench program is also the auth process of `auth/validate_split`.

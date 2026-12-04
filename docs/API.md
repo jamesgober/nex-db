@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.5" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.6" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.5", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.6", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -987,7 +987,10 @@ whose published body refers to `t` (a term in a terms field, or any
 reference); one filter at a time, the last one set. Every
 listing is answered from an index, never by scanning. `latest` orders by
 first publication, newest first; `updated()` by the last publish. Only
-published entities are listed.
+published entities are listed. Since 0.9.6 the index is kept in the content
+store, written with each change in the same batch, so listings hold no memory;
+a page reads its rows with one bounded scan from its cursor (about 1.7 µs for a
+page of ten on the development machine, against 0.65 µs from memory before).
 
 ## The change feed
 
@@ -1039,7 +1042,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | Call | Since | Grade |
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
-| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed`, `listing_rows`, `unique_values`, `search_documents`, `search_words`, `children`, `scheduled`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes`; counts are exact, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
+| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `search_documents`, `search_words`, `children`, `scheduled`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes`; counts are exact, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only | 0.4 | P2 |
 

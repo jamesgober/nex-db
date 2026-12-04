@@ -25,6 +25,7 @@ pub(crate) mod types;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    ops::Bound,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
@@ -41,7 +42,7 @@ use self::{
         Action, Body, Entity, Entry, Head, Patch, Published, Revision, RevisionInfo, RouteEntry,
         RouteKind, Status, Visibility, decode_route, encode_route, ref_set,
     },
-    lists::{Cursor, ListIndex, Listing, Page},
+    lists::{Cursor, Listing, Page},
     locale::{Locale, SpaceSpec},
     route_cache::RouteCache,
     schedule::{Schedules, Wake},
@@ -57,7 +58,7 @@ use crate::{
         now_ms,
         pipeline::SnapshotGuard,
         record::{Section, Seq},
-        versions::{Lookup, Versions},
+        versions::{Lookup, Prior, Versions},
     },
     engine::{Conflict, Engine, EngineId, STORE_BUFFERS, Staged},
     error::{Error, Result},
@@ -122,6 +123,66 @@ const MOVED: u16 = 301;
 
 /// Key of the store's applied-through mark.
 const META_APPLIED: &[u8] = b"\0meta/applied";
+
+/// Key of the sequence number the listing rows were last written at: equal
+/// to [`META_APPLIED`] when they follow every head. A store from before the
+/// rows, or one a build without them wrote to, has another value or none,
+/// and its rows are built again at open.
+const META_LISTS: &[u8] = b"\0meta/lists";
+
+/// Heads read at a time when a store opens, and listing rows written at a
+/// time when they are built.
+const OPEN_PAGE: usize = 4096;
+
+/// A sequence number the store keeps under `key`.
+fn read_mark(store: &Lsm, key: &[u8]) -> Result<Option<Seq>> {
+    store
+        .get(key)?
+        .map(|bytes| {
+            let bytes: [u8; 8] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::corrupt("the content store mark", 0))?;
+            Ok(u64::from_le_bytes(bytes))
+        })
+        .transpose()
+}
+
+/// The first key after every key that starts with `prefix` (which ends in
+/// a tag byte below 0xFF).
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    if let Some(last) = end.last_mut() {
+        *last += 1;
+    }
+    end
+}
+
+/// Delete every key under `prefix`, a page at a time, each page starting
+/// after the last (not at the prefix, where it would pass the deletions
+/// before it again).
+fn drop_rows(store: &Lsm, prefix: &[u8]) -> Result<()> {
+    let mut from = Bound::Included(prefix.to_vec());
+    let end = Bound::Excluded(prefix_end(prefix));
+    loop {
+        let page = store.scan_limit((from, end.clone()), OPEN_PAGE)?;
+        let full = page.len() == OPEN_PAGE;
+        let mut batch = Batch::new();
+        let mut last = None;
+        for (key, _) in page {
+            batch.delete(key.clone());
+            last = Some(key);
+        }
+        let Some(last) = last else {
+            return Ok(());
+        };
+        store.write(batch)?;
+        if !full {
+            return Ok(());
+        }
+        from = Bound::Excluded(last);
+    }
+}
 
 fn prefix(collection: u32, tag: u8) -> Vec<u8> {
     let mut key = Vec::with_capacity(48);
@@ -249,8 +310,6 @@ pub(crate) struct ContentEngine {
     /// Keeps a checkpoint's mark from interleaving with an apply's batch.
     writing: Mutex<()>,
     routes: RouteCache,
-    /// Published entities by site and type.
-    lists: ListIndex,
     /// Children by parent.
     tree: Tree,
     /// Published bodies by locale, word by word.
@@ -286,17 +345,7 @@ impl ContentEngine {
     /// Open the store in `dir` and rebuild the in-memory indexes from it.
     pub(crate) fn open(dir: &Path, collection: u32, wake: Arc<Wake>) -> Result<Self> {
         let store = Lsm::open(dir)?;
-        let applied = match store.get(META_APPLIED)? {
-            Some(bytes) => {
-                let bytes: [u8; 8] = bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::corrupt("the content store mark", 0))?;
-                u64::from_le_bytes(bytes)
-            }
-            None => 0,
-        };
-        let lists = ListIndex::new();
+        let applied = read_mark(&store, META_APPLIED)?.unwrap_or(0);
         let tree = Tree::new();
         let search = SearchIndex::new();
         let schedules = Schedules::new(wake);
@@ -305,46 +354,77 @@ impl ContentEngine {
             None => Types::default(),
         };
         let mut type_index = TypeIndex::default();
-        // Every head goes into the listing index. Entities stored by 0.1 to
-        // 0.3 have no route records, and they and heads of the format
-        // before have no reference records: those are written now, from
-        // the heads.
+        // Listing rows that do not follow every head (a store from before
+        // them, or one a build without them wrote to) are dropped and
+        // written again from the heads below.
+        let rebuild = read_mark(&store, META_LISTS)? != Some(applied);
+        if rebuild {
+            drop_rows(&store, &lists::prefix(collection))?;
+        }
+        let mut rows = Batch::new();
+        let mut pending = 0;
+        // Entities stored by 0.1 to 0.3 have no route records, and they and
+        // heads of the format before have no reference records: those are
+        // written now, from the heads.
         let mut links = Batch::new();
         let mut any_links = false;
         let mut published_ms = 0;
         let start = entity_prefix(collection);
-        for (_, value) in store.scan_prefix(&start)? {
-            let head = Head::decode(&value, applied)?;
-            lists.update(&head);
-            tree.update(&head);
-            schedules.update(&head);
-            published_ms = published_ms.max(head.last_published_ms());
-            let legacy = Head::is_legacy(&value);
-            type_index.update(&types, &head, true, |locale, n| {
-                published_body(&store, collection, &head, legacy, locale, n)
-            })?;
-            search.update(&types, &head, false, |locale, n| {
-                published_body(&store, collection, &head, legacy, locale, n)
-            })?;
-            if !Head::is_current(&value) {
-                for target in head.refs() {
-                    links.put(link_key(collection, target, head.rid), []);
-                    any_links = true;
+        let mut from = Bound::Included(start.clone());
+        let end = Bound::Excluded(prefix_end(&start));
+        loop {
+            let heads = store.scan_limit((from.clone(), end.clone()), OPEN_PAGE)?;
+            let full = heads.len() == OPEN_PAGE;
+            let mut last = None;
+            for (key, value) in heads {
+                last = Some(key);
+                let head = Head::decode(&value, applied)?;
+                if rebuild {
+                    lists::change(&mut rows, collection, None, Some(&head))?;
+                    pending += 1;
+                    if pending == OPEN_PAGE {
+                        store.write(std::mem::take(&mut rows))?;
+                        pending = 0;
+                    }
                 }
-            }
-            // Entities stored by 0.1 to 0.3 have no route records: their
-            // routes are written now, from the entities, unless a route
-            // record has taken the path since.
-            if Head::is_legacy(&value) {
-                let base = head.base();
-                if let Some(path) = base.draft.path.as_deref() {
-                    let key = stored_route_key(collection, &head.site, path);
-                    if store.get(&key)?.is_none() {
-                        links.put(key, encode_route(&page(&head, base.locale, 1)));
+                tree.update(&head);
+                schedules.update(&head);
+                published_ms = published_ms.max(head.last_published_ms());
+                let legacy = Head::is_legacy(&value);
+                type_index.update(&types, &head, true, |locale, n| {
+                    published_body(&store, collection, &head, legacy, locale, n)
+                })?;
+                search.update(&types, &head, false, |locale, n| {
+                    published_body(&store, collection, &head, legacy, locale, n)
+                })?;
+                if !Head::is_current(&value) {
+                    for target in head.refs() {
+                        links.put(link_key(collection, target, head.rid), []);
                         any_links = true;
                     }
                 }
+                // Entities stored by 0.1 to 0.3 have no route records: their
+                // routes are written now, from the entities, unless a route
+                // record has taken the path since.
+                if Head::is_legacy(&value) {
+                    let base = head.base();
+                    if let Some(path) = base.draft.path.as_deref() {
+                        let key = stored_route_key(collection, &head.site, path);
+                        if store.get(&key)?.is_none() {
+                            links.put(key, encode_route(&page(&head, base.locale, 1)));
+                            any_links = true;
+                        }
+                    }
+                }
             }
+            match last {
+                Some(key) if full => from = Bound::Excluded(key),
+                _ => break,
+            }
+        }
+        if rebuild {
+            rows.put(META_LISTS, applied.to_le_bytes());
+            store.write(rows)?;
         }
         let space = match store.get(space_key(collection))? {
             Some(bytes) => SpaceSpec::decode(&bytes, applied)?,
@@ -361,7 +441,6 @@ impl ContentEngine {
             durable: AtomicU64::new(applied),
             writing: Mutex::new(()),
             routes: RouteCache::new(ROUTE_CACHE),
-            lists,
             tree,
             search,
             schedules,
@@ -543,6 +622,27 @@ impl ContentEngine {
 
     /// Every head in the store, each with whether it is a record from 0.1
     /// to 0.3.
+    /// Write into `batch` the listing rows of the head at `key` changing
+    /// to `new` (`None`: deleted). `prior` is what the versions held before
+    /// the write; without it (a replay of a commit recorded already) the
+    /// store's head is the one replaced. Returns whether the entity is new.
+    fn list_change(
+        &self,
+        batch: &mut Batch,
+        key: &[u8],
+        prior: Option<Prior>,
+        new: Option<&Head>,
+        seq: Seq,
+    ) -> Result<bool> {
+        let (old, created) = match prior {
+            Some(prior) => (prior.value, prior.new),
+            None => (self.store.get(key)?.map(Arc::from), false),
+        };
+        let old = old.map(|value| Head::decode(&value, seq)).transpose()?;
+        lists::change(batch, self.collection, old.as_ref(), new)?;
+        Ok(created)
+    }
+
     fn all_heads(&self) -> Result<Vec<(Head, bool)>> {
         let start = entity_prefix(self.collection);
         self.store
@@ -810,9 +910,10 @@ impl Engine for ContentEngine {
                 Op::Create(record) => {
                     let head = Head::decode(record, seq)?;
                     let key = entity_key(self.collection, head.rid);
-                    let new = self
+                    let prior = self
                         .versions
-                        .record(&key, seq, Some(record), || Ok(self.store.get(&key)?))?;
+                        .record_prior(&key, seq, Some(record), || Ok(self.store.get(&key)?))?;
+                    let new = self.list_change(&mut batch, &key, prior, Some(&head), seq)?;
                     batch.put(key, record);
                     for target in head.refs() {
                         batch.put(link_key(self.collection, target, head.rid), []);
@@ -836,11 +937,12 @@ impl Engine for ContentEngine {
                 }
                 Op::PutHead(rid, value) => {
                     let key = entity_key(self.collection, *rid);
-                    let new = self
-                        .versions
-                        .record(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
-                    batch.put(key, *value);
                     let head = Head::decode(value, seq)?;
+                    let prior = self
+                        .versions
+                        .record_prior(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
+                    let new = self.list_change(&mut batch, &key, prior, Some(&head), seq)?;
+                    batch.put(key, *value);
                     // A head of the format before records no references
                     // in its section.
                     if !Head::is_current(value) {
@@ -886,10 +988,19 @@ impl Engine for ContentEngine {
                 Op::DeleteEntity(rid) => {
                     let key = entity_key(self.collection, *rid);
                     let old = self.store.get(&key)?;
-                    if let Some(old) = &old {
-                        deleted.push((*rid, Head::decode(old, seq)?.kind));
+                    let prior = self
+                        .versions
+                        .record_prior(&key, seq, None, || Ok(old.clone()))?;
+                    // The head the delete removes: the store's, or one this
+                    // commit wrote before it.
+                    let removed = match &prior {
+                        Some(prior) => prior.value.as_deref().map(<[u8]>::to_vec),
+                        None => old,
+                    };
+                    if let Some(removed) = &removed {
+                        deleted.push((*rid, Head::decode(removed, seq)?.kind));
                     }
-                    self.versions.record(&key, seq, None, || Ok(old.clone()))?;
+                    let _ = self.list_change(&mut batch, &key, prior, None, seq)?;
                     batch.delete(key);
                     // A snapshot from before this commit reads the old head
                     // from the kept versions, and the revision it names from
@@ -917,6 +1028,7 @@ impl Engine for ContentEngine {
             }
         }
         batch.put(META_APPLIED, seq.to_le_bytes());
+        batch.put(META_LISTS, seq.to_le_bytes());
         {
             let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
             self.store.write(batch)?;
@@ -934,7 +1046,6 @@ impl Engine for ContentEngine {
             changes.push(Change::RouteChanged { site, path });
         }
         for (head, _, _) in &heads {
-            self.lists.update(head);
             self.tree.update(head);
             self.schedules.update(head);
             let _ = self
@@ -942,7 +1053,6 @@ impl Engine for ContentEngine {
                 .fetch_max(head.last_published_ms(), Ordering::AcqRel);
         }
         for (rid, kind) in &deleted {
-            self.lists.remove(*rid);
             self.tree.remove(*rid);
             self.schedules.remove(*rid);
             self.type_index().remove(*rid, kind);
@@ -1011,6 +1121,8 @@ impl Engine for ContentEngine {
             let mark = upto.max(self.applied.load(Ordering::Acquire));
             let mut batch = Batch::new();
             batch.put(META_APPLIED, mark.to_le_bytes());
+            // No head changes here: the rows still follow every head.
+            batch.put(META_LISTS, mark.to_le_bytes());
             self.store.write(batch)?;
             self.applied.store(mark, Ordering::Release);
             mark
@@ -1031,12 +1143,9 @@ impl Engine for ContentEngine {
     }
 
     fn memory(&self, out: &mut crate::observe::Memory) {
-        let (listed, rows) = self.lists.size();
         let (documents, words) = self.search.size();
         out.routes_cached += self.routes.len();
         out.entries_cached += self.cache.len();
-        out.listed += listed;
-        out.listing_rows += rows;
         out.unique_values += self.type_index().unique_values();
         out.search_documents += documents;
         out.search_words += words;
@@ -2708,7 +2817,7 @@ impl Content<'_> {
 
     fn page(&self, listing: &Listing, after: Option<(u64, [u8; 16])>) -> Result<Page<Entry>> {
         let engine = self.engine();
-        let (ids, last) = engine.lists.page(listing, after);
+        let (ids, last) = lists::page(&engine.store, engine.collection, listing, after)?;
         let mut items = Vec::with_capacity(ids.len());
         let at = self.db.visible();
         for rid in ids {
@@ -3476,6 +3585,126 @@ mod tests {
             })
             .unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Listing rows in the content store at `dir`, read with the database
+    /// closed.
+    fn stored_rows(dir: &Path) -> Vec<Vec<u8>> {
+        let store = Lsm::open(dir.join("content").join("store")).unwrap();
+        store
+            .scan_prefix(&lists::prefix(crate::core::catalog::DEFAULT_SPACE.id))
+            .unwrap()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Every entity a listing holds, page after page.
+    fn listed(db: &crate::Database, listing: &Listing) -> Vec<EntityId> {
+        let mut out = Vec::new();
+        let mut page = db.content().list(listing).unwrap();
+        loop {
+            out.extend(page.items().iter().map(Entry::id));
+            match page.next() {
+                Some(next) => page = db.content().next_page(next).unwrap(),
+                None => return out,
+            }
+        }
+    }
+
+    /// Several writes of one entity in one commit leave its rows for its
+    /// last head only, and a delete in the same commit leaves none.
+    #[test]
+    fn test_one_commit_leaves_the_rows_of_the_last_head() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-rows-commit-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let rows = {
+            let db = crate::Database::open(&dir).unwrap();
+            db.commit(|tx| {
+                let a = tx.content().create(Entity::new("page").path("/a"))?;
+                let _ = tx.content().publish(a)?;
+                tx.content().set_sticky(a, true)?;
+                tx.content().set_sticky(a, false)?;
+                let b = tx.content().create(Entity::new("page").path("/b"))?;
+                let _ = tx.content().publish(b)?;
+                tx.content().delete(b)?;
+                let c = tx.content().create(Entity::new("page").path("/c"))?;
+                let _ = tx.content().publish(c)?;
+                let _ = tx.content().unpublish(c)?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(listed(&db, &Listing::latest("page")).len(), 1);
+            drop(db);
+            stored_rows(&dir)
+        };
+        // Two orders for the one published entity.
+        assert_eq!(rows.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows that do not follow the heads (no mark: a store from before
+    /// them, or one an older build wrote to) are built again at open.
+    #[test]
+    fn test_listing_rows_are_built_again_when_the_mark_differs() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-rows-rebuild-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let want = {
+            let db = crate::Database::open(&dir).unwrap();
+            for i in 0..30 {
+                db.commit(|tx| {
+                    let rid = tx
+                        .content()
+                        .create(Entity::new("page").path(format!("/p/{i}")))?;
+                    let _ = tx.content().publish(rid)?;
+                    if i % 7 == 0 {
+                        tx.content().set_sticky(rid, true)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let want = (
+                listed(&db, &Listing::latest("page").limit(4)),
+                listed(&db, &Listing::latest("page").sticky_first().limit(4)),
+            );
+            assert_eq!(want.0.len(), 30);
+            assert_eq!(want.1.len(), 30);
+            want
+        };
+        let rows = stored_rows(&dir);
+        assert_eq!(rows.len(), 30 * 2 + 5 * 2);
+        {
+            // An older build's writes: the mark is gone, a row is lost, and
+            // a row is left for an entity no longer listed.
+            let store = Lsm::open(dir.join("content").join("store")).unwrap();
+            let mut batch = Batch::new();
+            batch.delete(META_LISTS);
+            batch.delete(rows[3].clone());
+            let mut stale = rows[0].clone();
+            let len = stale.len();
+            stale[len - 16..].copy_from_slice(&[0xEE; 16]);
+            batch.put(stale, []);
+            store.write(batch).unwrap();
+        }
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            assert_eq!(listed(&db, &Listing::latest("page").limit(4)), want.0);
+            assert_eq!(
+                listed(&db, &Listing::latest("page").sticky_first().limit(4)),
+                want.1
+            );
+        }
+        assert_eq!(stored_rows(&dir), rows);
+        // A reopen with the mark in place builds nothing.
+        drop(crate::Database::open(&dir).unwrap());
+        assert_eq!(stored_rows(&dir), rows);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

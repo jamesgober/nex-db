@@ -12,6 +12,8 @@
 
 mod cache;
 pub(crate) mod entity;
+#[cfg(all(test, nex_latency))]
+mod latency;
 pub(crate) mod lists;
 pub(crate) mod locale;
 #[cfg(all(test, nex_measure))]

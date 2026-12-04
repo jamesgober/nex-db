@@ -13,7 +13,7 @@ Unique values, the page tree, and schedules are read from the store, so they hol
 ### Changed
 
 - Each unique value of a published entity, each entity's place under its parent, and each schedule is a key in the content store, written in the same batch as the entity. Memory no longer grows with entities that use them: a reopened database of 100,000 posts with a unique slug, a parent, and a schedule held 1,007 bytes per post in 0.9.8 and 9 now (1,071 and 10 at 1,000,000). A store from an older version has the keys written at its first open.
-- Costs, measured on Windows: a publish refused because another entity holds the value takes 2.6 us (1.9 before); the children of a page, 20 of them, take 3.2 us (0.17 before); a publish that changes a published unique value reads the old revision once.
+- Costs, measured on Windows in a reopened database of 200,000 such posts: a publish refused because another entity holds the value takes 2.5 to 3.1 us warm (1.7 to 2.8 before) and 10 to 14 us cold (2.3 to 3.4); the 20 children of a parent take 17 to 28 us (0.16 to 0.29); reading the due schedules when one is due takes 12 to 19 us (0.12 to 0.18). The children and the due schedules are short store scans, and lsm-db reads a scan's blocks from each run's file without its block cache, so a larger cache would not help; the fix is in lsm-db and comes in the next release. A listing page pays the same since 0.9.6. A publish that changes a published unique value reads the old revision once.
 
 ### Added
 

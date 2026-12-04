@@ -693,6 +693,8 @@ impl Database {
         self.inner
             .engines
             .each(&mut |engine| engine.memory(&mut out));
+        out.ship_buffer_bytes = self.inner.core.ship_buffer_bytes();
+        (out.feed_bytes, out.feed_commits) = self.inner.core.feed().usage();
         out
     }
 
@@ -747,8 +749,8 @@ impl Database {
     /// # Errors
     ///
     /// [`Error::FeedBehind`] when `from` is older than the feed keeps (the
-    /// changes of the last 65,536 commits that changed something, since
-    /// the database was opened).
+    /// changes of the last 65,536 commits that changed something, and at
+    /// most about 4 MiB of them, since the database was opened).
     pub fn feed(&self, from: Position) -> Result<Feed<'_>> {
         Feed::new(self, from)
     }

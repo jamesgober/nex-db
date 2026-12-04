@@ -2218,8 +2218,7 @@ impl Engine for AuthEngine {
         out.sessions += self.sessions.len();
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
-        out.stores += 1;
-        out.store_buffer_bytes += crate::engine::STORE_BUFFERS;
+        crate::engine::add_store(out, &self.accounts);
     }
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {

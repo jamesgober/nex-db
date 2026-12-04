@@ -69,15 +69,6 @@ use crate::{
 
 /// Deepest a page tree goes: an entity has at most 64 ancestors.
 const MAX_DEPTH: usize = 64;
-/// Entities whose published entries a space keeps decoded in memory.
-const ENTRY_CACHE: usize = 4096;
-/// Routes a space keeps decoded in memory; the store holds them all. Unit
-/// tests use a small cache, so they evict (measurements use the real one).
-const ROUTE_CACHE: usize = if cfg!(all(test, not(nex_measure))) {
-    64
-} else {
-    65_536
-};
 
 /// Conflict key of an entity's place in the page tree: written by a parent
 /// change for the entity and each ancestor of its new parent, so two
@@ -351,9 +342,16 @@ impl fmt::Debug for ContentEngine {
 }
 
 impl ContentEngine {
-    /// Open the store in `dir` and rebuild the in-memory indexes from it.
-    pub(crate) fn open(dir: &Path, collection: u32, wake: Arc<Wake>) -> Result<Self> {
-        let store = Lsm::open(dir)?;
+    /// Open the store in `dir`, configured by `store`, and rebuild the
+    /// in-memory indexes from it; the caches start at `shares`.
+    pub(crate) fn open(
+        dir: &Path,
+        collection: u32,
+        wake: Arc<Wake>,
+        store: lsm_db::LsmConfig,
+        shares: crate::budget::Shares,
+    ) -> Result<Self> {
+        let store = Lsm::open_with(dir, store)?;
         let applied = read_mark(&store, META_APPLIED)?.unwrap_or(0);
         let search = SearchIndex::new();
         let schedules = Schedules::new(wake);
@@ -480,7 +478,7 @@ impl ContentEngine {
             applied: AtomicU64::new(applied),
             durable: AtomicU64::new(applied),
             writing: Mutex::new(()),
-            routes: RouteCache::new(ROUTE_CACHE),
+            routes: RouteCache::new(shares.route_cache),
             search,
             schedules,
             space: RwLock::new(space),
@@ -488,7 +486,7 @@ impl ContentEngine {
             type_index: Mutex::new(type_index),
             indexes_follow: AtomicBool::new(true),
             versions: Versions::new(),
-            cache: EntryCache::new(ENTRY_CACHE),
+            cache: EntryCache::new(shares.entry_cache),
             conflicts: ConflictTable::new(),
             published_ms: AtomicU64::new(published_ms),
         })
@@ -1408,12 +1406,24 @@ impl Engine for ContentEngine {
     fn memory(&self, out: &mut crate::observe::Memory) {
         let (documents, words) = self.search.size();
         out.routes_cached += self.routes.len();
+        out.route_cache_bytes += self.routes.bytes();
         out.entries_cached += self.cache.len();
+        out.entry_cache_bytes += self.cache.bytes();
         out.search_documents += documents;
         out.search_words += words;
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
         crate::engine::add_store(out, &self.store);
+    }
+
+    fn budget_parts(&self) -> (usize, usize) {
+        (1, 1)
+    }
+
+    fn set_shares(&self, shares: crate::budget::Shares) -> Result<()> {
+        self.cache.set_capacity(shares.entry_cache);
+        self.routes.set_capacity(shares.route_cache);
+        Ok(self.store.set_memtable_capacity(shares.write_buffer)?)
     }
 }
 
@@ -3609,6 +3619,11 @@ pub(crate) fn fuzz(data: &[u8]) {
 mod tests {
     use super::*;
 
+    /// The shares of a database's default space under the default budget.
+    fn test_shares() -> crate::budget::Shares {
+        crate::budget::Budget::new(crate::budget::DEFAULT_BUDGET).shares(2, 1)
+    }
+
     /// A section that publishes `rid` with title `n` as revision `n`.
     fn publish_section(rid: EntityId, n: u32) -> Vec<u8> {
         let mut head = Entity::new("page")
@@ -3673,7 +3688,14 @@ mod tests {
             now_ms()
         ));
         {
-            let engine = ContentEngine::open(&dir, 2, Arc::default()).unwrap();
+            let engine = ContentEngine::open(
+                &dir,
+                2,
+                Arc::default(),
+                lsm_db::LsmConfig::default(),
+                test_shares(),
+            )
+            .unwrap();
             let rid = EntityId::from_bytes([5; 16]);
             apply_section(&engine, 1, &publish_section(rid, 1));
             engine.reclaim(1);
@@ -3706,7 +3728,14 @@ mod tests {
             now_ms()
         ));
         {
-            let engine = ContentEngine::open(&dir, 2, Arc::default()).unwrap();
+            let engine = ContentEngine::open(
+                &dir,
+                2,
+                Arc::default(),
+                lsm_db::LsmConfig::default(),
+                test_shares(),
+            )
+            .unwrap();
             let old = EntityId::from_bytes([6; 16]);
             let new = EntityId::from_bytes([7; 16]);
             apply_section(&engine, 1, &publish_section(old, 1));
@@ -4023,7 +4052,8 @@ mod tests {
             std::process::id(),
             now_ms()
         ));
-        let pages = ROUTE_CACHE * 3;
+        // Several times what the route cache holds in a unit test.
+        let pages = 300;
         {
             let db = crate::Database::open(&dir).unwrap();
             let mut rids = Vec::new();
@@ -4044,7 +4074,10 @@ mod tests {
                         .unwrap();
                     assert_eq!(route.entity(), *rid);
                 }
-                assert!(db.content().engine().routes.len() <= ROUTE_CACHE);
+                let content = db.content();
+                let routes = &content.engine().routes;
+                assert!(routes.len() < pages / 2, "{}", routes.len());
+                assert!(routes.bytes() <= test_shares().route_cache);
             }
             let missing = db.content().resolve(crate::DEFAULT_SITE, "/p/none");
             assert!(missing.unwrap().is_none());
@@ -4087,7 +4120,14 @@ mod tests {
         w.u8(OP_CREATE);
         w.bytes32(&record).unwrap();
         {
-            let engine = ContentEngine::open(&dir, 2, Arc::default()).unwrap();
+            let engine = ContentEngine::open(
+                &dir,
+                2,
+                Arc::default(),
+                lsm_db::LsmConfig::default(),
+                test_shares(),
+            )
+            .unwrap();
             engine
                 .apply(
                     1,
@@ -4118,7 +4158,14 @@ mod tests {
             store.put(entity_key(2, home), &home_record).unwrap();
             store.flush().unwrap();
         }
-        let engine = ContentEngine::open(&dir, 2, Arc::default()).unwrap();
+        let engine = ContentEngine::open(
+            &dir,
+            2,
+            Arc::default(),
+            lsm_db::LsmConfig::default(),
+            test_shares(),
+        )
+        .unwrap();
         assert!(
             engine
                 .route_at(crate::DEFAULT_SITE, "/old", Seq::MAX)

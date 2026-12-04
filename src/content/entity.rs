@@ -1348,6 +1348,35 @@ struct Shared {
 }
 
 impl Entry {
+    /// The heap this entry and its shared parts hold, estimated: the strings'
+    /// and lists' bytes plus a fixed allowance per allocation for the
+    /// allocator. For bounding a cache in bytes; not exact.
+    pub(crate) fn heap_estimate(&self) -> usize {
+        const ALLOC: usize = 16;
+        let text = |s: &str| s.len() + ALLOC;
+        fn value(v: &Value) -> usize {
+            std::mem::size_of::<Value>()
+                + match v {
+                    Value::Text(t) => t.len() + ALLOC,
+                    Value::List(items) => items.iter().map(value).sum::<usize>() + ALLOC,
+                    _ => 0,
+                }
+        }
+        let shared = &self.shared;
+        std::mem::size_of::<Self>()
+            + std::mem::size_of::<Shared>()
+            + 2 * ALLOC
+            + text(&shared.kind)
+            + text(&shared.site)
+            + shared.path.as_deref().map_or(0, text)
+            + shared
+                .fields
+                .iter()
+                .map(|(name, v)| std::mem::size_of::<String>() + text(name) + value(v))
+                .sum::<usize>()
+            + shared.authors.len() * std::mem::size_of::<AccountId>()
+    }
+
     /// What is scheduled for this entry's locale, and when.
     #[must_use]
     pub fn scheduled(&self) -> Option<(Action, SystemTime)> {

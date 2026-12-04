@@ -226,3 +226,64 @@ fn test_spaces_hold_their_own_content() {
     assert!(db.content().resolve(DEFAULT_SITE, "/x").unwrap().is_some());
     assert!(db.content_space("nowhere").is_err());
 }
+
+#[test]
+fn test_the_memory_budget_holds_as_collections_are_added() {
+    const MIB: usize = 1024 * 1024;
+    let dir = TempDir::new("budget");
+    let budget = 16 * MIB;
+    {
+        let db = Database::builder(&dir.0)
+            .memory_budget(budget)
+            .open()
+            .unwrap();
+        let memory = db.memory();
+        assert_eq!(memory.budget_bytes(), budget);
+        assert_eq!(memory.stores(), 2);
+        // Half the budget is the block cache, a quarter the write buffers.
+        assert_eq!(memory.store_buffer_bytes(), budget / 2 + budget / 4);
+        // Six spaces and two realms more: the same quarter, divided by ten.
+        for n in 0..6 {
+            db.define_space(
+                &format!("space{n}"),
+                SpaceSpec::new(Locale::new("en").unwrap()),
+            )
+            .unwrap();
+        }
+        for n in 0..2 {
+            db.define_realm(&format!("realm{n}"), RealmPolicy::new())
+                .unwrap();
+        }
+        let memory = db.memory();
+        assert_eq!(memory.stores(), 10);
+        assert!(memory.store_buffer_bytes() <= budget / 2 + budget / 4);
+        for n in 0..6 {
+            let space = db.content_space(&format!("space{n}")).unwrap();
+            for i in 0..50 {
+                let id = space
+                    .create(
+                        Entity::new("page")
+                            .field("body", "x".repeat(400))
+                            .path(format!("/p{i}")),
+                    )
+                    .unwrap();
+                let _ = space.publish(id).unwrap();
+                let _ = space.get(id).unwrap();
+                let _ = space.resolve(DEFAULT_SITE, &format!("/p{i}")).unwrap();
+            }
+        }
+        let memory = db.memory();
+        assert!(memory.entries_cached() > 0);
+        assert!(memory.budget_held_bytes() <= budget);
+    }
+    // Reopened, the collections in the catalog share the budget from the
+    // start.
+    let db = Database::builder(&dir.0)
+        .memory_budget(budget)
+        .open()
+        .unwrap();
+    let memory = db.memory();
+    assert_eq!(memory.stores(), 10);
+    assert!(memory.store_buffer_bytes() <= budget / 2 + budget / 4);
+    assert!(memory.budget_held_bytes() <= budget);
+}

@@ -96,12 +96,56 @@ struct Engines {
     /// Hosting takes one collection at a time.
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     hosting: Mutex<()>,
+    /// The memory budget, and the block cache every store shares.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    budget: crate::budget::Budget,
     /// The key shipments to and from read replicas are sealed with;
     /// `None` with split auth, where this process holds no root key.
     ship_key: Option<crypt_io::Zeroizing<[u8; 32]>>,
 }
 
 impl Engines {
+    /// The shares of the memory budget with one more store open (and one
+    /// more space, for a space), for a store about to open.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    fn next_shares(&self, space: bool) -> crate::budget::Shares {
+        let (stores, spaces) = self.budget_parts();
+        self.budget.shares(stores + 1, spaces + usize::from(space))
+    }
+
+    /// The stores open in this process, and how many are spaces'.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    fn budget_parts(&self) -> (usize, usize) {
+        let (mut stores, mut spaces) = (0, 0);
+        self.each(&mut |engine| {
+            let (a, b) = engine.budget_parts();
+            stores += a;
+            spaces += b;
+        });
+        (stores, spaces)
+    }
+
+    /// Give every engine its share of the memory budget, after a store
+    /// opened.
+    ///
+    /// # Errors
+    ///
+    /// The first error a store returns when lowering its write buffer
+    /// flushes it.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    fn rebalance(&self) -> Result<()> {
+        let (stores, spaces) = self.budget_parts();
+        let shares = self.budget.shares(stores, spaces);
+        let mut first = Ok(());
+        self.each(&mut |engine| {
+            let done = engine.set_shares(shares);
+            if first.is_ok() {
+                first = done;
+            }
+        });
+        first
+    }
+
     #[cfg(feature = "auth")]
     fn realm(&self, collection: u32) -> Option<&AuthSlot> {
         if collection == DEFAULT_REALM.id {
@@ -132,6 +176,7 @@ fn open_default_realm(
     root: Option<&keys::RootKey>,
     #[cfg(feature = "split-auth")] channel: Option<&Arc<crate::auth::split::Channel>>,
     max_sessions: usize,
+    store: lsm_db::LsmConfig,
 ) -> Result<AuthSlot> {
     #[cfg(feature = "split-auth")]
     if let Some(channel) = channel {
@@ -147,6 +192,7 @@ fn open_default_realm(
         root,
         DEFAULT_REALM.id,
         max_sessions,
+        store,
     )?))
 }
 
@@ -205,10 +251,12 @@ impl Registry for Engines {
                     &root.sub(&label),
                     collection.id,
                     self.max_sessions,
+                    self.budget.store_config(self.next_shares(false)),
                 )?;
                 crash_point!();
                 engine.adopt(&collection.definition)?;
-                place(&self.realms, AuthSlot::Local(engine))
+                place(&self.realms, AuthSlot::Local(engine))?;
+                self.rebalance()
             }
             #[cfg(feature = "content")]
             EngineId::CONTENT => {
@@ -220,11 +268,18 @@ impl Registry for Engines {
                 fs::create_dir(&dir)?;
                 let dir = dir.join(collection.id.to_string());
                 fs::create_dir(&dir)?;
-                let engine =
-                    ContentEngine::open(&dir.join("store"), collection.id, Arc::clone(&self.wake))?;
+                let shares = self.next_shares(true);
+                let engine = ContentEngine::open(
+                    &dir.join("store"),
+                    collection.id,
+                    Arc::clone(&self.wake),
+                    self.budget.store_config(shares),
+                    shares,
+                )?;
                 crash_point!();
                 engine.adopt(&collection.definition)?;
-                place(&self.spaces, engine)
+                place(&self.spaces, engine)?;
+                self.rebalance()
             }
             _ => Ok(()),
         }
@@ -317,6 +372,8 @@ pub struct Builder {
     observers: Observers,
     /// Open as a read replica.
     replica: bool,
+    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+    memory_budget: usize,
 }
 
 impl Builder {
@@ -359,6 +416,38 @@ impl Builder {
         self
     }
 
+    /// The memory the database's caches and write buffers may hold, in
+    /// bytes (default 64 MiB, at least 4 MiB; a smaller figure is raised to
+    /// it). Since 0.9.11.
+    ///
+    /// Half is one block cache that every store shares, a quarter the
+    /// stores' write buffers (at most 4 MiB and at least 256 KiB each), and
+    /// an eighth each the spaces' entry caches and route caches. The shares
+    /// are divided evenly across the realms and spaces and set again when
+    /// one is added. The rest of what the database holds is reported in
+    /// [`Memory`](crate::Memory). The snapshot overlay, the change feed, and
+    /// sessions are bounded on their own. Two parts grow with the data
+    /// instead: the stores' block indexes and bloom filters
+    /// ([`store_index_bytes`](crate::Memory::store_index_bytes), about 16
+    /// bytes per entity) and the search index (with searchable fields), so
+    /// size a deployment for the budget plus these. A larger budget keeps
+    /// more of a large database's reads in memory; a smaller one reads
+    /// more from the files.
+    ///
+    /// ```no_run
+    /// # fn main() -> nex_db::Result<()> {
+    /// let db = nex_db::Database::builder("data/site")
+    ///     .memory_budget(256 * 1024 * 1024)
+    ///     .open()?;
+    /// assert_eq!(db.memory().budget_bytes(), 256 * 1024 * 1024);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = bytes;
+        self
+    }
+
     /// Report commits, errors, and security events to `observer`. See
     /// [`Observer`].
     pub fn observer(mut self, observer: impl Observer) -> Self {
@@ -398,6 +487,10 @@ impl Builder {
 /// has room for twice as many, so a commit that was staged in time always
 /// applies.
 const DEFAULT_MAX_SESSIONS: usize = 1_000_000;
+
+/// The memory budget when none is set: 64 MiB. See
+/// [`Builder::memory_budget`].
+pub(crate) const DEFAULT_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
 
 /// An open database.
 ///
@@ -454,6 +547,7 @@ impl Database {
             auth: AuthMode::default(),
             observers: Observers::default(),
             replica: false,
+            memory_budget: DEFAULT_MEMORY_BUDGET,
         }
     }
 
@@ -519,6 +613,13 @@ impl Database {
             Some(_) => Some(crate::auth::lock_auth(&auth_dir)?),
             None => None,
         };
+        // The default realm and space open with their shares of the
+        // budget; every share is set again once the catalog's collections
+        // are hosted.
+        #[cfg(any(feature = "auth", feature = "content"))]
+        let budget = crate::budget::Budget::new(builder.memory_budget);
+        #[cfg(any(feature = "auth", feature = "content"))]
+        let shares = budget.shares(2, 1);
         #[cfg(feature = "auth")]
         let auth = open_default_realm(
             &auth_dir,
@@ -526,6 +627,7 @@ impl Database {
             #[cfg(feature = "split-auth")]
             channel.as_ref(),
             builder.max_sessions,
+            budget.store_config(shares),
         )?;
 
         #[cfg(feature = "content")]
@@ -549,14 +651,20 @@ impl Database {
                 &dir.join("content").join("store"),
                 DEFAULT_SPACE.id,
                 Arc::clone(&wake),
+                budget.store_config(shares),
+                shares,
             )?,
             #[cfg(feature = "content")]
             spaces: [const { std::sync::OnceLock::new() }; MAX_EXTRA],
             #[cfg(feature = "content")]
             wake,
             hosting: Mutex::new(()),
+            #[cfg(any(feature = "auth", feature = "content"))]
+            budget,
             ship_key,
         };
+        #[cfg(any(feature = "auth", feature = "content"))]
+        engines.rebalance()?;
         // Collections the catalog already holds get their engines before
         // the log replays into them; ones the log defines, as it replays.
         for collection in core.catalog().collections() {
@@ -695,6 +803,13 @@ impl Database {
             .each(&mut |engine| engine.memory(&mut out));
         out.ship_buffer_bytes = self.inner.core.ship_buffer_bytes();
         (out.feed_bytes, out.feed_commits) = self.inner.core.feed().usage();
+        #[cfg(any(feature = "auth", feature = "content"))]
+        {
+            let budget = &self.inner.engines.budget;
+            out.budget_bytes = budget.total();
+            out.store_buffer_bytes += budget.block_cache().capacity();
+            out.store_cache_bytes += budget.block_cache().bytes();
+        }
         out
     }
 

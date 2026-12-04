@@ -6,6 +6,23 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.11] - 2026-12-04
+
+One memory budget for the caches and write buffers, however many realms and spaces a database has.
+
+### Added
+
+- `Builder::memory_budget(bytes)`, 64 MiB by default and at least 4 MiB. Half is one block cache shared by every store; a quarter is the stores' write buffers, divided evenly, at most 4 MiB and at least 256 KiB each; an eighth is the spaces' entry caches and an eighth their route caches, divided evenly. The shares are set again whenever a realm or space is added.
+- `Memory::budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`.
+
+### Changed
+
+- Requires lsm-db 1.10, for a block cache shared across stores and a write buffer bound that can change while a store is open.
+- The entry and route caches are bounded in bytes, each entry and route charged its estimated heap, instead of by count (4,096 entities and 65,536 routes per space before, whatever their size). An entry larger than a 64th of its space's entry cache (128 KiB at the default with one space), or a route larger than an eighth of its route cache, is read from the store each time.
+- Each store had an 8 MiB block cache and a 4 MiB write buffer of its own, so memory grew with every realm and space. `Memory::store_buffer_bytes` is now the one block cache plus the write buffers' shares.
+- Outside the budget: the snapshot overlay (64 MiB), the change feed (4 MiB), sessions, and a compaction's buffers, each bounded on its own; and two parts that grow with the data, the stores' block indexes and bloom filters (`Memory::store_index_bytes`, about 16 bytes per entity) and the search index. Measured with a 16 MiB budget, every entity read and every path resolved twice after reopening: at 1,000,000 published pages (Windows) the budgeted parts held 10.1 MiB and the indexes and filters 15.3 MiB; at 10,000,000 (Linux) 10.8 MiB and 154 MiB.
+- Reads, measured on Windows with `src/content/latency.rs` (200,000 posts, a reopened database at the default budget), 0.9.10 and 0.9.11 run in turns, six rounds each: a cold unique check takes 3.2 to 5.7 us (9.4 to 16.4 in 0.9.10) and the cold children of a parent 5.6 to 9.8 us (9.1 to 15.8), since the one block cache is 32 MiB where each store had 8 MiB. Warm reads are within the machine's spread in both (unique check 2.1 to 3.5 us, children 2.1 to 4.4, a listing page 2.2 to 3.6 with one 8.3, due schedules 1.6 to 2.9).
+
 ## [0.9.10] - 2026-12-04
 
 Short store scans start from the block cache (lsm-db 1.9): children, due schedules, and listing pages.
@@ -465,7 +482,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.10...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.11...HEAD
+[0.9.11]: https://github.com/jamesgober/nex-db/compare/v0.9.10...v0.9.11
 [0.9.10]: https://github.com/jamesgober/nex-db/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/jamesgober/nex-db/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/jamesgober/nex-db/compare/v0.9.7...v0.9.8

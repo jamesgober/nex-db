@@ -508,14 +508,15 @@ impl fmt::Debug for AuthEngine {
 }
 
 impl AuthEngine {
-    /// Open the engine's store in `dir`.
+    /// Open the engine's store in `dir`, configured by `store`.
     pub(crate) fn open(
         dir: &Path,
         root: &RootKey,
         collection: u32,
         max_sessions: usize,
+        store: lsm_db::LsmConfig,
     ) -> Result<Self> {
-        let accounts = Lsm::open(dir)?;
+        let accounts = Lsm::open_with(dir, store)?;
         let auth_dir = dir.parent().unwrap_or(dir).to_path_buf();
         let sessions_file = auth_dir.join(SESSIONS_FILE);
         let file_key = root.derive(FILE_KEY_LABEL);
@@ -2219,6 +2220,14 @@ impl Engine for AuthEngine {
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
         crate::engine::add_store(out, &self.accounts);
+    }
+
+    fn budget_parts(&self) -> (usize, usize) {
+        (1, 0)
+    }
+
+    fn set_shares(&self, shares: crate::budget::Shares) -> Result<()> {
+        Ok(self.accounts.set_memtable_capacity(shares.write_buffer)?)
     }
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
@@ -6268,7 +6277,14 @@ mod tests {
         let path = dir.join(crate::core::keys::KEY_FILE);
         crate::core::keys::create_file_if_missing(&path).unwrap();
         let root = crate::core::keys::load_file(&path).unwrap();
-        let engine = AuthEngine::open(&dir.join("accounts"), &root, 1, 1_000).unwrap();
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            &root,
+            1,
+            1_000,
+            lsm_db::LsmConfig::default(),
+        )
+        .unwrap();
         let now = now_ms();
         for i in 0..MAX_COUNTED as u64 {
             let mut key = [0u8; 16];
@@ -6301,7 +6317,14 @@ mod tests {
         let path = dir.join(crate::core::keys::KEY_FILE);
         crate::core::keys::create_file_if_missing(&path).unwrap();
         let root = crate::core::keys::load_file(&path).unwrap();
-        let engine = AuthEngine::open(&dir.join("accounts"), &root, 1, 1_000).unwrap();
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            &root,
+            1,
+            1_000,
+            lsm_db::LsmConfig::default(),
+        )
+        .unwrap();
         let hash = engine
             .hash_password("correct horse battery staple")
             .unwrap();
@@ -6340,7 +6363,14 @@ mod tests {
         let path = dir.join(crate::core::keys::KEY_FILE);
         crate::core::keys::create_file_if_missing(&path).unwrap();
         let root = crate::core::keys::load_file(&path).unwrap();
-        let engine = AuthEngine::open(&dir.join("accounts"), &root, 1, 1_000).unwrap();
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            &root,
+            1,
+            1_000,
+            lsm_db::LsmConfig::default(),
+        )
+        .unwrap();
         let hash = engine.hash_password("a long password").unwrap();
         let mut staged = AuthStaged::new(&engine);
         let mut tx = LocalTx {
@@ -6383,7 +6413,14 @@ mod tests {
         let path = dir.join(crate::core::keys::KEY_FILE);
         crate::core::keys::create_file_if_missing(&path).unwrap();
         let root = crate::core::keys::load_file(&path).unwrap();
-        let engine = AuthEngine::open(&dir.join("accounts"), &root, 1, 1_000_000).unwrap();
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            &root,
+            1,
+            1_000_000,
+            lsm_db::LsmConfig::default(),
+        )
+        .unwrap();
         // A format 1 body as 0.1 and 0.2 wrote it: issue session, no epoch.
         let mut body = Vec::new();
         let mut w = Writer::new(&mut body);

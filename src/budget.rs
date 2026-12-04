@@ -1,0 +1,135 @@
+//! The memory budget: one figure, split across the parts of a database's
+//! memory that are caches or buffers.
+//!
+//! - Half is one block cache, shared by every store the database opens (a
+//!   realm's accounts, a space's content), so a busy store takes the room an
+//!   idle one leaves.
+//! - A quarter is the stores' write buffers, divided evenly across them, at
+//!   most 4 MiB (lsm-db's default) and at least 256 KiB each.
+//! - An eighth is the spaces' entry caches and an eighth their route caches,
+//!   divided evenly across the spaces and bounded in bytes.
+//!
+//! The shares are set again whenever a realm or space is added, so the
+//! budget holds however many collections there are (above the 256 KiB floor
+//! per write buffer: 32 stores at the smallest budget take 8 MiB).
+//!
+//! Not in the budget, each bounded on its own: the snapshot overlay, the
+//! change feed, sessions, the auth engine's data-key cache, and a
+//! compaction's transient buffers. Two parts grow with the data instead:
+//! the stores' block indexes and bloom filters (about 16 bytes per entity,
+//! `Memory::store_index_bytes`) and the search index (with searchable
+//! fields). An auth engine in another process (`split-auth`) keeps lsm-db's
+//! defaults there.
+
+use lsm_db::{BlockCache, LsmConfig};
+
+/// The budget a database has when none is set: 64 MiB.
+#[cfg(test)]
+pub(crate) const DEFAULT_BUDGET: usize = crate::db::DEFAULT_MEMORY_BUDGET;
+
+/// The smallest budget; a smaller one is raised to it.
+pub(crate) const MIN_BUDGET: usize = 4 * 1024 * 1024;
+
+/// The most one store's write buffer holds.
+const MAX_WRITE_BUFFER: usize = lsm_db::DEFAULT_MEMTABLE_CAPACITY;
+
+/// The least one store's write buffer holds.
+const MIN_WRITE_BUFFER: usize = 256 * 1024;
+
+/// Unit tests keep a space's route cache small, so they evict and read
+/// routes from the store (measurements use the real share).
+#[cfg(all(test, not(nex_measure)))]
+const TEST_ROUTE_CACHE: usize = 8 * 1024;
+
+/// One collection's part of the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shares {
+    /// Its store's write buffer bound, in bytes.
+    pub(crate) write_buffer: usize,
+    /// A space's entry cache, in bytes.
+    pub(crate) entry_cache: usize,
+    /// A space's route cache, in bytes.
+    pub(crate) route_cache: usize,
+}
+
+/// The budget and the block cache every store shares.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    total: usize,
+    cache: BlockCache,
+}
+
+impl Budget {
+    /// A budget of `total` bytes, raised to [`MIN_BUDGET`].
+    pub(crate) fn new(total: usize) -> Self {
+        let total = total.max(MIN_BUDGET);
+        Budget {
+            total,
+            cache: BlockCache::new(total / 2),
+        }
+    }
+
+    /// The budget, in bytes.
+    pub(crate) const fn total(&self) -> usize {
+        self.total
+    }
+
+    /// The block cache every store shares.
+    pub(crate) const fn block_cache(&self) -> &BlockCache {
+        &self.cache
+    }
+
+    /// Each collection's share with `stores` stores open in this process,
+    /// `spaces` of them spaces.
+    pub(crate) fn shares(&self, stores: usize, spaces: usize) -> Shares {
+        let write_buffer =
+            (self.total / 4 / stores.max(1)).clamp(MIN_WRITE_BUFFER, MAX_WRITE_BUFFER);
+        let cache = self.total / 8 / spaces.max(1);
+        #[cfg(all(test, not(nex_measure)))]
+        let route_cache = cache.min(TEST_ROUTE_CACHE);
+        #[cfg(not(all(test, not(nex_measure))))]
+        let route_cache = cache;
+        Shares {
+            write_buffer,
+            entry_cache: cache,
+            route_cache,
+        }
+    }
+
+    /// How a store opens under this budget with `shares`.
+    pub(crate) fn store_config(&self, shares: Shares) -> LsmConfig {
+        LsmConfig::new()
+            .block_cache(&self.cache)
+            .memtable_capacity(shares.write_buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_shares_add_up_to_the_budget() {
+        let budget = Budget::new(DEFAULT_BUDGET);
+        assert_eq!(budget.block_cache().capacity(), 32 << 20);
+        // One realm and one space: write buffers at lsm-db's default.
+        let two = budget.shares(2, 1);
+        assert_eq!(two.write_buffer, 4 << 20);
+        assert_eq!(two.entry_cache, 8 << 20);
+        // Sixteen realms and sixteen spaces share the same quarter and
+        // eighths.
+        let many = budget.shares(32, 16);
+        assert_eq!(many.write_buffer, 512 << 10);
+        assert_eq!(many.entry_cache, 512 << 10);
+        assert!(32 * many.write_buffer + 16 * 2 * many.entry_cache <= budget.total() / 2);
+
+        // A smaller budget is raised to the least; write buffers keep their
+        // floor.
+        let small = Budget::new(1);
+        assert_eq!(small.total(), MIN_BUDGET);
+        assert_eq!(small.shares(32, 16).write_buffer, MIN_WRITE_BUFFER);
+        let config = small.store_config(small.shares(2, 1));
+        assert_eq!(config.shared_block_cache(), Some(small.block_cache()));
+        assert_eq!(config.memtable_capacity_bytes(), 512 << 10);
+    }
+}

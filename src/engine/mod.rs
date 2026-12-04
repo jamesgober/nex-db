@@ -120,7 +120,7 @@ pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     let usage = store.memory();
     out.stores += 1;
     out.store_buffer_bytes += STORE_BUFFERS;
-    out.store_write_buffer_bytes += usage.memtable_bytes();
+    out.store_write_buffer_bytes += usage.memtable_bytes() + usage.memtable_reserved_bytes();
     out.store_cache_bytes += usage.block_cache_bytes();
     out.store_index_bytes +=
         usage.run_index_bytes() + usage.run_filter_bytes() + usage.retired_bytes();

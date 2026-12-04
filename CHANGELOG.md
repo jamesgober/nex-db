@@ -6,6 +6,14 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.10] - 2026-12-04
+
+Short store scans start from the block cache (lsm-db 1.9): children, due schedules, and listing pages.
+
+### Changed
+
+- Requires lsm-db 1.9. A store scan reads the first block it needs from each run through the store's block cache and starts inside it at the first key in range; the blocks after the first are still read from the file without caching. Measured on Windows in a reopened database of 200,000 posts with a unique slug, a parent, and a schedule, 0.9.9 and 0.9.10 run in turns: the 20 children of a parent take 2.4 to 2.8 us warm (15.6 to 16.3 in 0.9.9) and 8.5 to 11.6 us cold (17.4 to 17.8); a listing page of 10 takes 2.3 to 2.4 us (10.9 to 11.0); reading the due schedules when 10 are due takes 1.6 to 2.0 us (12.3 to 12.6). A unique check is a point read and does not change (2.1 us warm, 8.3 to 9.3 cold).
+
 ## [0.9.9] - 2026-12-04
 
 Unique values, the page tree, and schedules are read from the store, so they hold no memory.
@@ -457,7 +465,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.9...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.10...HEAD
+[0.9.10]: https://github.com/jamesgober/nex-db/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/jamesgober/nex-db/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/jamesgober/nex-db/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/jamesgober/nex-db/compare/v0.9.6...v0.9.7

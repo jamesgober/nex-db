@@ -142,15 +142,29 @@ fn test_no_call_shows_a_password_hash() {
 
 /// Account enumeration by timing: a wrong password for an identifier that
 /// exists costs the same Argon2id hash as an identifier that does not.
+///
+/// Measured in pairs: each round times a sign-in of a known and of an
+/// unknown identifier back to back, in alternating order, and keeps the
+/// ratio of the two. Other tests of this binary hash at the same time, so
+/// one sign-in can be slow for reasons of its own; a slow stretch of the
+/// machine slows both halves of a pair alike. The test fails when the
+/// median ratio is off by more than `LEAK` either way. One hash more on
+/// either side doubles its time and a missing hash divides it by a hundred:
+/// a gap every round shows, which noise does not put in the median.
 #[test]
 fn test_known_and_unknown_identifiers_take_the_same_time() {
+    const ROUNDS: usize = 15;
+    const LEAK: f64 = 1.5;
     let dir = TempDir::new("timing");
     let db = Database::open(&dir.0).unwrap();
     let hashed = db.auth().hash_password("the right password").unwrap();
-    let _ = db
-        .auth()
-        .create_account("known@example.com", &hashed)
-        .unwrap();
+    // A known account per round: ten failures lock one out.
+    for i in 0..=ROUNDS {
+        let _ = db
+            .auth()
+            .create_account(&format!("known{i}@example.com"), &hashed)
+            .unwrap();
+    }
     let time = |identifier: &str| {
         let started = Instant::now();
         let outcome = db
@@ -161,22 +175,31 @@ fn test_known_and_unknown_identifiers_take_the_same_time() {
         started.elapsed()
     };
     // Warm both paths (the first unknown identifier builds the dummy hash).
-    let _ = time("known@example.com");
+    let _ = time(&format!("known{ROUNDS}@example.com"));
     let _ = time("nobody@example.com");
-    let mut known = Vec::new();
-    let mut unknown = Vec::new();
-    for i in 0..5 {
-        known.push(time("known@example.com"));
-        unknown.push(time(&format!("nobody{i}@example.com")));
+    let mut ratios = Vec::with_capacity(ROUNDS);
+    for i in 0..ROUNDS {
+        let (known, unknown) = (
+            format!("known{i}@example.com"),
+            format!("nobody{i}@example.com"),
+        );
+        let (k, u) = if i % 2 == 0 {
+            let k = time(&known);
+            (k, time(&unknown))
+        } else {
+            let u = time(&unknown);
+            (time(&known), u)
+        };
+        // Both are one Argon2id hash: tens of milliseconds.
+        assert!(k > Duration::from_millis(2) && u > Duration::from_millis(2));
+        ratios.push(k.as_secs_f64() / u.as_secs_f64());
     }
-    known.sort();
-    unknown.sort();
-    let (k, u) = (known[2], unknown[2]);
-    // Both are one Argon2id hash (tens of milliseconds); a missing hash on
-    // either side would differ by a factor of a hundred.
-    assert!(k > Duration::from_millis(2) && u > Duration::from_millis(2));
-    let ratio = k.as_secs_f64() / u.as_secs_f64();
-    assert!((0.33..3.0).contains(&ratio), "known {k:?}, unknown {u:?}");
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios[ROUNDS / 2];
+    assert!(
+        (1.0 / LEAK..LEAK).contains(&median),
+        "known/unknown median {median:.2} over {ROUNDS} rounds: {ratios:.2?}"
+    );
 }
 
 /// Credential stuffing: repeated failures lock the account, and the lock

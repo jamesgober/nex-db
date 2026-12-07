@@ -87,7 +87,7 @@ struct Engines {
     /// while sealed (it derives no auth key). With split auth the auth
     /// process derives it and hands it over at the open and each re-key.
     #[cfg(feature = "content")]
-    content_root: std::sync::RwLock<Option<crate::content::seal::ContentRoot>>,
+    content_root: std::sync::RwLock<Option<crate::core::content_keys::ContentRoot>>,
     /// True while the database is sealed.
     #[cfg(feature = "auth")]
     sealed: AtomicBool,
@@ -309,7 +309,7 @@ impl Engines {
             self.local_spaces(&mut |engine| {
                 if let Some(keys) = engine.space_keys() {
                     spaces.push((
-                        engine.collection() | crate::content::seal::SPACE_TAG,
+                        engine.collection() | crate::core::content_keys::SPACE_TAG,
                         keys.to_retire(),
                     ));
                 }
@@ -343,7 +343,7 @@ impl Engines {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
-                .map(crate::content::seal::ContentRoot::of);
+                .map(crate::core::content_keys::ContentRoot::of);
             if next.is_some() {
                 self.content_rekeyed(next);
             }
@@ -364,7 +364,7 @@ impl Engines {
     /// root `next` of a re-key, or, with `None`, without the previous
     /// generation's once they left the ring.
     #[cfg(all(feature = "auth", feature = "content"))]
-    fn content_rekeyed(&self, next: Option<crate::content::seal::ContentRoot>) {
+    fn content_rekeyed(&self, next: Option<crate::core::content_keys::ContentRoot>) {
         let mut current = self
             .content_root
             .write()
@@ -379,7 +379,7 @@ impl Engines {
             if retired {
                 engine.retire();
             } else {
-                engine.rekey_switch(next.space(engine.collection()));
+                engine.rekey_switch(crate::content::seal::space_keys(&next, engine.collection()));
             }
         });
         *current = Some(next);
@@ -593,7 +593,7 @@ impl Registry for Engines {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
-                    .map(|c| c.space(collection.id));
+                    .map(|c| crate::content::seal::space_keys(c, collection.id));
                 let engine = ContentEngine::open(
                     &dir.join("store"),
                     collection.id,
@@ -987,7 +987,9 @@ impl Database {
         let content_root = match &channel {
             #[cfg(feature = "split-auth")]
             Some(channel) => Some(crate::auth::split::content_keys(channel)?),
-            _ => root.as_ref().map(crate::content::seal::ContentRoot::of),
+            _ => root
+                .as_ref()
+                .map(crate::core::content_keys::ContentRoot::of),
         };
         #[cfg(feature = "auth")]
         let root = if sealed { None } else { root };
@@ -1043,7 +1045,9 @@ impl Database {
             content: ContentEngine::open(
                 &dir.join("content").join("store"),
                 DEFAULT_SPACE.id,
-                content_root.as_ref().map(|c| c.space(DEFAULT_SPACE.id)),
+                content_root
+                    .as_ref()
+                    .map(|c| crate::content::seal::space_keys(c, DEFAULT_SPACE.id)),
                 Arc::clone(&wake),
                 budget.store_config(shares),
                 shares,

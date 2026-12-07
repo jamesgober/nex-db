@@ -198,11 +198,11 @@ pub(crate) fn unseal(channel: &Channel) -> Result<()> {
 /// content root derives no auth key, so the application process may hold
 /// it (and keeps it while sealed, as an embedded database does).
 #[cfg(feature = "content")]
-pub(crate) fn content_keys(channel: &Channel) -> Result<crate::content::seal::ContentRoot> {
+pub(crate) fn content_keys(channel: &Channel) -> Result<crate::core::content_keys::ContentRoot> {
     process_call(
         channel,
         op::CONTENT_KEYS,
-        crate::content::seal::ContentRoot::get,
+        crate::core::content_keys::ContentRoot::get,
     )
 }
 
@@ -223,14 +223,14 @@ pub(crate) fn rekey(
                 wire::put_str(w, name)?;
             }
             #[cfg(feature = "content")]
-            crate::content::seal::put_retiring(w, spaces)?;
+            crate::core::content_keys::put_retiring(w, spaces)?;
             #[cfg(not(feature = "content"))]
             let _ = spaces;
             Ok(())
         })?
         .decode(|r| {
             #[cfg(feature = "content")]
-            return crate::content::seal::ContentRoot::get(r).map(Some);
+            return crate::core::content_keys::ContentRoot::get(r).map(Some);
             #[cfg(not(feature = "content"))]
             {
                 let _ = r;
@@ -241,7 +241,7 @@ pub(crate) fn rekey(
 
 /// The content keys a re-key returns.
 #[cfg(feature = "content")]
-pub(crate) type ContentKeys = crate::content::seal::ContentRoot;
+pub(crate) type ContentKeys = crate::core::content_keys::ContentRoot;
 /// Without the content engine there are none.
 #[cfg(not(feature = "content"))]
 pub(crate) type ContentKeys = ();

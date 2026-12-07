@@ -67,7 +67,7 @@ struct Host {
     /// The content keys the application process asks for: derived from
     /// the root key at the open and at each re-key, and kept while sealed.
     #[cfg(feature = "content")]
-    content: RwLock<crate::content::seal::ContentRoot>,
+    content: RwLock<crate::core::content_keys::ContentRoot>,
     max_sessions: usize,
     auth: AuthEngine,
     realms: [OnceLock<AuthEngine>; MAX_REALMS],
@@ -94,7 +94,7 @@ impl Host {
         let lock = crate::auth::lock_auth(&auth_dir)?;
         let root = keys::root_key(&keys, &auth_dir, new_database)?;
         #[cfg(feature = "content")]
-        let content = crate::content::seal::ContentRoot::of(&root);
+        let content = crate::core::content_keys::ContentRoot::of(&root);
         // Sealed: the key is checked above, then dropped.
         let sealed = crate::auth::is_sealed(&auth_dir);
         let root = (!sealed).then_some(root);
@@ -246,7 +246,7 @@ impl Host {
             .as_ref()
         {
             *self.content.write().unwrap_or_else(PoisonError::into_inner) =
-                crate::content::seal::ContentRoot::of(root);
+                crate::core::content_keys::ContentRoot::of(root);
         }
         crash_point!();
         crate::auth::rekey::reseal(&|f| self.each(f))
@@ -417,7 +417,7 @@ impl<'h> State<'h> {
                 let name = if kind == 1 { None } else { Some(get_str(r)?) };
                 let keys = Keys::from_wire(kind, name)?;
                 #[cfg(feature = "content")]
-                let spaces = crate::content::seal::get_retiring(r)?;
+                let spaces = crate::core::content_keys::get_retiring(r)?;
                 #[cfg(not(feature = "content"))]
                 let spaces = Vec::new();
                 r.finish()?;

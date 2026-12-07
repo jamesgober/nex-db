@@ -790,7 +790,15 @@ impl Core {
 
     /// The last record in the log, with its sequence number: what a replica
     /// compares a shipment's first record with.
+    ///
+    /// Holds the checkpoint lock: a checkpoint's truncation overwrites the
+    /// records below the new start, which a read still under way there
+    /// would meet as damage.
     pub(crate) fn last_record(&self) -> Result<Option<(Seq, Vec<u8>)>> {
+        let _one = self
+            .checkpointing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut last = None;
         self.log.replay(|at, bytes| {
             last = Some((record::decode(bytes, at)?.seq, bytes.to_vec()));

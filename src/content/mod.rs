@@ -1592,6 +1592,11 @@ impl Engine for ContentEngine {
         out.store(&self.dir, &mut pairs)
     }
 
+    fn compact(&self) -> Result<()> {
+        self.store.lsm().compact()?;
+        Ok(())
+    }
+
     fn checkpoint(&self, upto: Seq) -> Result<Seq> {
         // The store holds every content section through `upto`; say so in
         // its mark, so a store untouched by recent commits does not hold the

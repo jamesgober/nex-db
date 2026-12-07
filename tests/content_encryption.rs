@@ -32,20 +32,28 @@ impl Drop for TempDir {
 }
 
 /// True when a file under `dir` (or `dir` itself) holds `needle`. Lock
-/// files hold nothing and an open database keeps them from being read.
+/// files hold nothing and an open database keeps them from being read. A
+/// file or directory a background merge removes during the scan holds
+/// nothing any more.
 fn holds(dir: &Path, needle: &[u8]) -> bool {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     if dir.is_file() {
         if dir.file_name().is_some_and(|name| name == "LOCK") {
             return false;
         }
-        return std::fs::read(dir)
-            .unwrap()
-            .windows(needle.len())
-            .any(|w| w == needle);
+        return match std::fs::read(dir) {
+            Ok(bytes) => bytes.windows(needle.len()).any(|w| w == needle),
+            Err(e) if gone(&e) => false,
+            Err(e) => panic!("{}: {e}", dir.display()),
+        };
     }
-    std::fs::read_dir(dir)
-        .unwrap()
-        .any(|entry| holds(&entry.unwrap().path(), needle))
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .any(|entry| holds(&entry.path(), needle)),
+        Err(e) if gone(&e) => false,
+        Err(e) => panic!("{}: {e}", dir.display()),
+    }
 }
 
 /// A body no other test writes, so a scan finds only this one.
@@ -245,9 +253,16 @@ fn test_content_from_0_9_17_converts_in_place_while_in_use() {
     assert!(body(&db, &format!("/during-{}", written - 1)).is_some());
     // A backup holds no content in plaintext. The stores' older files may
     // until compaction rewrites them, and the log's current segment file
-    // until the log moves past it.
+    // until a checkpoint drops the records in it.
     let _ = db.backup(dir.at("backup")).unwrap();
     assert!(!holds(&dir.at("backup"), BODY.as_bytes()));
+    // The control: older store files and the log still hold plaintext.
+    assert!(holds(&path, BODY.as_bytes()));
+    // `compact` merges the stores and drops the log below its last record,
+    // wiping what it replaces: no file holds the plaintext 0.9.17 wrote.
+    db.compact().unwrap();
+    assert!(!holds(&path, BODY.as_bytes()));
+    assert_eq!(body(&db, "/p-77").unwrap(), format!("{BODY} 77"));
     drop(db);
     let db = Database::open(&path).unwrap();
     assert!(!sealing(&db));
@@ -277,4 +292,62 @@ fn test_checkpoints_finish_a_conversion() {
     assert_eq!(docs_body(&db, "/d-0").unwrap(), format!("{BODY} 0"));
     let _ = db.backup(dir.at("backup")).unwrap();
     assert!(!holds(&dir.at("backup"), BODY.as_bytes()));
+}
+
+/// Give every store run and log segment under `dir` a second name in
+/// `links`: what removing the first name leaves in its blocks stays
+/// readable there.
+fn link_all(dir: &Path, links: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            link_all(&path, links);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "sst" || ext == "wal")
+        {
+            let n = std::fs::read_dir(links).unwrap().count();
+            std::fs::hard_link(&path, links.join(n.to_string())).unwrap();
+        }
+    }
+}
+
+/// The background merge is a compaction too: once it has merged a store
+/// after a conversion, with no call to `compact`, the files it replaced are
+/// overwritten before they are removed, and with checkpoints dropping the
+/// log no file, live or removed, holds the plaintext 0.9.17 wrote.
+#[test]
+fn test_a_background_merge_leaves_no_plaintext() {
+    let dir = TempDir::new("background");
+    let path = fixture(&dir);
+    let db = Database::builder(&path).checkpoint_every(1).open().unwrap();
+    db.encrypt_content().unwrap();
+    // The control: the stores' older files still hold plaintext. A second
+    // name for each shows what their removal leaves on disk.
+    assert!(holds(&path, BODY.as_bytes()));
+    let links = dir.at("links");
+    std::fs::create_dir_all(&links).unwrap();
+    link_all(&path, &links);
+    assert!(holds(&links, BODY.as_bytes()));
+    // Commits to both spaces: each checkpoint flushes a run per store, and
+    // the fourth starts a background merge of every run.
+    let docs = db.content_space("docs").unwrap();
+    let mut commits = 0;
+    while holds(&path, BODY.as_bytes()) {
+        let _ = page(&db, &format!("/bg-{commits}"), commits);
+        let rid = docs
+            .create(
+                Entity::new("page")
+                    .field("body", format!("{BODY} {commits}"))
+                    .path(format!("/bg-{commits}")),
+            )
+            .unwrap();
+        let _ = docs.publish(rid).unwrap();
+        commits += 1;
+        assert!(commits < 200, "a background merge left plaintext");
+    }
+    // The files the merges and checkpoints removed were overwritten first.
+    assert!(!holds(&links, BODY.as_bytes()));
+    assert_eq!(body(&db, "/p-42").unwrap(), format!("{BODY} 42"));
+    assert_eq!(docs_body(&db, "/d-7").unwrap(), format!("{BODY} 7"));
 }

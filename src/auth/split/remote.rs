@@ -317,6 +317,10 @@ impl Engine for RemoteAuth {
         self.call(op::DURABLE, |_| Ok(()), |r| r.u64()).unwrap_or(0)
     }
 
+    fn compact(&self) -> Result<()> {
+        self.call(op::COMPACT, |_| Ok(()), |_| Ok(()))
+    }
+
     fn checkpoint(&self, upto: Seq) -> Result<Seq> {
         self.call(
             op::CHECKPOINT,

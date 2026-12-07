@@ -1574,8 +1574,9 @@ impl Database {
     /// What stays readable: store keys (paths, unique values, listing and
     /// schedule rows), the sizes of values and log records, and the
     /// catalog. Old plaintext copies stay in the stores' older files until
-    /// compaction rewrites them, in the log's current segment file until
-    /// the log moves past it, and in backups taken before.
+    /// compaction rewrites them, in the log until a checkpoint drops them,
+    /// and in backups taken before; call [`compact`](Self::compact) after
+    /// this to overwrite the first two.
     ///
     /// # Errors
     ///
@@ -1607,6 +1608,52 @@ impl Database {
         engines.seal_content()?;
         self.inner.core.checkpoint(engines, true)?;
         Ok(())
+    }
+
+    /// Make the database's files hold no value deleted or overwritten
+    /// before this call.
+    ///
+    /// A checkpoint first: every store takes what the commit log holds, and
+    /// the log drops the records below the lowest store mark. Then each
+    /// store merges its files into one. Every store file this replaces, and
+    /// every part of the log it drops, is overwritten with zeros and flushed
+    /// before it is removed (as every compaction and checkpoint does). With
+    /// split auth the auth process compacts its own stores.
+    ///
+    /// Run it after a purge, after deleting accounts or content that must
+    /// not stay readable on disk, or after
+    /// [`encrypt_content`](Self::encrypt_content) finishes, so no file keeps
+    /// what was written before the content was sealed. Commits go on while
+    /// it runs. Its cost is one full merge of every store, about the time to
+    /// read and write all the data once, plus one more write of what it
+    /// replaces.
+    ///
+    /// What it cannot reach: a copy-on-write file system, a disk that remaps
+    /// blocks (SSD wear levelling), or a snapshot may keep old blocks, and
+    /// the small files nex-db replaces by rename (the catalog, the session
+    /// checkpoint, the key ring) leave their earlier blocks to the file
+    /// system. The record at the log's start stays. Encryption with
+    /// [`rekey`](Self::rekey) is what makes such leftovers unreadable.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] from inside a commit's closure.
+    /// - [`Error::Storage`] when a store or the log cannot be written; what
+    ///   was done stays done, and the call can be repeated.
+    pub fn compact(&self) -> Result<()> {
+        let engines = &self.inner.engines;
+        #[cfg(feature = "auth")]
+        if COMMITTING.with(Cell::get) > 0 {
+            return Err(Error::invalid("compact", "called from inside a commit"));
+        }
+        self.inner.core.checkpoint(engines, true)?;
+        let mut failed = None;
+        engines.each(&mut |engine| {
+            if let Err(err) = engine.compact() {
+                failed = failed.take().or(Some(err));
+            }
+        });
+        failed.map_or(Ok(()), Err)
     }
 
     /// Where the database's keys stand: the number of re-keys, whether the

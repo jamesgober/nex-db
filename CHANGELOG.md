@@ -6,6 +6,19 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.19] - 2026-12-07
+
+Secure deletion: every file nex-db drops is overwritten before it is removed, and `Database::compact` leaves no deleted or overwritten value in the stores or the log.
+
+### Added
+
+- `Database::compact()`: a checkpoint, then a full merge of every store. Afterwards no store file, and no part of the log below its first record, holds a value deleted or overwritten before the call. With split auth the auth process compacts its own stores (a new split-auth request). Run it after `encrypt_content` to remove the plaintext a conversion leaves in older store files and the log.
+
+### Changed
+
+- Secure deletion, always on (lsm-db 1.12, wal-db 1.5): store files a compaction replaces, store files an interrupted compaction left (at the next open), and the parts of the commit log a checkpoint drops are overwritten with zeros and flushed before they are removed. A log whose start was overwritten refuses to open if its head marker is lost, instead of being read from the start. Cost: each dropped byte is written once more; commits and reads do not change (see `docs/API.md`, Secure deletion).
+- Requires lsm-db 1.12 and wal-db 1.5.
+
 ## [0.9.18] - 2026-12-07
 
 Content at rest: the content parts of the log, the content stores' values, and backups hold content sealed, and a database written before converts in place while it serves calls.
@@ -596,7 +609,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.18...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.19...HEAD
+[0.9.19]: https://github.com/jamesgober/nex-db/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/jamesgober/nex-db/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/jamesgober/nex-db/compare/v0.9.16...v0.9.17
 [0.9.16]: https://github.com/jamesgober/nex-db/compare/v0.9.15...v0.9.16

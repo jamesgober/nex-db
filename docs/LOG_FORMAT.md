@@ -281,6 +281,16 @@ each `checkpoint_every` bytes of log (64 MiB by default) and at close (close
 does not truncate; the next open does, after recovery). wal-db drops whole
 segments, so disk space comes back 16 MiB at a time.
 
+Since 0.9.19 the log runs with wal-db's secure delete: a truncation
+overwrites every byte below the new start with zeros, and flushes them,
+before it removes a segment, and zeros the start of the segment that holds
+the new first record. Bytes a cut removes (a torn tail at open) are zeroed
+the same way. When the start of segment 0 is zeroed, wal-db writes an 8-byte
+mark at its offset 0, so an open that finds the log's `head` marker missing
+refuses rather than reading the log from 0. `Database::compact` runs a
+checkpoint, so the log keeps only the records from the lowest engine mark
+on.
+
 A truncated log starts at a later sequence number. Recovery accepts that only
 when every engine holds every commit before the first record; otherwise the
 database stays closed. The one exception is the engine of a collection

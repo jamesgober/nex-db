@@ -190,6 +190,18 @@ pub(crate) trait Engine: Send + Sync {
     /// commit, so a failed checkpoint only means the log is not truncated.
     fn checkpoint(&self, upto: Seq) -> Result<Seq>;
 
+    /// Merge the engine's store files into one, overwriting each file it
+    /// replaces with zeros before removing it, so no store file holds a
+    /// value deleted or overwritten before the last checkpoint. An engine
+    /// with no store of its own has nothing to do.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when a store file cannot be written or wiped.
+    fn compact(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// No running transaction has a snapshot below `watermark`: state kept
     /// only for older snapshots (conflict entries, old versions) may go.
     fn reclaim(&self, watermark: Seq);

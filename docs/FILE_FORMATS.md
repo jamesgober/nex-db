@@ -408,8 +408,9 @@ them: checkpoints run it 16 batches of 256 values at a time, and
 `Database::encrypt_content` runs it to the end. The pass reads a batch
 again under the store's write lock before it writes, so no commit applies in
 between. Old plaintext copies stay in the store's older files until
-compaction rewrites them, and plaintext log sections in the log's current
-segment file until the log moves past it.
+compaction rewrites them, and plaintext log sections in the log until a
+checkpoint drops them; since 0.9.19 both are overwritten with zeros as they
+go, and `Database::compact` does both at once.
 
 ### Content keys (0.9.18)
 

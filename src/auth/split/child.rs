@@ -105,7 +105,7 @@ impl Host {
                 .as_ref(),
             DEFAULT_REALM.id,
             max_sessions,
-            lsm_db::LsmConfig::default(),
+            lsm_db::LsmConfig::new().secure_delete(true),
         )?;
         Ok(Host {
             dir,
@@ -159,7 +159,7 @@ impl Host {
             root.as_ref(),
             collection,
             self.max_sessions,
-            lsm_db::LsmConfig::default(),
+            lsm_db::LsmConfig::new().secure_delete(true),
         )?;
         engine.adopt(definition)?;
         let slot = self
@@ -475,6 +475,7 @@ impl<'h> State<'h> {
             op::DURABLE => w.u64(engine.durable_through()),
             op::CHECKPOINT => w.u64(engine.checkpoint(r.u64()?)?),
             op::RECLAIM => engine.reclaim(r.u64()?),
+            op::COMPACT => engine.compact()?,
             op::BACKUP => {
                 let root = PathBuf::from(get_str(r)?);
                 let base = PathBuf::from(get_str(r)?);

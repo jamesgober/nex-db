@@ -34,7 +34,8 @@ impl CommitLog {
     pub(crate) fn open(dir: &Path) -> Result<Self> {
         let config = WalConfig::new()
             .with_max_record_size(MAX_RECORD as u32)
-            .with_open_policy(OpenPolicy::Strict);
+            .with_open_policy(OpenPolicy::Strict)
+            .with_secure_delete(true);
         let wal = Wal::open_segmented_with(dir, SEGMENT_SIZE, config)?;
         Ok(CommitLog { wal })
     }

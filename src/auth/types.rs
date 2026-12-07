@@ -28,8 +28,10 @@ pub(crate) const MAX_PAYLOAD: usize = 256;
 /// let short = SessionSpec::new(Duration::from_secs(3600))?
 ///     .idle(Duration::from_secs(900))
 ///     .recheck_after(Duration::from_secs(300))
-///     .payload(b"role=editor")?;
+///     .payload(b"role=editor")?
+///     .max_per_account(5);
 /// assert_eq!(short.ttl(), Duration::from_secs(3600));
+/// assert_eq!(short.per_account(), Some(5));
 /// assert!(SessionSpec::new(Duration::ZERO).is_err());
 /// assert!(SessionSpec::web().payload(&[0; 257]).is_err());
 /// # Ok::<(), nex_db::Error>(())
@@ -39,6 +41,8 @@ pub struct SessionSpec {
     ttl: Duration,
     idle: Option<Duration>,
     recheck: Option<Duration>,
+    /// Most sessions the account keeps, this one included; 0 for no limit.
+    per_account: u32,
     payload: Payload,
 }
 
@@ -48,6 +52,7 @@ impl fmt::Debug for SessionSpec {
             .field("ttl", &self.ttl)
             .field("idle", &self.idle)
             .field("recheck", &self.recheck)
+            .field("per_account", &self.per_account())
             .field("payload_len", &self.payload.len)
             .finish()
     }
@@ -61,6 +66,7 @@ impl SessionSpec {
             ttl: Duration::from_secs(30 * 24 * 60 * 60),
             idle: None,
             recheck: None,
+            per_account: 0,
             payload: Payload::EMPTY,
         }
     }
@@ -82,6 +88,35 @@ impl SessionSpec {
     pub const fn recheck_after(mut self, after: Duration) -> Self {
         self.recheck = Some(after);
         self
+    }
+
+    /// Keep at most `n` sessions of the account, this one included: issuing
+    /// it revokes the account's oldest sessions beyond `n` in the same
+    /// commit, and they validate as
+    /// [`Validation::Revoked`] with [`RevokeReason::Displaced`]. `0` means no
+    /// limit of its own; every account keeps at most 1,000 either way (the
+    /// oldest beyond that are evicted). Single-use tokens do not count.
+    ///
+    /// Two sign-ins of one account with a limit conflict, and the second
+    /// runs again and counts the first's session, so the limit holds under
+    /// concurrent sign-ins. Sessions issued earlier in the same commit
+    /// count, and one of them beyond the limit is not issued at all: its
+    /// token validates as [`Validation::Unknown`].
+    #[must_use]
+    pub const fn max_per_account(mut self, n: u32) -> Self {
+        self.per_account = n;
+        self
+    }
+
+    /// The limit set with [`max_per_account`](Self::max_per_account), if
+    /// any.
+    #[must_use]
+    pub const fn per_account(&self) -> Option<u32> {
+        if self.per_account == 0 {
+            None
+        } else {
+            Some(self.per_account)
+        }
     }
 
     /// Up to 256 bytes stored with the session and returned with every
@@ -140,10 +175,10 @@ impl SessionSpec {
         u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// The idle limit and recheck time as given.
+    /// The idle limit, recheck time, and limit per account as given.
     #[cfg(feature = "split-auth")]
-    pub(crate) fn limits(&self) -> (Option<Duration>, Option<Duration>) {
-        (self.idle, self.recheck)
+    pub(crate) fn limits(&self) -> (Option<Duration>, Option<Duration>, u32) {
+        (self.idle, self.recheck, self.per_account)
     }
 
     /// A spec from its parts, checked as [`new`](Self::new) and
@@ -153,9 +188,12 @@ impl SessionSpec {
         ttl: Duration,
         idle: Option<Duration>,
         recheck: Option<Duration>,
+        per_account: u32,
         payload: &[u8],
     ) -> Result<Self> {
-        let mut spec = SessionSpec::new(ttl)?.payload(payload)?;
+        let mut spec = SessionSpec::new(ttl)?
+            .payload(payload)?
+            .max_per_account(per_account);
         spec.idle = idle.filter(|d| !d.is_zero());
         spec.recheck = recheck;
         Ok(spec)
@@ -430,6 +468,9 @@ pub enum RevokeReason {
     SignedOutEverywhere,
     /// The account was erased ([`erase_account`](crate::Auth::erase_account)).
     Erased,
+    /// A newer session of the account, issued with
+    /// [`SessionSpec::max_per_account`], took its place.
+    Displaced,
 }
 
 /// The outcome of validating a token. Every outcome except `Valid` means the

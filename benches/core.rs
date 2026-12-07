@@ -147,6 +147,40 @@ fn auth(c: &mut Criterion) {
     });
     group.finish();
     list_sessions(c, db, &password);
+    stage_issue(c, db, &password);
+}
+
+/// `auth/stage_issue`: a session staged in a commit that is then dropped
+/// (nothing reaches the log), for an account holding 5 sessions: without a
+/// limit, and with `max_per_account(5)`, which finds the oldest to revoke
+/// each time. The difference is the cost of the limit.
+fn stage_issue(c: &mut Criterion, db: &Database, password: &HashedPassword) {
+    let account = db
+        .auth()
+        .create_account("staged@example.com", password)
+        .unwrap();
+    for _ in 0..5 {
+        let _ = db
+            .auth()
+            .issue_session(account, SessionSpec::web())
+            .unwrap();
+    }
+    let mut group = c.benchmark_group("auth/stage_issue");
+    for (name, spec) in [
+        ("plain", SessionSpec::web()),
+        ("capped", SessionSpec::web().max_per_account(5)),
+    ] {
+        let _ = group.bench_function(name, |b| {
+            b.iter(|| {
+                let dropped: nex_db::Result<()> = db.commit(|tx| {
+                    let _ = black_box(tx.auth().issue_session(account, spec)?);
+                    Err(nex_db::Error::Conflict)
+                });
+                assert!(dropped.is_err());
+            });
+        });
+    }
+    group.finish();
 }
 
 /// `auth/list_sessions`: an admin listing of an account with one session,

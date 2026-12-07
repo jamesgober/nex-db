@@ -360,6 +360,8 @@ pub enum SecurityEvent {
     /// for the minute is used up ([`RealmPolicy::listing_budget`](crate::RealmPolicy::listing_budget)):
     /// something may be listing every account.
     ListingBudgetExhausted,
+    /// The database was re-keyed ([`Database::rekey`](crate::Database::rekey)).
+    Rekeyed,
 }
 
 /// Receives commits, errors, and security events. Every method has an

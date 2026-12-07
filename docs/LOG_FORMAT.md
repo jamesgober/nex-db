@@ -161,7 +161,8 @@ Format 2 (written from 0.3) is sealed: the section's flags have bit 0 set and
 its body is
 
 ```text
-key id u32          1: XChaCha20-Poly1305 under the log seal key
+key id u32          1: XChaCha20-Poly1305 under the log seal key; from
+                    0.9.15 generation << 8 | 1 (see FILE_FORMATS.md, auth/keyring)
 nonce [24]          random
 ciphertext          the padded plaintext, encrypted
 tag [16]
@@ -172,7 +173,8 @@ a body copied to another commit, engine, or collection fails to open. The
 plaintext is `length u32 | operations | zeros`, padded to a multiple of 512
 bytes, so a section of any single operation (the largest is a session with a
 full 256-byte payload) has the same size. Non-zero
-padding, a wrong key id, or a failed tag keeps the database closed. The log
+padding, a wrong key id, or a failed tag keeps the database closed; a key id
+of a generation the database does not hold is `Error::KeyUnavailable`. The log
 seal key is `keyed BLAKE3(root key, "nex-db 2026 auth log seal")`.
 
 Format 1 (0.1 and 0.2) is the same operations in plain form, with the flags
@@ -198,6 +200,7 @@ The operations:
 | 15 | create account (0.5) | `account [16]`, `identifier digest [32]`, `created ms u64`, `record bytes32` (sealed under the account's data key, so the time is in the clear: a replay never needs the key) |
 | 16 | erase an account (0.5) | `account [16]`, `identifier count u8` (at most 5), `identifier digest [32]` each, `at ms u64`; applying it removes the account's records and destroys its data key. The same commit raises the account's epoch to `u32::MAX`, which ends its sessions as erased |
 | 17 | plant a decoy (0.7) | `token digest [32]`, `at ms u64`; the session table holds the digest as a decoy, never reclaimed; a revoke of it (op 3) removes it |
+| 19 | a re-key (0.9.15) | `generation u32`, `at ms u64`; the first section of each realm under the new keys; applying it changes nothing but the audit chain |
 | 13 | store an account's TOTP record (0.5) | `account [16]`, `what u8` (1 added, 2 confirmed, 3 a code used, 4 removed), `record bytes32` (sealed, as stored; empty when removed), `at ms u64` |
 
 A session is valid only while its epoch equals the account's current epoch

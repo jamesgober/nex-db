@@ -6,6 +6,26 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.15] - 2026-12-07
+
+Online re-keying: a new root key and new encryption keys while the database serves calls.
+
+### Added
+
+- `Database::rekey(keys)` and `Replica::rekey(keys)`. The key ring `auth/keyring` is written first, sealed under the new key; from then on only the new key opens the database. Every realm then seals new log sections, account-store values, and its session checkpoint under keys of the new generation, one commit adds a `keys.rekeyed` event to every realm's audit chain, a pass seals the account store's values and the data key file again, and once nothing the database may read again is under the previous keys (usually at the checkpoint the call ends with) the ring is written without them. A key file inside the directory that is no longer the source is overwritten with zeros, synced, and deleted. The pass reads the store a page of 256 values at a time and holds the apply lock for one page at most; the data key file is written again beside the old one, with its lock taken only to seal the slots written meanwhile and to swap the files. Each step is safe to crash after. With split auth the auth process reads the new key and does the work.
+- What a re-key keeps: the keyed digests of tokens, API keys, recovery codes, passkey credential ids, and identifiers (nex-db keeps only the digests, so it cannot compute them again under a new key), the audit chain's keys and the audit export signing key, and the shipment key. The ring holds them.
+- `Database::key_status` and `Replica::key_status`, returning `KeyStatus`: the number of re-keys, whether the last one is still finishing, and the values it has sealed again so far, for following a re-key from another thread. A re-key interrupted by a crash or a restart finishes at the next checkpoint, skipping what is already under the new keys.
+- `SecurityEvent::Rekeyed`, counted by `metrics::Recorder` as the kind `rekeyed`.
+- Log operation 19 (a re-key), and the key id of a sealed auth section, account-store value, or session checkpoint now names its key generation (`generation << 8 | 1`; generation 0 keeps id 1).
+
+### Changed
+
+- An auth commit staged before a re-key and sequenced after it runs its closure again (`Error::Conflict` inside the retry loop), so the log never holds a section under the previous keys after one under the new keys.
+- A replica checks the key id of every auth section of a shipment before it writes the record. At the first record under keys it does not hold it commits the records before it and returns `Error::KeyUnavailable`, instead of halting on the record it cannot open.
+- A backup copies `auth/keyring`, and a backup and a re-key wait for each other. An incremental backup into a directory taken before a re-key is refused: back up into a new one.
+- `auth/account-keys` format 2 names the generation of the file key its slots are sealed under. Versions before 0.9.15 do not open a re-keyed database.
+
+## [0.9.14] - 2026-12-07
 ## [0.9.14] - 2026-12-07
 
 A per-minute budget for a realm's admin listings, so code that walks every account to copy out its sessions and keys is slowed and seen.
@@ -531,7 +551,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.14...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.15...HEAD
+[0.9.15]: https://github.com/jamesgober/nex-db/compare/v0.9.14...v0.9.15
 [0.9.14]: https://github.com/jamesgober/nex-db/compare/v0.9.13...v0.9.14
 [0.9.13]: https://github.com/jamesgober/nex-db/compare/v0.9.12...v0.9.13
 [0.9.12]: https://github.com/jamesgober/nex-db/compare/v0.9.11...v0.9.12

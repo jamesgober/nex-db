@@ -54,6 +54,11 @@ pub(crate) mod op {
     pub(crate) const UNSEAL: u16 = 27;
     /// Whether the auth process opened sealed.
     pub(crate) const SEALED: u16 = 28;
+    /// Re-key under the root key from the source that follows.
+    pub(crate) const REKEY: u16 = 29;
+    /// A checkpoint dropped the log below the mark that follows: retire
+    /// the previous key generation when nothing is under it.
+    pub(crate) const RETIRE: u16 = 30;
 
     pub(crate) const VALIDATE: u16 = 10;
     pub(crate) const HASH: u16 = 11;
@@ -103,6 +108,7 @@ pub(crate) mod op {
     pub(crate) const REVOKE: u16 = 72;
     pub(crate) const PLANT_DECOY: u16 = 73;
     pub(crate) const RETIRE_DECOY: u16 = 74;
+    pub(crate) const MARK_REKEYED: u16 = 75;
     #[cfg(feature = "totp")]
     pub(crate) const ADD_TOTP: u16 = 80;
     #[cfg(feature = "totp")]
@@ -182,6 +188,33 @@ pub(crate) fn seal_finish(channel: &Channel) -> Result<()> {
 /// Have the auth process unseal, or undo a seal that failed.
 pub(crate) fn unseal(channel: &Channel) -> Result<()> {
     process_call(channel, op::UNSEAL, |_| Ok(()))
+}
+
+/// Have the auth process re-key under the root key from `keys`: the
+/// application process sends where the key is, never the key.
+pub(crate) fn rekey(channel: &Channel, keys: &crate::core::keys::Keys) -> Result<()> {
+    let (kind, name) = keys.wire()?;
+    channel
+        .request(op::REKEY, |w| {
+            w.u32(crate::core::catalog::DEFAULT_REALM.id);
+            w.u8(kind);
+            if let Some(name) = name {
+                wire::put_str(w, name)?;
+            }
+            Ok(())
+        })?
+        .decode(|_| Ok(()))
+}
+
+/// Tell the auth process a checkpoint dropped the log below `floor`.
+pub(crate) fn retire(channel: &Channel, floor: crate::core::record::Seq) -> Result<()> {
+    channel
+        .request(op::RETIRE, |w| {
+            w.u32(crate::core::catalog::DEFAULT_REALM.id);
+            w.u64(floor);
+            Ok(())
+        })?
+        .decode(|_| Ok(()))
 }
 
 /// Start the auth process for the database in `dir` and open its default

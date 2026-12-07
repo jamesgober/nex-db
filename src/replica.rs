@@ -198,6 +198,10 @@ impl Replica {
     ///   continues from another position, or does not start where this
     ///   replica's history does.
     /// - [`Error::Corrupt`] when a frame fails its seal or does not decode.
+    /// - [`Error::KeyUnavailable`] at the first commit under keys this
+    ///   replica does not hold: the primary was re-keyed. The commits
+    ///   before it are held; [`rekey`](Self::rekey) the replica and receive
+    ///   again.
     /// - [`Error::Storage`] when reading `from`, or writing the replica's
     ///   log, fails.
     pub fn receive(&self, from: &mut impl Read) -> Result<Position> {
@@ -314,6 +318,31 @@ impl Replica {
     #[must_use]
     pub fn path(&self) -> &Path {
         self.db.path()
+    }
+
+    /// Re-key the replica, as [`Database::rekey`] does a database. Give it
+    /// the key the primary was (or will be) re-keyed with, so both derive
+    /// the same keys; re-key a replica before its primary and it never
+    /// stops. A replica that refused a shipment with
+    /// [`Error::KeyUnavailable`] receives it again once re-keyed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::rekey`].
+    #[cfg(feature = "auth")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
+    pub fn rekey(&self, keys: crate::Keys) -> Result<()> {
+        self.db.rekey(keys)
+    }
+
+    /// Where the replica's keys stand. See [`Database::key_status`]. A
+    /// replica keeps the previous keys until it has received a commit under
+    /// the new ones after the last under them.
+    #[cfg(feature = "auth")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
+    #[must_use]
+    pub fn key_status(&self) -> Option<crate::KeyStatus> {
+        self.db.key_status()
     }
 }
 

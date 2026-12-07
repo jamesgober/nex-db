@@ -12,6 +12,17 @@
 //! than as damage later. A missing or damaged key file of an existing
 //! database also keeps it closed: a new key would make every stored digest
 //! and sealed record unreadable.
+//!
+//! A database re-keyed at least once (`Database::rekey`) keeps a key ring,
+//! `auth/keyring`, sealed under a key derived from the current root key. It holds what the root key no longer gives: the keys
+//! each realm keeps across re-keys (the digest keys of values nex-db cannot
+//! compute again, and the audit keys), the shipment key, and, until every
+//! value sealed under them has been sealed again, the previous generation's
+//! encryption keys. When the ring is there, opening it is the key check.
+
+// Without auth, only the shipment key is taken from the root key: the
+// re-key parts are unused.
+#![cfg_attr(not(feature = "auth"), allow(dead_code))]
 
 use std::{
     fmt,
@@ -31,6 +42,19 @@ pub(crate) const CHECK_FILE: &str = "key.check";
 
 /// Label of the key check.
 const CHECK_LABEL: &[u8] = b"nex-db 2026 root key check";
+
+/// Key ring file name, inside `auth/`.
+pub(crate) const RING_FILE: &str = "keyring";
+const RING_MAGIC: &[u8; 8] = b"NXDBRING";
+const RING_FORMAT: u16 = 1;
+/// Magic, format, generation: the key ring's associated data.
+const RING_HEADER: usize = 8 + 2 + 4;
+/// Label of the key the key ring is sealed under.
+const RING_LABEL: &[u8] = b"nex-db 2026 key ring";
+/// Keys a realm keeps across re-keys.
+pub(crate) const LASTING: usize = 9;
+/// Realms a key ring holds at most: the default and 15 more, with room.
+const RING_REALMS: usize = 64;
 
 /// Where a database's root key comes from. Give it to
 /// [`Builder::keys`](crate::Builder::keys).
@@ -104,7 +128,7 @@ impl fmt::Debug for Keys {
 ///
 /// [`Error::KeyUnavailable`] when the key cannot be read, is malformed, or
 /// is not the key this database was created with.
-pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Result<RootKey> {
+pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Result<Root> {
     #[cfg(feature = "split-auth")]
     let _ = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = match &keys.0 {
@@ -123,8 +147,29 @@ pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Resu
         }
         Source::Env(var) => from_env(var)?,
     };
-    check(&root, auth_dir)?;
-    Ok(root)
+    let ring = check(&root, auth_dir)?;
+    Ok(Root { key: root, ring })
+}
+
+/// Get a new root key for a re-key from `keys`, creating a key file that
+/// is not there yet; its own key check is not consulted.
+///
+/// # Errors
+///
+/// [`Error::KeyUnavailable`] when the key cannot be read or is malformed.
+pub(crate) fn new_root_key(keys: &Keys, auth_dir: &Path) -> Result<RootKey> {
+    match &keys.0 {
+        Source::Directory => {
+            let path = auth_dir.join(KEY_FILE);
+            create_file_if_missing(&path)?;
+            load_file(&path)
+        }
+        Source::File(path) => {
+            create_file_if_missing(path)?;
+            load_file(path)
+        }
+        Source::Env(var) => from_env(var),
+    }
 }
 
 /// Root keys this process has loaded (or tried to): none, in an application
@@ -168,15 +213,270 @@ impl Keys {
     }
 }
 
+impl Keys {
+    /// Whether the key is a file inside the database directory.
+    pub(crate) fn in_dir(&self) -> bool {
+        matches!(self.0, Source::Directory)
+    }
+
+    /// The source from the auth process's hello: the inverse of `wire`.
+    #[cfg(feature = "split-auth")]
+    pub(crate) fn from_wire(kind: u8, name: Option<&str>) -> Result<Keys> {
+        match (kind, name) {
+            (1, None) => Ok(Keys::in_directory()),
+            (2, Some(path)) => Ok(Keys::file(path)),
+            _ => Err(Error::invalid("keys", "unknown key source")),
+        }
+    }
+}
+
 /// Compare `root` with the directory's key check, writing the check when
-/// there is none (a new database, or one from 0.1 or 0.2).
-fn check(root: &RootKey, auth_dir: &Path) -> Result<()> {
+/// there is none (a new database, or one from 0.1 or 0.2). With a key ring
+/// the ring is the check: it opens only with the current root key. Returns
+/// the ring.
+fn check(root: &RootKey, auth_dir: &Path) -> Result<Option<KeyRing>> {
     let path = auth_dir.join(CHECK_FILE);
     let expected = root.derive(CHECK_LABEL);
+    if let Some(ring) = read_ring(auth_dir, root)? {
+        // A re-key writes the ring first, then the check: a crash between
+        // leaves the check of the previous key.
+        if fs::read_optional(&path)?.is_none_or(|stored| stored[..] != expected[..]) {
+            fs::write_atomic(&path, &expected[..])?;
+        }
+        return Ok(Some(ring));
+    }
     match fs::read_optional(&path)? {
-        Some(stored) if stored[..] == expected[..] => Ok(()),
+        Some(stored) if stored[..] == expected[..] => Ok(None),
         Some(_) => Err(Error::KeyUnavailable),
-        None => fs::write_atomic(&path, &expected[..]),
+        None => fs::write_atomic(&path, &expected[..]).map(|()| None),
+    }
+}
+
+/// The keys one realm keeps across re-keys, in the order the auth engine
+/// names them.
+#[derive(Clone)]
+pub(crate) struct Lasting(pub(crate) [Zeroizing<[u8; 32]>; LASTING]);
+
+/// The previous generation's encryption keys of one realm: its log seal key
+/// and its file key.
+#[derive(Clone)]
+pub(crate) struct Retiring {
+    pub(crate) generation: u32,
+    pub(crate) seal: Zeroizing<[u8; 32]>,
+    pub(crate) file: Zeroizing<[u8; 32]>,
+}
+
+/// A database's key ring: what the current root key does not give.
+#[derive(Clone)]
+pub(crate) struct KeyRing {
+    /// The current generation: the number of re-keys.
+    pub(crate) generation: u32,
+    /// The shipment key of read replicas.
+    pub(crate) ship: Zeroizing<[u8; 32]>,
+    /// Each realm's lasting keys, by collection, for the realms that
+    /// existed at a re-key.
+    pub(crate) lasting: Vec<(u32, Lasting)>,
+    /// The previous generation's encryption keys, by collection, while
+    /// values sealed under them may remain.
+    pub(crate) retiring: Vec<(u32, Retiring)>,
+}
+
+impl KeyRing {
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let too_many = || Error::invalid("key ring", "too many realms");
+        if self.lasting.len() > RING_REALMS || self.retiring.len() > RING_REALMS {
+            return Err(too_many());
+        }
+        let mut plain = Zeroizing::new(Vec::with_capacity(
+            40 + self.lasting.len() * (4 + 32 * LASTING) + self.retiring.len() * 72,
+        ));
+        plain.extend_from_slice(&self.ship[..]);
+        plain.extend_from_slice(&(self.lasting.len() as u16).to_le_bytes());
+        for (collection, lasting) in &self.lasting {
+            plain.extend_from_slice(&collection.to_le_bytes());
+            for key in &lasting.0 {
+                plain.extend_from_slice(&key[..]);
+            }
+        }
+        plain.extend_from_slice(&(self.retiring.len() as u16).to_le_bytes());
+        for (collection, retiring) in &self.retiring {
+            plain.extend_from_slice(&collection.to_le_bytes());
+            plain.extend_from_slice(&retiring.generation.to_le_bytes());
+            plain.extend_from_slice(&retiring.seal[..]);
+            plain.extend_from_slice(&retiring.file[..]);
+        }
+        Ok(plain)
+    }
+
+    fn decode(generation: u32, plain: &[u8]) -> Result<KeyRing> {
+        let corrupt = || Error::corrupt("the key ring", 0);
+        let mut at = 0usize;
+        let mut take = |n: usize| -> Result<&[u8]> {
+            let part = plain.get(at..at + n).ok_or_else(corrupt)?;
+            at += n;
+            Ok(part)
+        };
+        let key = |bytes: &[u8]| -> Zeroizing<[u8; 32]> {
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(bytes);
+            key
+        };
+        let ship = key(take(32)?);
+        let count = usize::from(u16::from_le_bytes(
+            take(2)?.try_into().map_err(|_| corrupt())?,
+        ));
+        if count > RING_REALMS {
+            return Err(corrupt());
+        }
+        let mut lasting = Vec::with_capacity(count);
+        for _ in 0..count {
+            let collection = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
+            let mut keys: [Zeroizing<[u8; 32]>; LASTING] =
+                std::array::from_fn(|_| Zeroizing::new([0u8; 32]));
+            for slot in &mut keys {
+                *slot = key(take(32)?);
+            }
+            lasting.push((collection, Lasting(keys)));
+        }
+        let count = usize::from(u16::from_le_bytes(
+            take(2)?.try_into().map_err(|_| corrupt())?,
+        ));
+        if count > RING_REALMS {
+            return Err(corrupt());
+        }
+        let mut retiring = Vec::with_capacity(count);
+        for _ in 0..count {
+            let collection = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
+            let generation = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
+            let seal = key(take(32)?);
+            let file = key(take(32)?);
+            retiring.push((
+                collection,
+                Retiring {
+                    generation,
+                    seal,
+                    file,
+                },
+            ));
+        }
+        if at != plain.len() {
+            return Err(corrupt());
+        }
+        Ok(KeyRing {
+            generation,
+            ship,
+            lasting,
+            retiring,
+        })
+    }
+}
+
+fn ring_header(generation: u32) -> [u8; RING_HEADER] {
+    let mut header = [0u8; RING_HEADER];
+    header[..8].copy_from_slice(RING_MAGIC);
+    header[8..10].copy_from_slice(&RING_FORMAT.to_le_bytes());
+    header[10..].copy_from_slice(&generation.to_le_bytes());
+    header
+}
+
+/// The key ring in `auth_dir`, opened with `root`: `None` when there is
+/// none (a database never re-keyed).
+///
+/// # Errors
+///
+/// [`Error::KeyUnavailable`] when the ring does not open with `root`: it
+/// is another key, or the ring was changed.
+pub(crate) fn read_ring(auth_dir: &Path, root: &RootKey) -> Result<Option<KeyRing>> {
+    let Some(bytes) = fs::read_optional(&auth_dir.join(RING_FILE))? else {
+        return Ok(None);
+    };
+    let header = bytes.get(..RING_HEADER).ok_or(Error::KeyUnavailable)?;
+    if &header[..8] != RING_MAGIC || header[8..10] != RING_FORMAT.to_le_bytes() {
+        return Err(Error::corrupt("the key ring", 0));
+    }
+    let generation =
+        u32::from_le_bytes(header[10..].try_into().map_err(|_| Error::KeyUnavailable)?);
+    let plain = Zeroizing::new(
+        crypt_io::Crypt::xchacha20_poly1305()
+            .decrypt_with_aad(&root.derive(RING_LABEL)[..], &bytes[RING_HEADER..], header)
+            .map_err(|_| Error::KeyUnavailable)?,
+    );
+    KeyRing::decode(generation, &plain).map(Some)
+}
+
+/// Write `ring` to `auth_dir` sealed under `root`, then `root`'s key check.
+pub(crate) fn write_ring(auth_dir: &Path, root: &RootKey, ring: &KeyRing) -> Result<()> {
+    let header = ring_header(ring.generation);
+    let sealed = crypt_io::Crypt::xchacha20_poly1305()
+        .encrypt_with_aad(&root.derive(RING_LABEL)[..], &ring.encode()?, &header)
+        .map_err(|e| Error::storage("sealing the key ring", e))?;
+    let mut bytes = Vec::with_capacity(RING_HEADER + sealed.len());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&sealed);
+    fs::write_atomic(&auth_dir.join(RING_FILE), &bytes)?;
+    crash_point!();
+    fs::write_atomic(&auth_dir.join(CHECK_FILE), &root.derive(CHECK_LABEL)[..])
+}
+
+/// A database's root key and its key ring.
+pub(crate) struct Root {
+    pub(crate) key: RootKey,
+    pub(crate) ring: Option<KeyRing>,
+}
+
+impl std::fmt::Debug for Root {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Root(..)")
+    }
+}
+
+/// One realm's keys: its root key of the current generation, and what the
+/// key ring holds for it.
+pub(crate) struct RealmKeys {
+    pub(crate) root: RootKey,
+    pub(crate) generation: u32,
+    pub(crate) lasting: Option<Lasting>,
+    pub(crate) retiring: Option<Retiring>,
+}
+
+impl Root {
+    /// The current generation: 0 until the first re-key.
+    pub(crate) fn generation(&self) -> u32 {
+        self.ring.as_ref().map_or(0, |r| r.generation)
+    }
+
+    /// The keys of realm `collection`, whose root key is the database's
+    /// (`default`) or derived from it with `label`.
+    pub(crate) fn realm(&self, collection: u32, label: Option<&[u8]>) -> RealmKeys {
+        let root = match label {
+            Some(label) => self.key.sub(label),
+            None => RootKey(self.key.0.clone()),
+        };
+        let ring = self.ring.as_ref();
+        RealmKeys {
+            root,
+            generation: self.generation(),
+            lasting: ring.and_then(|r| {
+                r.lasting
+                    .iter()
+                    .find(|(c, _)| *c == collection)
+                    .map(|(_, l)| l.clone())
+            }),
+            retiring: ring.and_then(|r| {
+                r.retiring
+                    .iter()
+                    .find(|(c, _)| *c == collection)
+                    .map(|(_, l)| l.clone())
+            }),
+        }
+    }
+
+    /// The shipment key: kept in the ring from the first generation.
+    pub(crate) fn ship_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        match &self.ring {
+            Some(ring) => ring.ship.clone(),
+            None => self.key.derive(label),
+        }
     }
 }
 
@@ -223,13 +523,22 @@ impl std::fmt::Debug for RootKey {
 }
 
 impl RootKey {
-    /// Derive a 32-byte key for one use, named by `label`.
+    /// Whether `other` is the same key (compared through their key checks).
+    pub(crate) fn same(&self, other: &RootKey) -> bool {
+        let (a, b) = (self.derive(CHECK_LABEL), other.derive(CHECK_LABEL));
+        a.iter()
+            .zip(b.iter())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+    }
+
     /// A root of its own for one realm (or other part) named by `label`.
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub(crate) fn sub(&self, label: &[u8]) -> RootKey {
         RootKey(self.derive(label))
     }
 
+    /// Derive a 32-byte key for one use, named by `label`.
     pub(crate) fn derive(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(crypt_io::mac::blake3_keyed(&self.0, label))
     }
@@ -288,6 +597,75 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn ring() -> KeyRing {
+        let key = |b: u8| Zeroizing::new([b; 32]);
+        KeyRing {
+            generation: 3,
+            ship: key(1),
+            lasting: vec![
+                (1, Lasting(std::array::from_fn(|i| key(10 + i as u8)))),
+                (7, Lasting(std::array::from_fn(|i| key(40 + i as u8)))),
+            ],
+            retiring: vec![(
+                7,
+                Retiring {
+                    generation: 2,
+                    seal: key(90),
+                    file: key(91),
+                },
+            )],
+        }
+    }
+
+    #[test]
+    fn test_a_key_ring_opens_under_its_root_key_only() {
+        let dir = temp_dir();
+        assert!(
+            read_ring(&dir, &RootKey(Zeroizing::new([5; 32])))
+                .unwrap()
+                .is_none()
+        );
+        let root = RootKey(Zeroizing::new([5; 32]));
+        let written = ring();
+        write_ring(&dir, &root, &written).unwrap();
+        let read = read_ring(&dir, &root).unwrap().unwrap();
+        assert_eq!(read.generation, 3);
+        assert_eq!(*read.ship, [1; 32]);
+        assert_eq!(read.lasting.len(), 2);
+        assert_eq!(read.lasting[1].0, 7);
+        assert_eq!(*read.lasting[1].1.0[8], [48; 32]);
+        assert_eq!(read.retiring.len(), 1);
+        assert_eq!(read.retiring[0].1.generation, 2);
+        assert_eq!(*read.retiring[0].1.file, [91; 32]);
+        // The key check was written after it.
+        assert!(dir.join(CHECK_FILE).exists());
+        // Another root key, or any changed byte, opens nothing.
+        assert!(matches!(
+            read_ring(&dir, &RootKey(Zeroizing::new([6; 32]))),
+            Err(Error::KeyUnavailable)
+        ));
+        let bytes = std::fs::read(dir.join(RING_FILE)).unwrap();
+        for at in [0, 9, 11, RING_HEADER + 3, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            std::fs::write(dir.join(RING_FILE), &bad).unwrap();
+            assert!(read_ring(&dir, &root).is_err(), "byte {at}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_key_ring_with_too_many_realms_is_refused() {
+        let mut many = ring();
+        many.lasting = (0..=RING_REALMS as u32)
+            .map(|c| (c, many.lasting[0].1.clone()))
+            .collect();
+        assert!(many.encode().is_err());
+        let plain = ring().encode().unwrap();
+        assert!(KeyRing::decode(3, &plain).is_ok());
+        assert!(KeyRing::decode(3, &plain[..plain.len() - 1]).is_err());
     }
 
     #[test]

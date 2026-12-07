@@ -65,11 +65,15 @@ const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
 fn limit(op: u16) -> (Duration, &'static str) {
     if matches!(
         op,
-        super::op::CHECKPOINT | super::op::BACKUP | super::op::SEAL_BEGIN | super::op::UNSEAL
+        super::op::CHECKPOINT
+            | super::op::BACKUP
+            | super::op::SEAL_BEGIN
+            | super::op::UNSEAL
+            | super::op::REKEY
     ) {
         (
             LONG_WAIT,
-            "it did not finish a checkpoint, backup, seal, or unseal in an hour, and was ended",
+            "it did not finish a checkpoint, backup, seal, unseal, or re-key in an hour, and was ended",
         )
     } else {
         (

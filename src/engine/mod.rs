@@ -160,6 +160,18 @@ pub(crate) trait Engine: Send + Sync {
     /// error halts the database's writes.
     fn apply(&self, seq: Seq, section: &Section<'_>, changes: &mut Vec<Change>) -> Result<()>;
 
+    /// Check, before a replica writes a shipped record, that this engine
+    /// holds the keys `section` needs, so a section it could not open stops
+    /// the shipment instead of the replica.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::KeyUnavailable`] when the section is sealed under a key this
+    /// engine does not hold (the primary was re-keyed).
+    fn readable(&self, _seq: Seq, _section: &Section<'_>) -> Result<()> {
+        Ok(())
+    }
+
     /// The highest sequence number this engine's own files hold. Recovery
     /// replays the log from just above the lowest mark of all engines.
     fn durable_through(&self) -> Seq;
@@ -324,6 +336,13 @@ pub(crate) trait Registry {
     /// after a failed log sync.
     fn failed(&self) -> Option<Error> {
         None
+    }
+
+    /// Called after a checkpoint that dropped the log below `floor`, the
+    /// lowest engine mark: a re-key under way may retire its old keys.
+    /// `replica` is true on a read replica.
+    fn checkpointed(&self, _floor: crate::core::record::Seq, _replica: bool) -> Result<()> {
+        Ok(())
     }
 
     /// True when the core may copy the root key file into a backup; false

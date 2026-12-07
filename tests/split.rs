@@ -17,6 +17,11 @@ use nex_db::{
 
 const PASSWORD: &str = "correct horse battery staple";
 
+/// The number of re-keys and whether the last is finishing.
+fn generation(db: &Database) -> Option<(u32, bool)> {
+    db.key_status().map(|s| (s.generation(), s.finishing()))
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -1046,6 +1051,61 @@ fn test_seal_and_unseal_while_split() {
     ));
 }
 
+fn test_rekey_while_split() {
+    let t = TempDir::new("rekey");
+    let dir = t.at("db");
+    std::fs::create_dir_all(t.at("keys")).unwrap();
+    let key = |name: &str| Keys::file(t.at("keys").join(name));
+    let open = |name: &str| {
+        Database::builder(&dir)
+            .auth(AuthMode::separate_process())
+            .keys(key(name))
+            .open()
+    };
+    let db = open("a").unwrap();
+    db.define_realm("staff", RealmPolicy::new()).unwrap();
+    let _ = sign_up(&db, "ann@example.com");
+    let staff = db.auth_realm("staff").unwrap();
+    let hash = staff.hash_password(PASSWORD).unwrap();
+    let _ = staff.create_account("bo@example.com", &hash).unwrap();
+    let token = token_of(sign_in(&db, "ann@example.com"));
+    // The auth process reads the key; an environment variable is refused
+    // as for any key with split auth.
+    assert!(db.rekey(Keys::env("NEX_DB_SPLIT_REKEY_UNSET")).is_err());
+    db.rekey(key("b")).unwrap();
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    let _ = token_of(sign_in(&db, "ann@example.com"));
+    let staff = db.auth_realm("staff").unwrap();
+    let _ = token_of(
+        staff
+            .sign_in("bo@example.com", PASSWORD, SessionSpec::web())
+            .unwrap(),
+    );
+    let _ = sign_up(&db, "cy@example.com");
+    drop(db);
+    assert!(open("a").is_err());
+    let db = open("b").unwrap();
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    let _ = token_of(sign_in(&db, "cy@example.com"));
+    drop(db);
+    // The same directory opens embedded with the new key.
+    let db = Database::builder(&dir).keys(key("b")).open().unwrap();
+    assert_eq!(generation(&db), Some((1, false)));
+    let _ = token_of(sign_in(&db, "ann@example.com"));
+    // The audit chain of each realm records the re-key.
+    #[cfg(feature = "audit-export")]
+    for realm in [db.auth(), db.auth_realm("staff").unwrap()] {
+        let export = realm.audit_export(..).unwrap();
+        assert!(export.events().iter().any(|e| e.action() == "keys.rekeyed"));
+    }
+}
+
 const TESTS: &[Test] = &[
     (
         "sign_up_across_engines_reopens_in_either_mode",
@@ -1113,6 +1173,7 @@ const TESTS: &[Test] = &[
         "the_auth_process_holds_the_listing_budget",
         test_the_auth_process_holds_the_listing_budget,
     ),
+    ("rekey_while_split", test_rekey_while_split),
 ];
 
 fn main() {

@@ -444,6 +444,9 @@ impl Core {
             crash_point!();
             self.truncate_held(floor)?;
             crash_point!();
+            if floor != Seq::MAX {
+                engines.checkpointed(floor, self.is_replica())?;
+            }
         }
         Ok(())
     }
@@ -648,12 +651,33 @@ impl Core {
     /// - [`Error::Corrupt`] when a record does not decode or the records
     ///   are not consecutive.
     /// - [`Error::Invalid`] when the first new record is not the next one.
+    /// - [`Error::KeyUnavailable`] when an engine does not hold the keys of
+    ///   a record, after the records before it committed.
     /// - As a commit, after a failed write.
     pub(crate) fn receive(&self, engines: &dyn Registry, records: Vec<Arc<[u8]>>) -> Result<Seq> {
         let mut decoded = Vec::with_capacity(records.len());
+        // A record an engine could not open (under keys of a re-key this
+        // replica has not had) ends the shipment: the records before it
+        // commit, it and the rest do not.
+        let mut refused = None;
+        let held = self
+            .commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last;
         for bytes in records {
             let (seq, time_ms) = {
                 let view = record::decode(&bytes, 0)?;
+                for section in view.sections.iter().filter(|_| view.seq > held) {
+                    if let Some(engine) = engines.get(section.engine, section.collection) {
+                        if let Err(err) = engine.readable(view.seq, section) {
+                            refused = Some(err);
+                        }
+                    }
+                }
+                if refused.is_some() {
+                    break;
+                }
                 (view.seq, view.time_ms)
             };
             if decoded.last().is_some_and(|&(last, _, _)| last + 1 != seq) {
@@ -709,7 +733,7 @@ impl Core {
             self.reclaim(engines);
             self.maybe_checkpoint(engines);
         }
-        Ok(last)
+        refused.map_or(Ok(last), Err)
     }
 
     /// The heap the ship buffer holds (0 until the first shipment).

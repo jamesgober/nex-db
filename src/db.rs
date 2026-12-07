@@ -426,13 +426,13 @@ impl Builder {
     /// are divided evenly across the realms and spaces and set again when
     /// one is added. The rest of what the database holds is reported in
     /// [`Memory`](crate::Memory). The snapshot overlay, the change feed, and
-    /// sessions are bounded on their own. Two parts grow with the data
-    /// instead: the stores' block indexes and bloom filters
-    /// ([`store_index_bytes`](crate::Memory::store_index_bytes), about 16
-    /// bytes per entity) and the search index (with searchable fields), so
-    /// size a deployment for the budget plus these. A larger budget keeps
-    /// more of a large database's reads in memory; a smaller one reads
-    /// more from the files.
+    /// sessions are bounded on their own. The stores' block indexes are
+    /// read through the block cache in parts, so the budget bounds them
+    /// too; each run's top level stays in memory
+    /// ([`store_index_bytes`](crate::Memory::store_index_bytes), about a
+    /// 64th of the index). The search index (with searchable fields) grows
+    /// with the data. A larger budget keeps more of a large database's
+    /// reads in memory; a smaller one reads more from the files.
     ///
     /// ```no_run
     /// # fn main() -> nex_db::Result<()> {

@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.11" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.12" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.11", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.12", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -225,12 +225,12 @@ space is added, so it holds however many there are:
 
 Outside the budget, each bounded on its own and reported by `db.memory()`:
 the versions kept for snapshots (64 MiB), the change feed (4 MiB), sessions
-(`max_sessions`), and a compaction's buffers. Two parts grow with the data
-instead: the stores' block indexes and bloom filters (`store_index_bytes`,
-about 16 bytes per entity, so about 160 MiB at 10,000,000 entities) and the
-search index (with searchable fields). Size a deployment for the budget plus
-these. An auth engine in a separate process keeps lsm-db's own
-defaults.
+(`max_sessions`), and a compaction's buffers. Since 0.9.12 the stores' block
+indexes are read through the block cache in parts of 64 entries, so the
+budget bounds them; only each run's top level stays in memory
+(`store_index_bytes`, about a 64th of the index, 2.4 MiB at 10,000,000
+entities). The search index (with searchable fields) grows with the data.
+An auth engine in a separate process keeps lsm-db's own defaults.
 
 Keys are named, never given in configuration. A key the database needs and
 cannot get keeps it closed (`Error::KeyUnavailable`).

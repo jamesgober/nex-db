@@ -248,8 +248,29 @@ fn measure_memory_stays_within_the_budget() {
         }
     }
     let held = live() - start - none;
+    // Point reads: a stride over every entity (most miss the cache), and a
+    // hot set of 10,000 read again.
+    let get = |rid: EntityId| assert!(db.content().get(rid).unwrap().is_some());
+    let reads = n.min(200_000);
+    let timer = std::time::Instant::now();
+    for k in 0..reads {
+        get(rids[(k * 7_919) % n]);
+    }
+    let stride = timer.elapsed().as_nanos() / reads as u128;
+    let hot = n.min(10_000);
+    for rid in &rids[..hot] {
+        get(*rid);
+    }
+    let timer = std::time::Instant::now();
+    for _ in 0..3 {
+        for rid in &rids[..hot] {
+            get(*rid);
+        }
+    }
+    let warm = timer.elapsed().as_nanos() / (3 * hot) as u128;
     let memory = db.memory();
     println!("memory budget {} KiB, {n} entities", budget / 1024);
+    println!("memory reads: a stride over every entity {stride} ns, a hot set of {hot} {warm} ns");
     println!(
         "memory budget parts: block cache {} KiB, write buffers {} KiB, entry caches {} KiB ({} entries), route caches {} KiB ({} routes); {} KiB in all",
         memory.store_cache_bytes() / 1024,

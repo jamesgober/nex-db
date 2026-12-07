@@ -19,8 +19,9 @@
 //! marks of the rest, then, if that left more than seven eighths, drops
 //! more in map order. A sweep visits every route, at most once per
 //! `capacity / 8` bytes of fills. A path that does not exist is never
-//! cached: the store's bloom filters answer it. The capacity is the space's
-//! share of the database's memory budget and changes when spaces are added.
+//! cached: each lookup for it is a point read in the store. The capacity is
+//! the space's share of the database's memory budget and changes when spaces
+//! are added.
 //!
 //! Cost: memory for up to `capacity` bytes of routes;
 //! a read-locked lookup on every read; on every apply, one write-locked

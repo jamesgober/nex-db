@@ -39,7 +39,9 @@ impl CommitLog {
         Ok(CommitLog { wal })
     }
 
-    /// True when the log holds no record.
+    /// True when nothing was ever appended to the log (it ends at offset 0).
+    /// A log whose start a checkpoint dropped is not empty, even when no
+    /// record is left in it: the database is not new.
     pub(crate) fn is_empty(&self) -> bool {
         self.wal.is_empty()
     }
@@ -120,6 +122,89 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, vec![b"one".to_vec(), b"two".to_vec()]);
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A record in the commit format: two bytes, then the sequence number.
+    fn record(seq: u64) -> Vec<u8> {
+        let mut bytes = vec![1, 0];
+        bytes.extend_from_slice(&seq.to_le_bytes());
+        bytes.extend_from_slice(b"payload");
+        bytes
+    }
+
+    fn seqs(log: &CommitLog) -> Vec<u64> {
+        let mut seen = Vec::new();
+        log.replay(|_, bytes| {
+            seen.push(u64::from_le_bytes(bytes[2..10].try_into().unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        seen
+    }
+
+    /// A power loss after a checkpoint dropped the start of the log, taking
+    /// every record from the new head on: the segment file ends before the
+    /// head.
+    /// The log opens with no record there, and not as a new log, and the
+    /// records committed after the crash are all read at the next open
+    /// (wal-db 1.4.2; before it the next open skipped them or refused to
+    /// open).
+    #[test]
+    fn test_records_after_a_power_loss_past_the_head_survive_the_next_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-log-head-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let log = CommitLog::open(&dir).unwrap();
+        for seq in 1..=4 {
+            log.append(&record(seq)).unwrap();
+        }
+        log.sync().unwrap();
+        let mut head = None;
+        log.replay(|lsn, bytes| {
+            if bytes[2] == 4 {
+                head = Some(lsn);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let head = head.unwrap();
+        log.truncate_below(4).unwrap();
+        assert_eq!(seqs(&log), vec![4]);
+        drop(log);
+
+        // The records from the head on were lost, and the file ends before
+        // the head (the bytes below it belong to dropped records).
+        let segment = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "wal"))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&segment)
+            .unwrap()
+            .set_len(head - 3)
+            .unwrap();
+
+        for _ in 0..2 {
+            let log = CommitLog::open(&dir).unwrap();
+            assert!(seqs(&log).is_empty());
+            assert!(!log.is_empty(), "a log past its head is not a new log");
+            drop(log);
+        }
+        let log = CommitLog::open(&dir).unwrap();
+        for seq in 4..=6 {
+            log.append(&record(seq)).unwrap();
+        }
+        log.sync().unwrap();
+        drop(log);
+
+        let log = CommitLog::open(&dir).unwrap();
+        assert_eq!(seqs(&log), vec![4, 5, 6]);
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
     }

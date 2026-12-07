@@ -6,6 +6,21 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.12] - 2026-12-07
+
+The stores' block indexes are read through the block cache, so the memory budget bounds them. Requires wal-db 1.4.2.
+
+### Fixed
+
+- Requires wal-db 1.4.2 (1.4 before). Up to 1.4.1, when a power loss after a checkpoint left the commit log's files ending before the log's new start, the records written after it got positions below that start, and the next open skipped them or refused to open. nex-db's checkpoint only drops records below one that was already synced, so its own writes should not lead there, but the fix is taken whatever the cause. A test cuts the log's file below its start after a checkpoint and checks that the records committed after it are all read at the next open; it fails on wal-db 1.4.0.
+
+### Changed
+
+- Requires lsm-db 1.11, with `LsmConfig::cache_index` on for every store the budget sizes. A run's block index is still read whole and checked at open, then kept as a top level of one entry per 64 index entries; the parts are read through the shared block cache when a read needs them, checked against the checksums taken at open, and evicted under the budget like data blocks (they are given more chances to stay). `Memory::store_index_bytes` is now the top levels only, about a 64th of the index; the parts are in `store_cache_bytes`.
+- The 0.9.11 notes counted bloom filters in `store_index_bytes`. nex-db builds lsm-db without them, so that figure was the block indexes alone, and they are what is now in the budget.
+- Measured on Linux at 10,000,000 published pages with a path, reopened with a 64 MiB budget and every entity read: the heap held 50.7 MiB, of which 2.4 MiB is the top levels (175.7 MiB with the whole indexes in memory, 154 MiB of it indexes). 200,000 reads spread across all of them, with the indexes larger than the cache, take 37.8 us each (26.2 us with the whole indexes in memory), since a read can first read an index part from the file; reading a set of 10,000 entities again takes 11.0 us (11.5).
+- Reads at the default budget, where the index parts fit in the cache, measured on Windows with `src/content/latency.rs` (200,000 posts, a reopened database), 0.9.11 and 0.9.12 run in turns, six rounds each: a warm unique check takes 2.14 to 2.51 us (2.09 to 2.24 in 0.9.11, medians 2.30 and 2.14) and a warm listing page of 10 2.27 to 2.54 us with one 6.5 (2.14 to 2.22), since a read in each run now also looks up its index part in the cache. Cold reads, warm children, and due schedules are within the machine's spread in both (cold unique check 3.4 to 4.0 us against 3.2 to 5.4, cold children 6.8 to 7.6 against 4.5 to 7.3, due schedules 1.4 to 2.0 against 1.7 to 2.3).
+
 ## [0.9.11] - 2026-12-04
 
 One memory budget for the caches and write buffers, however many realms and spaces a database has.
@@ -482,7 +497,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.11...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.12...HEAD
+[0.9.12]: https://github.com/jamesgober/nex-db/compare/v0.9.11...v0.9.12
 [0.9.11]: https://github.com/jamesgober/nex-db/compare/v0.9.10...v0.9.11
 [0.9.10]: https://github.com/jamesgober/nex-db/compare/v0.9.9...v0.9.10
 [0.9.9]: https://github.com/jamesgober/nex-db/compare/v0.9.8...v0.9.9

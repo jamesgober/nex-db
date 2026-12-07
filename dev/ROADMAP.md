@@ -2,7 +2,7 @@
 
 > One milestone at a time, each ending with something that runs. Work only on the current milestone. Requirements (FR, NFR) are in [`PLAN.md`](./PLAN.md).
 
-**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.11 are released (GitHub pre-releases).**
+**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.12 are released (GitHub pre-releases).**
 
 ---
 
@@ -151,8 +151,8 @@ What a first production deploy on a shared host needs.
 - [x] 0.9.9: unique values, the page tree, and schedules read from the store; nothing in memory grows with the number of entities but the search index (D-150).
 - [x] 0.9.10: short store scans (children, due schedules, listing pages) start from the block cache (lsm-db 1.9, D-151).
 - [x] 0.9.11: `Builder::memory_budget`: one shared block cache, write buffers, and byte-bounded entry and route caches split from one figure across the realms and spaces (lsm-db 1.10, D-152).
-- [ ] 0.9.12: the stores' block indexes and bloom filters, the part that still grows with the data (about 16 bytes per entity), read in partitions through the shared block cache so the budget bounds them; a small top level per run stays in memory.
-  - [ ] lsm-db 1.11: index partitions and per-partition filters through the block cache, with no change to the run file format.
+- [x] 0.9.12: the stores' block indexes, the part that still grew with the data (about 16 bytes per entity), read in partitions of 64 entries through the shared block cache so the budget bounds them; a top level per run stays in memory, about a 64th of the index (lsm-db 1.11, D-153). wal-db 1.4.2 required, for a log whose files end before its head after a power loss (D-154).
+  - [x] lsm-db 1.11: `LsmConfig::cache_index`, index partitions through the block cache, with no change to the run file format. Per-partition bloom filters are not needed yet: nex-db builds lsm-db without them.
   - [x] lsm-db 1.6 (in-place block search on a cache miss) and 1.7 (`Lsm::memory`; a compaction drops the removed runs' cached blocks).
 
 ## 0.10.0 Beta
@@ -169,6 +169,7 @@ Before any 1.0 release candidate (`PLAN.md` D-043):
 
 - Revisit every accepted gap, deferred item, known issue, and missed target, and fix it or say why not.
 - A fresh performance tuning pass.
+  - Open trade-off from 0.9.12 (D-153): with a budget smaller than the stores' block indexes, a read spread across a large store costs more (26.2 to 37.8 us at 10,000,000 entities and 64 MiB), since it often reads an index part from the file first. To try: keep the second index level in memory too when the budget has room for it, or a small cache of hot parts per run.
 - The security and edge-case review run again.
 - **Exit:** the 1.0 readiness note, for James, lists whatever is still open.
 

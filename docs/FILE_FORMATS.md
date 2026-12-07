@@ -43,6 +43,7 @@ length, then the bytes).
 │   ├─ sessions.ckpt     sessions and epochs, as of the last checkpoint
 │   ├─ account-keys      each account's data key (0.5)
 │   ├─ audit.chain       the audit chain
+│   ├─ sealed            present while the database is sealed (0.9.13)
 │   ├─ accounts/         the account store (lsm-db)
 │   └─ realms/<id>/      each further realm (0.4): its own sessions.ckpt,
 │                        account-keys, audit.chain, and accounts/
@@ -82,6 +83,17 @@ names is alive.
 process that opens the auth stores: the database's own process, or with
 split auth its auth process. A database opening waits up to ten seconds for
 it, for an auth process of the same database that is still ending.
+
+## auth/sealed
+
+Present while the database is sealed (0.9.13, `Database::seal`). It holds
+the text `sealed` and a newline; only its presence counts. A seal writes it
+(the file synced, then the directory) after its checkpoint and before it
+drops the keys; an unseal removes it (then syncs the directory) after every
+realm has its keys again and has written its `sessions.ckpt`. A database
+that finds it opens sealed: it checks the root key against `key.check`, then
+opens every realm without it. Earlier versions ignore the file and open
+unsealed.
 
 ## core/catalog.ckpt
 

@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "nex-db"
-version = "0.9.12"
+version = "0.9.13"
 
 # Minimum Supported Rust Version (MSRV)
 # 1.85: the baseline of the db-collection crates nex-db builds on.
@@ -198,6 +198,10 @@ strip         = "symbols"
 
 [[test]]
 name = "realms"
+required-features = ["auth", "content"]
+
+[[test]]
+name = "sealed"
 required-features = ["auth", "content"]
 
 [[test]]

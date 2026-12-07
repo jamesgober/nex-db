@@ -63,10 +63,13 @@ const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Before 0.8 a checkpoint or backup had two minutes like any request, and
 /// past them the auth process was ended and writes stopped.
 fn limit(op: u16) -> (Duration, &'static str) {
-    if matches!(op, super::op::CHECKPOINT | super::op::BACKUP) {
+    if matches!(
+        op,
+        super::op::CHECKPOINT | super::op::BACKUP | super::op::SEAL_BEGIN | super::op::UNSEAL
+    ) {
         (
             LONG_WAIT,
-            "it did not finish a checkpoint or backup in an hour, and was ended",
+            "it did not finish a checkpoint, backup, seal, or unseal in an hour, and was ended",
         )
     } else {
         (

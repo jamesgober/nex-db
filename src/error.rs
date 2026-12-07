@@ -81,6 +81,10 @@ pub enum Error {
         /// What is referred to.
         what: &'static str,
     },
+    /// The database is sealed (0.9.13): its auth keys are out of memory and
+    /// every auth call is refused. An operator unseals it
+    /// ([`Database::unseal`](crate::Database::unseal)); content calls go on.
+    Sealed,
     /// A change feed was asked for changes older than it keeps (or than the
     /// last open). Drop what was built from the feed and start again from
     /// [`Database::position`](crate::Database::position).
@@ -120,6 +124,7 @@ impl Error {
             Error::Storage { .. } => "NEX-1008",
             Error::SnapshotTooOld => "NEX-1009",
             Error::Restricted { .. } => "NEX-1010",
+            Error::Sealed => "NEX-1011",
             Error::FeedBehind { .. } => "NEX-1012",
             Error::ReadOnlyReplica => "NEX-1013",
             Error::ReplicaBehind { .. } => "NEX-1014",
@@ -194,6 +199,10 @@ impl fmt::Display for Error {
                 "{code}: the change feed no longer holds changes before position {oldest}; drop \
                  what was built from it and start again from the current position"
             ),
+            Error::Sealed => write!(
+                f,
+                "{code}: the database is sealed and refuses auth calls; an operator must unseal it"
+            ),
             Error::ReadOnlyReplica => write!(
                 f,
                 "{code}: a read replica takes no writes; send the write to the primary"
@@ -248,7 +257,10 @@ mod tests {
             Error::storage("x", "y"),
             Error::SnapshotTooOld,
             Error::Restricted { what: "entity" },
+            Error::Sealed,
             Error::FeedBehind { oldest: 0 },
+            Error::ReadOnlyReplica,
+            Error::ReplicaBehind { oldest: 0 },
         ];
         let mut codes: Vec<&str> = all.iter().map(Error::code).collect();
         codes.sort_unstable();

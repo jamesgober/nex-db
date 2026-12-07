@@ -165,7 +165,7 @@ What a first production deploy on a shared host needs.
 - [x] Per-operation budgets for admin listings, in 0.9.14 (D-156).
 - [x] Online re-keying, in 0.9.15 (D-157).
 - [x] A limit on sessions per account, in 0.9.16 (D-158).
-- [ ] 0.9.17: `Keys::secret`, a root key supplied by the caller and held only in memory; backups taken after moving off the in-directory key hold no key material.
+- [x] 0.9.17: `Keys::secret`, a root key supplied by the caller and held only in memory; backups taken after moving off the in-directory key hold no key material (D-159).
 - [ ] 0.9.18: content encryption at rest under the root key and the key ring: content values and log sections sealed under per-generation keys, an online re-key covering content, and an online, crash-safe, resumable in-place conversion of a plaintext store with progress in `key_status`. Store keys (paths, index entries) stay readable in this step, documented exactly.
 - [ ] Secure deletion at compaction (moved ahead of the other items below; it also drops the plaintext versions a conversion leaves in older store files).
 - [ ] Key protection: store keys as keyed digests or deterministic encryption, with what each costs for range scans and how ordered indexes keep working.

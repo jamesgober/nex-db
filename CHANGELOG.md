@@ -6,6 +6,19 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.17] - 2026-12-07
+
+A root key the application holds in memory, so neither the database directory nor its backups need to hold key material.
+
+### Added
+
+- `Keys::secret(&mut [u8; 32])`: the root key as bytes the application gives, for a key derived from a secret of its own or fetched from a key service. nex-db copies the key into memory it overwrites when dropped, overwrites the caller's buffer with zeros, and never writes the key to disk. A key of 32 zero bytes is refused at open with `Error::KeyUnavailable`. `Debug` prints `Keys::secret(..)`, and comparing two such sources takes the same time whatever the bytes.
+- `db.rekey(Keys::secret(&mut key))` moves an existing database off the key file in its directory: the file is overwritten and deleted (0.9.15), and backups taken from then on hold no key material.
+
+### Changed
+
+- Split auth refuses `Keys::secret` at open and at a re-key, as it refuses `Keys::env`: the auth process would have to take the key from the application.
+
 ## [0.9.16] - 2026-12-07
 
 A limit on the sessions one account keeps, enforced in the commit that issues a new one.
@@ -564,7 +577,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.16...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.17...HEAD
+[0.9.17]: https://github.com/jamesgober/nex-db/compare/v0.9.16...v0.9.17
 [0.9.16]: https://github.com/jamesgober/nex-db/compare/v0.9.15...v0.9.16
 [0.9.15]: https://github.com/jamesgober/nex-db/compare/v0.9.14...v0.9.15
 [0.9.14]: https://github.com/jamesgober/nex-db/compare/v0.9.13...v0.9.14

@@ -3,8 +3,9 @@
 //! The auth engine derives its keys from one 32-byte root key with keyed
 //! BLAKE3 and a fixed label per use. The root key comes from a [`Keys`]
 //! source: a key file in the database directory (the default), a key file
-//! elsewhere, or an environment variable. Keeping the key outside the
-//! directory means a copy of the directory alone opens nothing.
+//! elsewhere, an environment variable, or key bytes the application holds
+//! in memory. Keeping the key outside the directory means a copy of the
+//! directory alone, or a backup of it, opens nothing.
 //!
 //! The directory keeps a key check, `auth/key.check`: a keyed hash of the
 //! root key, which reveals nothing about it. Opening with a different key
@@ -71,12 +72,33 @@ const RING_REALMS: usize = 64;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Keys(Source);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum Source {
     Directory,
     File(PathBuf),
     Env(String),
+    Secret(Zeroizing<[u8; 32]>),
 }
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Source::Directory, Source::Directory) => true,
+            (Source::File(a), Source::File(b)) => a == b,
+            (Source::Env(a), Source::Env(b)) => a == b,
+            // In constant time: the key is a secret.
+            (Source::Secret(a), Source::Secret(b)) => {
+                a.iter()
+                    .zip(b.iter())
+                    .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                    == 0
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Source {}
 
 impl Keys {
     /// A key file inside the database directory, `auth/keys`, created with
@@ -101,6 +123,33 @@ impl Keys {
     pub fn env(var: impl Into<String>) -> Keys {
         Keys(Source::Env(var.into()))
     }
+
+    /// The root key as 32 bytes the application holds, for a key derived
+    /// from a secret of its own or fetched from a key service. The key is
+    /// copied into memory nex-db overwrites when the last copy is dropped,
+    /// and `key` is overwritten with zeros, so the caller keeps no copy.
+    /// Nothing is written to disk: the same bytes must be given at every
+    /// open, and a database created with them opens with nothing else.
+    ///
+    /// A key of 32 zero bytes is refused at open with
+    /// [`Error::KeyUnavailable`]: it is a buffer that was never filled.
+    /// With split auth it is refused too, as [`Keys::env`] is: the auth
+    /// process would have to take the key from the application.
+    ///
+    /// ```
+    /// let mut key = [7u8; 32]; // derived from the application's secret
+    /// let keys = nex_db::Keys::secret(&mut key);
+    /// assert_eq!(key, [0u8; 32]);
+    /// assert_eq!(format!("{keys:?}"), "Keys::secret(..)");
+    /// ```
+    #[must_use]
+    pub fn secret(key: &mut [u8; 32]) -> Keys {
+        let mut held = Zeroizing::new([0u8; 32]);
+        held.copy_from_slice(key);
+        // Through the caller's own reference: the write cannot be dropped.
+        key.fill(0);
+        Keys(Source::Secret(held))
+    }
 }
 
 impl Default for Keys {
@@ -116,6 +165,7 @@ impl fmt::Debug for Keys {
             Source::Directory => f.write_str("Keys::in_directory()"),
             Source::File(path) => write!(f, "Keys::file({})", path.display()),
             Source::Env(var) => write!(f, "Keys::env({var})"),
+            Source::Secret(_) => f.write_str("Keys::secret(..)"),
         }
     }
 }
@@ -146,6 +196,7 @@ pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Resu
             load_file(path)?
         }
         Source::Env(var) => from_env(var)?,
+        Source::Secret(key) => from_secret(key)?,
     };
     let ring = check(&root, auth_dir)?;
     Ok(Root { key: root, ring })
@@ -169,6 +220,7 @@ pub(crate) fn new_root_key(keys: &Keys, auth_dir: &Path) -> Result<RootKey> {
             load_file(path)
         }
         Source::Env(var) => from_env(var),
+        Source::Secret(key) => from_secret(key),
     }
 }
 
@@ -207,6 +259,14 @@ impl Keys {
                 return Err(Error::invalid(
                     "keys",
                     "Keys::env leaves the root key in the application's environment; use Keys::file or Keys::in_directory with split auth",
+                ));
+            }
+            // The auth process would have to take the key from the
+            // application, which then held it.
+            Source::Secret(_) => {
+                return Err(Error::invalid(
+                    "keys",
+                    "Keys::secret holds the root key in the application; use Keys::file or Keys::in_directory with split auth",
                 ));
             }
         })
@@ -482,6 +542,14 @@ impl Root {
 
 /// The root key in the environment variable `var` (64 hexadecimal
 /// characters).
+/// The root key from bytes the application gave: refused when all zero.
+fn from_secret(key: &Zeroizing<[u8; 32]>) -> Result<RootKey> {
+    if key.iter().fold(0u8, |acc, b| acc | b) == 0 {
+        return Err(Error::KeyUnavailable);
+    }
+    Ok(RootKey(key.clone()))
+}
+
 fn from_env(var: &str) -> Result<RootKey> {
     let text = Zeroizing::new(std::env::var(var).map_err(|_| Error::KeyUnavailable)?);
     parse_hex(&text).ok_or(Error::KeyUnavailable)

@@ -90,7 +90,7 @@ pub(crate) fn rekey(
     if new.in_dir() && current.in_dir() {
         return Err(Error::invalid(
             "keys",
-            "the new root key needs a source of its own: Keys::file or Keys::env",
+            "the new root key needs a source of its own: Keys::file, Keys::env, or Keys::secret",
         ));
     }
     {

@@ -22,7 +22,8 @@ Content at rest: the content parts of the log, the content stores' values, and b
 
 - `Database::rekey` seals content again under the new keys, and keeps each space's previous keys in the key ring until its values are sealed again and the log holds nothing under them.
 - Sealed mode keeps the content keys (a content root key derives no auth key): content goes on, and spaces can be defined, while sealed.
-- Versions before 0.9.18 do not open a database once it has written a sealed content record. With split auth the application process holds no key and content stays in plaintext; a directory whose content is sealed does not open with split auth.
+- Versions before 0.9.18 do not open a database once it has written a sealed content record.
+- With split auth the auth process derives the content keys and hands them to the application process at the open and at each re-key (a change to the split-auth wire; both processes come from the same build, as before): content is sealed in both modes and a directory still opens in either. No auth key can be derived from the content keys.
 
 ## [0.9.17] - 2026-12-07
 

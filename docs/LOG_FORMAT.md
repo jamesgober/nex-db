@@ -248,8 +248,8 @@ tag [16]
 
 with associated data `seq u64 | engine u16 | collection u32 | format u16`, as
 for auth sections. The operations are not padded: a section's size stays
-visible. With split auth the application process holds no key and writes
-content sections in plaintext, as before.
+visible. With split auth the application process seals content sections
+too, under the content keys the auth process hands it.
 
 Sections written in plaintext before 0.9.18 still apply. Once a space's store
 records that it holds no plaintext (`\0meta/sealed`, see FILE_FORMATS.md), a

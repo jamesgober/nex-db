@@ -191,7 +191,8 @@ realm count times:        collection u32, then the realm's nine lasting keys
 retiring count u16        0 once the previous keys are retired
 retiring count times:     collection u32, generation u32, log seal key [32],
                           file key [32] (a realm's, or from 0.9.18 a
-                          space's: see Content keys)
+                          space's, its collection id with the top bit
+                          set: see Content keys)
 ```
 
 A realm's lasting keys are those its first root key derived; a realm
@@ -422,10 +423,13 @@ file key       = keyed BLAKE3(space root, "nex-db 2026 content file")       key 
 The content root derives no auth key, so a sealed database keeps it in
 memory: spaces go on, and can be defined, while sealed. A re-key writes each
 space's previous log seal key and file key into `auth/keyring`'s retiring
-list under the space's collection id, as for realms, and drops them once
-every space's values are sealed again under the new keys and the log holds
-no section under the old ones. With split auth the application process
-holds no root key, and content is stored in plaintext.
+list under the space's collection id with its top bit set (`id | 1 << 31`),
+beside the realms' entries, and drops them once every space's values are
+sealed again under the new keys and the log holds no section under the old
+ones. The content root takes only the marked entries, so it never holds a
+realm's key. With split auth the auth process derives the content root and
+hands it, with the marked entries, to the application process, and takes
+nothing unmarked from it.
 
 Routes are read from the route records; memory holds a bounded cache of
 them, empty at open. Format 1 entity records have no route record: one is

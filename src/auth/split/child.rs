@@ -64,6 +64,10 @@ struct Host {
     keys: RwLock<Keys>,
     /// True from the start of a seal to the end of an unseal.
     sealed: AtomicBool,
+    /// The content keys the application process asks for: derived from
+    /// the root key at the open and at each re-key, and kept while sealed.
+    #[cfg(feature = "content")]
+    content: RwLock<crate::content::seal::ContentRoot>,
     max_sessions: usize,
     auth: AuthEngine,
     realms: [OnceLock<AuthEngine>; MAX_REALMS],
@@ -89,6 +93,8 @@ impl Host {
         fs::create_dir(&auth_dir)?;
         let lock = crate::auth::lock_auth(&auth_dir)?;
         let root = keys::root_key(&keys, &auth_dir, new_database)?;
+        #[cfg(feature = "content")]
+        let content = crate::content::seal::ContentRoot::of(&root);
         // Sealed: the key is checked above, then dropped.
         let sealed = crate::auth::is_sealed(&auth_dir);
         let root = (!sealed).then_some(root);
@@ -106,6 +112,8 @@ impl Host {
             root: RwLock::new(root),
             keys: RwLock::new(keys),
             sealed: AtomicBool::new(sealed),
+            #[cfg(feature = "content")]
+            content: RwLock::new(content),
             max_sessions,
             auth,
             realms: [const { OnceLock::new() }; MAX_REALMS],
@@ -213,8 +221,10 @@ impl Host {
         Ok(())
     }
 
-    /// Re-key every realm under the root key from `keys`.
-    fn rekey(&self, keys: &Keys) -> Result<()> {
+    /// Re-key every realm under the root key from `keys`, with the
+    /// application process's `spaces` keys in the key ring beside the
+    /// realms'.
+    fn rekey(&self, keys: &Keys, spaces: Vec<(u32, crate::core::keys::Retiring)>) -> Result<()> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         if self.sealed.load(Ordering::Acquire) {
             return Err(Error::Sealed);
@@ -226,24 +236,40 @@ impl Host {
             keys,
             &|f| self.each(f),
             crate::replica::KEY_LABEL,
-            Vec::new(),
+            spaces,
         )?;
+        #[cfg(feature = "content")]
+        if let Some(root) = self
+            .root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            *self.content.write().unwrap_or_else(PoisonError::into_inner) =
+                crate::content::seal::ContentRoot::of(root);
+        }
         crash_point!();
         crate::auth::rekey::reseal(&|f| self.each(f))
     }
 
-    /// Retire the previous key generation when nothing is under it.
-    fn retire(&self, floor: crate::core::record::Seq) -> Result<()> {
+    /// Retire the previous key generation when nothing is under it, in the
+    /// realms and, as `spaces_ready` says, in the spaces. True when it did.
+    fn retire(&self, floor: crate::core::record::Seq, spaces_ready: bool) -> Result<bool> {
         // Split auth has no replicas.
-        crate::auth::rekey::retire(
+        let retired = crate::auth::rekey::retire(
             &self.dir.join("auth"),
             &self.root,
             floor,
             false,
             &|f| self.each(f),
-            true,
-        )
-        .map(|_| ())
+            spaces_ready,
+        )?;
+        #[cfg(feature = "content")]
+        if retired {
+            let mut content = self.content.write().unwrap_or_else(PoisonError::into_inner);
+            *content = content.without_retiring();
+        }
+        Ok(retired)
     }
 
     /// Unseal (the root key fetched again), or undo a seal that failed
@@ -390,13 +416,36 @@ impl<'h> State<'h> {
                 let kind = r.u8()?;
                 let name = if kind == 1 { None } else { Some(get_str(r)?) };
                 let keys = Keys::from_wire(kind, name)?;
+                #[cfg(feature = "content")]
+                let spaces = crate::content::seal::get_retiring(r)?;
+                #[cfg(not(feature = "content"))]
+                let spaces = Vec::new();
                 r.finish()?;
-                return self.host.rekey(&keys);
+                self.host.rekey(&keys, spaces)?;
+                #[cfg(feature = "content")]
+                self.host
+                    .content
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .put(w)?;
+                return Ok(());
             }
             op::RETIRE => {
                 let floor = r.u64()?;
+                let spaces_ready = get_bool(r)?;
                 r.finish()?;
-                return self.host.retire(floor);
+                wire::put_bool(w, self.host.retire(floor, spaces_ready)?);
+                return Ok(());
+            }
+            #[cfg(feature = "content")]
+            op::CONTENT_KEYS => {
+                r.finish()?;
+                return self
+                    .host
+                    .content
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .put(w);
             }
             _ => {}
         }

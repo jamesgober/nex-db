@@ -84,8 +84,8 @@ struct Engines {
     #[cfg(feature = "auth")]
     keys: RwLock<Keys>,
     /// The content root key, which every space's keys come from: kept
-    /// while sealed (it derives no auth key). `None` with split auth, where
-    /// content is stored in plaintext.
+    /// while sealed (it derives no auth key). With split auth the auth
+    /// process derives it and hands it over at the open and each re-key.
     #[cfg(feature = "content")]
     content_root: std::sync::RwLock<Option<crate::content::seal::ContentRoot>>,
     /// True while the database is sealed.
@@ -300,25 +300,33 @@ impl Engines {
     /// every realm.
     #[cfg(feature = "auth")]
     fn rekey(&self, keys: &Keys) -> Result<()> {
-        #[cfg(feature = "split-auth")]
-        if let Some(channel) = &self.channel {
-            return crate::auth::split::rekey(channel, keys);
-        }
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
-        // Each space's keys go into the ring with the realms', and the
-        // spaces take their new keys once it is written.
+        // Each space's keys go into the ring with the realms', marked as a
+        // space's, and the spaces take their new keys once it is written.
         #[cfg(feature = "content")]
         let spaces = {
             let mut spaces = Vec::new();
             self.local_spaces(&mut |engine| {
                 if let Some(keys) = engine.space_keys() {
-                    spaces.push((engine.collection(), keys.to_retire()));
+                    spaces.push((
+                        engine.collection() | crate::content::seal::SPACE_TAG,
+                        keys.to_retire(),
+                    ));
                 }
             });
             spaces
         };
         #[cfg(not(feature = "content"))]
         let spaces = Vec::new();
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            let next = crate::auth::split::rekey(channel, keys, &spaces)?;
+            #[cfg(feature = "content")]
+            self.content_rekeyed(next);
+            #[cfg(not(feature = "content"))]
+            let _ = next;
+            return Ok(());
+        }
         crate::auth::rekey::rekey(
             &self.dir.join("auth"),
             &self.root,
@@ -329,7 +337,17 @@ impl Engines {
             spaces,
         )?;
         #[cfg(feature = "content")]
-        self.content_rekeyed(false);
+        {
+            let next = self
+                .root
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(crate::content::seal::ContentRoot::of);
+            if next.is_some() {
+                self.content_rekeyed(next);
+            }
+        }
         Ok(())
     }
 
@@ -342,26 +360,20 @@ impl Engines {
         }
     }
 
-    /// After the key ring changed: the content root again from the root
-    /// key and ring, and every space's keys from it. `retired` when the
-    /// previous generation's keys left the ring.
+    /// After the key ring changed: every space's keys from the content
+    /// root `next` of a re-key, or, with `None`, without the previous
+    /// generation's once they left the ring.
     #[cfg(all(feature = "auth", feature = "content"))]
-    fn content_rekeyed(&self, retired: bool) {
-        if self
+    fn content_rekeyed(&self, next: Option<crate::content::seal::ContentRoot>) {
+        let mut current = self
             .content_root
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none()
-        {
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(now) = current.as_ref() else {
             return;
-        }
-        let next = {
-            let root = self.root.read().unwrap_or_else(PoisonError::into_inner);
-            let Some(root) = root.as_ref() else {
-                return;
-            };
-            crate::content::seal::ContentRoot::of(root)
         };
+        let retired = next.is_none();
+        let next = next.unwrap_or_else(|| now.without_retiring());
         crash_point!();
         self.local_spaces(&mut |engine| {
             if retired {
@@ -370,18 +382,17 @@ impl Engines {
                 engine.rekey_switch(next.space(engine.collection()));
             }
         });
-        *self
-            .content_root
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(next);
+        *current = Some(next);
     }
 
-    /// After a re-key: seal the stores again under the new keys (the auth
-    /// process did, with split auth).
+    /// After a re-key: seal the stores again under the new keys (the
+    /// auth process seals its own, with split auth).
     #[cfg(feature = "auth")]
     fn reseal(&self) -> Result<()> {
         #[cfg(feature = "split-auth")]
         if self.channel.is_some() {
+            #[cfg(feature = "content")]
+            self.seal_content()?;
             return Ok(());
         }
         crate::auth::rekey::reseal(&|f| self.local_realms(f))?;
@@ -630,10 +641,6 @@ impl Registry for Engines {
 
     #[cfg(feature = "auth")]
     fn checkpointed(&self, floor: crate::core::record::Seq, replica: bool) -> Result<()> {
-        #[cfg(feature = "split-auth")]
-        if let Some(channel) = &self.channel {
-            return crate::auth::split::retire(channel, floor);
-        }
         #[cfg(feature = "content")]
         let spaces_ready = {
             let mut ready = true;
@@ -642,6 +649,16 @@ impl Registry for Engines {
         };
         #[cfg(not(feature = "content"))]
         let spaces_ready = true;
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            let retired = crate::auth::split::retire(channel, floor, spaces_ready)?;
+            #[cfg(feature = "content")]
+            if retired {
+                self.content_rekeyed(None);
+            }
+            let _ = retired;
+            return Ok(());
+        }
         let retired = crate::auth::rekey::retire(
             &self.dir.join("auth"),
             &self.root,
@@ -652,7 +669,7 @@ impl Registry for Engines {
         )?;
         #[cfg(feature = "content")]
         if retired {
-            self.content_rekeyed(true);
+            self.content_rekeyed(None);
         }
         let _ = retired;
         Ok(())
@@ -964,8 +981,14 @@ impl Database {
             Some(()) => false,
             None => crate::auth::is_sealed(&auth_dir),
         };
+        // With split auth the auth process derives the content keys and
+        // hands them over: they derive no auth key.
         #[cfg(feature = "content")]
-        let content_root = root.as_ref().map(crate::content::seal::ContentRoot::of);
+        let content_root = match &channel {
+            #[cfg(feature = "split-auth")]
+            Some(channel) => Some(crate::auth::split::content_keys(channel)?),
+            _ => root.as_ref().map(crate::content::seal::ContentRoot::of),
+        };
         #[cfg(feature = "auth")]
         let root = if sealed { None } else { root };
         #[cfg(feature = "auth")]
@@ -1536,23 +1559,23 @@ impl Database {
 
     /// Seal all content now: every space's store values still in
     /// plaintext (content written before 0.9.18) or under the previous
-    /// keys after a re-key, then a checkpoint, which drops the log records
-    /// written in plaintext and records that the stores hold no plaintext.
+    /// keys after a re-key, then a checkpoint, which records that the
+    /// stores hold no plaintext once the log holds none it still needs.
     /// Readers and writers go on meanwhile; the pass takes each space's
     /// write lock for at most 256 values at a time. Without this call
     /// checkpoints do the same work a few thousand values at a time;
-    /// [`key_status`](Self::key_status) says when it is done.
+    /// [`key_status`](Self::key_status) says when it is done (with split
+    /// auth it reports nothing; this call's return does).
     ///
     /// What stays readable: store keys (paths, unique values, listing and
     /// schedule rows), the sizes of values and log records, and the
     /// catalog. Old plaintext copies stay in the stores' older files until
-    /// compaction rewrites them, and in backups taken before.
+    /// compaction rewrites them, in the log's current segment file until
+    /// the log moves past it, and in backups taken before.
     ///
     /// # Errors
     ///
-    /// - [`Error::Invalid`] from inside a commit's closure, and with split
-    ///   auth (the application process holds no key, and content stays in
-    ///   plaintext).
+    /// - [`Error::Invalid`] from inside a commit's closure.
     /// - [`Error::Storage`] when a store or the log cannot be written; the
     ///   pass goes on where it stopped at the next call or checkpoint.
     #[cfg(feature = "content")]
@@ -1574,7 +1597,7 @@ impl Database {
         {
             return Err(Error::invalid(
                 "encrypt_content",
-                "with split auth the application holds no key: content stays in plaintext",
+                "the database holds no content keys",
             ));
         }
         engines.seal_content()?;

@@ -609,7 +609,8 @@ const FORMAT: u16 = 1;
 /// Key file length: format, key, checksum.
 const FILE_LEN: usize = 2 + 32 + 32;
 
-/// The 32-byte root key, wiped when dropped.
+/// The 32-byte root key, wiped when dropped (each copy too).
+#[derive(Clone)]
 pub(crate) struct RootKey(Zeroizing<[u8; 32]>);
 
 impl std::fmt::Debug for RootKey {
@@ -628,14 +629,26 @@ impl RootKey {
             == 0
     }
 
-    /// A root of its own for one realm (or other part) named by `label`.
-    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     /// A root key of `bytes`, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "content"))]
     pub(crate) fn from_bytes(bytes: [u8; 32]) -> RootKey {
         RootKey(Zeroizing::new(bytes))
     }
 
+    /// A root key received from the auth process.
+    #[cfg(all(feature = "split-auth", feature = "content"))]
+    pub(crate) fn from_secret(bytes: Zeroizing<[u8; 32]>) -> RootKey {
+        RootKey(bytes)
+    }
+
+    /// The key's bytes, to send to the application process.
+    #[cfg(all(feature = "split-auth", feature = "content"))]
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// A root of its own for one realm (or other part) named by `label`.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub(crate) fn sub(&self, label: &[u8]) -> RootKey {
         RootKey(self.derive(label))
     }

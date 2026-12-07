@@ -16,6 +16,8 @@
 
 use crypt_io::{Crypt, Zeroizing};
 
+#[cfg(feature = "split-auth")]
+use crate::core::codec::{Reader, Writer};
 use crate::{
     core::{
         keys::{RealmKeys, Retiring, Root, RootKey, generation_id, key_of},
@@ -39,6 +41,11 @@ const CONTENT_ROOT_LABEL: &[u8] = b"nex-db 2026 content root";
 const SPACE_ROOT_LABEL: &[u8] = b"nex-db 2026 content space ";
 const SEAL_KEY_LABEL: &[u8] = b"nex-db 2026 content log seal";
 const FILE_KEY_LABEL: &[u8] = b"nex-db 2026 content file";
+
+/// Marks a space's entry in the key ring's list of retiring keys, which it
+/// shares with the realms' (collection ids stay far below it). The content
+/// root takes only marked entries, so it never holds a realm's key.
+pub(crate) const SPACE_TAG: u32 = 1 << 31;
 
 /// Bytes a sealed value adds to its plaintext: the marker, the key id, the
 /// nonce, and the tag.
@@ -72,8 +79,24 @@ impl ContentRoot {
             retiring: root
                 .ring
                 .as_ref()
-                .map(|ring| ring.retiring.clone())
+                .map(|ring| {
+                    ring.retiring
+                        .iter()
+                        .filter(|(id, _)| id & SPACE_TAG != 0)
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default(),
+        }
+    }
+
+    /// The same keys after the previous generation's left the key ring.
+    #[cfg(feature = "auth")]
+    pub(crate) fn without_retiring(&self) -> ContentRoot {
+        ContentRoot {
+            key: self.key.clone(),
+            generation: self.generation,
+            retiring: Vec::new(),
         }
     }
 
@@ -88,10 +111,69 @@ impl ContentRoot {
             retiring: self
                 .retiring
                 .iter()
-                .find(|(c, _)| *c == collection)
+                .find(|(c, _)| *c == collection | SPACE_TAG)
                 .map(|(_, r)| r.clone()),
         })
     }
+
+    /// Write the content root for the application process: its key, its
+    /// generation, and the spaces' previous keys.
+    #[cfg(feature = "split-auth")]
+    pub(crate) fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.bytes(self.key.secret());
+        w.u32(self.generation);
+        put_retiring(w, &self.retiring)
+    }
+
+    /// Read a content root [`put`](Self::put) wrote.
+    #[cfg(feature = "split-auth")]
+    pub(crate) fn get(r: &mut Reader<'_>) -> Result<ContentRoot> {
+        let key = RootKey::from_secret(Zeroizing::new(r.fixed::<32>()?));
+        let generation = r.u32()?;
+        Ok(ContentRoot {
+            key,
+            generation,
+            retiring: get_retiring(r)?,
+        })
+    }
+}
+
+/// Write spaces' previous keys, each under its marked id.
+#[cfg(feature = "split-auth")]
+pub(crate) fn put_retiring(w: &mut Writer<'_>, retiring: &[(u32, Retiring)]) -> Result<()> {
+    let count = u16::try_from(retiring.len())
+        .map_err(|_| Error::invalid("content keys", "too many spaces"))?;
+    w.u16(count);
+    for (id, keys) in retiring {
+        w.u32(*id);
+        w.u32(keys.generation);
+        w.bytes(&keys.seal[..]);
+        w.bytes(&keys.file[..]);
+    }
+    Ok(())
+}
+
+/// Read spaces' previous keys [`put_retiring`] wrote. An id without the
+/// space mark is refused: neither process takes a realm's key this way.
+#[cfg(feature = "split-auth")]
+pub(crate) fn get_retiring(r: &mut Reader<'_>) -> Result<Vec<(u32, Retiring)>> {
+    let count = usize::from(r.u16()?);
+    let mut retiring = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        let id = r.u32()?;
+        if id & SPACE_TAG == 0 {
+            return Err(Error::invalid("content keys", "not a space's key"));
+        }
+        retiring.push((
+            id,
+            Retiring {
+                generation: r.u32()?,
+                seal: Zeroizing::new(r.fixed::<32>()?),
+                file: Zeroizing::new(r.fixed::<32>()?),
+            },
+        ));
+    }
+    Ok(retiring)
 }
 
 /// A space's keys of one key generation, and the previous generation's
@@ -351,5 +433,64 @@ mod tests {
         assert_eq!(new.open_value(b"k", &sealed).unwrap(), b"v");
         assert_eq!(new.open_section(4, &section(2, &body)).unwrap().1, 0);
         assert!(new.retired().open_value(b"k", &sealed).is_err());
+    }
+
+    #[cfg(feature = "auth")]
+    fn retiring(byte: u8) -> Retiring {
+        Retiring {
+            generation: 0,
+            seal: Zeroizing::new([byte; 32]),
+            file: Zeroizing::new([byte; 32]),
+        }
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_the_content_root_holds_no_realm_key() {
+        let root = Root {
+            key: RootKey::from_bytes([3; 32]),
+            ring: Some(crate::core::keys::KeyRing {
+                generation: 1,
+                ship: Zeroizing::new([0; 32]),
+                lasting: Vec::new(),
+                // Realm 1 and space 3 share the list.
+                retiring: vec![(1, retiring(1)), (3 | SPACE_TAG, retiring(3))],
+            }),
+        };
+        let content = ContentRoot::of(&root);
+        assert_eq!(content.retiring.len(), 1);
+        assert_eq!(content.retiring[0].0, 3 | SPACE_TAG);
+        assert!(content.space(3).retiring.is_some());
+        assert!(content.space(1).retiring.is_none());
+        assert!(content.without_retiring().space(3).retiring.is_none());
+    }
+
+    #[cfg(feature = "split-auth")]
+    #[test]
+    fn test_content_keys_cross_the_channel_and_refuse_a_realm_key() {
+        let root = Root {
+            key: RootKey::from_bytes([4; 32]),
+            ring: Some(crate::core::keys::KeyRing {
+                generation: 2,
+                ship: Zeroizing::new([0; 32]),
+                lasting: Vec::new(),
+                retiring: vec![(5 | SPACE_TAG, retiring(5))],
+            }),
+        };
+        let content = ContentRoot::of(&root);
+        let mut buf = Vec::new();
+        content.put(&mut Writer::new(&mut buf)).unwrap();
+        let mut r = Reader::new(&buf, "test", 0);
+        let read = ContentRoot::get(&mut r).unwrap();
+        r.finish().unwrap();
+        let (a, b) = (content.space(5), read.space(5));
+        let sealed = a.seal_value(b"k", b"v").unwrap();
+        assert_eq!(b.open_value(b"k", &sealed).unwrap(), b"v");
+        assert_eq!(read.generation, 2);
+        assert!(b.retiring.is_some());
+        // An entry without the space mark is refused.
+        let mut buf = Vec::new();
+        put_retiring(&mut Writer::new(&mut buf), &[(5, retiring(5))]).unwrap();
+        assert!(get_retiring(&mut Reader::new(&buf, "test", 0)).is_err());
     }
 }

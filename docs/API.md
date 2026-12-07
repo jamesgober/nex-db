@@ -799,10 +799,13 @@ is 45 bytes longer and a content log section 44 bytes. A conversion of
 300,000 values took 6.5 to 9.3 s on one machine, with read p99 about twice
 its value after the conversion while it ran.
 
-With split auth the application process holds no key: content is stored in
-plaintext as before, `encrypt_content` is refused with `Error::Invalid`, and
-a directory whose content is sealed does not open with split auth
-(`Error::KeyUnavailable`).
+With split auth the auth process derives the content root key from the root
+key and hands it, with the spaces' previous keys while a re-key finishes, to
+the application process at the open and at each re-key. The content root
+derives no auth key (`docs/FILE_FORMATS.md`, Content keys), so content is
+sealed in both modes and a directory opens in either, while the application
+process still holds no auth key. `key_status` is `None` with split auth;
+`encrypt_content` returning is the sign that a conversion is done.
 
 ### Transactions
 
@@ -829,7 +832,9 @@ program (or from `AuthMode::separate_process_program(path)`). That process
 loads the root key, holds the sessions, the account stores, and the password
 hashes, and seals and opens the auth parts of the log. The application
 process keeps the commit log, the catalog, and the content engine, and holds
-no auth key: it stores the auth parts of each commit as they come sealed. A
+no auth key: it stores the auth parts of each commit as they come sealed.
+Since 0.9.18 it holds the content keys, which the auth process derives and
+hands over; no auth key can be derived from them. A
 commit across auth and content is still one record of one log, so it stays
 atomic. Split auth takes the key from a file (`Keys::file`, or
 `Keys::in_directory`); since 0.8 it refuses `Keys::env`, because the auth

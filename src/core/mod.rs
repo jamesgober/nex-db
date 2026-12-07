@@ -3,6 +3,8 @@
 pub(crate) mod catalog;
 pub(crate) mod codec;
 pub(crate) mod conflict;
+#[cfg(feature = "content")]
+pub(crate) mod content_keys;
 pub(crate) mod fs;
 pub(crate) mod keys;
 pub(crate) mod log;

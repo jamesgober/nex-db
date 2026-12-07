@@ -20,7 +20,9 @@ pub(crate) mod locale;
 mod measure;
 mod route_cache;
 pub(crate) mod schedule;
+pub(crate) mod seal;
 pub(crate) mod search;
+mod store;
 mod tree;
 pub(crate) mod types;
 
@@ -36,7 +38,8 @@ use std::{
     time::SystemTime,
 };
 
-use lsm_db::{Batch, Lsm};
+use lsm_db::Lsm;
+use store::{Batch, Store};
 
 use self::{
     cache::EntryCache,
@@ -106,6 +109,8 @@ const OP_DELETE_ENTITY: u8 = 8;
 const OP_PUT_LINK: u8 = 9;
 /// Remove such a record.
 const OP_DELETE_LINK: u8 = 10;
+/// Nothing to change: the first section under a re-key's new keys (0.9.18).
+const OP_REKEYED: u8 = 11;
 
 /// Most entities one delete removes, counting those it cascades to.
 const MAX_CASCADE: usize = 1000;
@@ -133,7 +138,7 @@ const META_INDEXES: &[u8] = b"\0meta/indexes";
 const OPEN_PAGE: usize = 4096;
 
 /// A sequence number the store keeps under `key`.
-fn read_mark(store: &Lsm, key: &[u8]) -> Result<Option<Seq>> {
+fn read_mark(store: &Store, key: &[u8]) -> Result<Option<Seq>> {
     store
         .get(key)?
         .map(|bytes| {
@@ -159,7 +164,7 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 /// Delete every key under `prefix`, a page at a time, each page starting
 /// after the last (not at the prefix, where it would pass the deletions
 /// before it again).
-fn drop_rows(store: &Lsm, prefix: &[u8]) -> Result<()> {
+fn drop_rows(store: &Store, prefix: &[u8]) -> Result<()> {
     let mut from = Bound::Included(prefix.to_vec());
     let end = Bound::Excluded(prefix_end(prefix));
     loop {
@@ -300,7 +305,7 @@ fn route_key(site: &str, path: &str) -> Vec<u8> {
 pub(crate) struct ContentEngine {
     collection: u32,
     dir: PathBuf,
-    store: Lsm,
+    store: Store,
     /// Highest seq the store holds (in memory or on disk).
     applied: AtomicU64,
     /// Highest seq the store holds on disk: the mark at the last flush.
@@ -330,7 +335,42 @@ pub(crate) struct ContentEngine {
     /// is later than it, so listings follow publication order even when
     /// the system clock steps back.
     published_ms: AtomicU64,
+    /// The highest plaintext section applied: the store is not marked
+    /// sealed until its mark is past it.
+    last_plain: AtomicU64,
+    /// The highest section applied under each key generation: the previous
+    /// generation's keys are dropped once the log holds nothing under them.
+    sections: Mutex<std::collections::BTreeMap<u32, Seq>>,
+    /// Checkpoints that flushed the store, and the count when the pass last
+    /// found nothing to seal: what it sealed is on disk once a flush
+    /// follows.
+    flushes: AtomicU64,
+    clean_at: AtomicU64,
+    /// True from a re-key in this process until its keys retire: a commit
+    /// sealed under the previous keys before the switch may still be on
+    /// its way to apply.
+    switched: AtomicBool,
+    /// Where the pass that seals values again stands.
+    sweep: Mutex<Sweep>,
+    /// Values the pass sealed again in this process.
+    resealed: AtomicU64,
 }
+
+/// The pass that seals the store's values under the current file key.
+#[derive(Default)]
+struct Sweep {
+    /// The key the pass goes on from.
+    at: Vec<u8>,
+    /// The generation the round under way seals under, and whether it has
+    /// sealed anything: a round that seals nothing ends the pass.
+    round: Option<u32>,
+    found: bool,
+    /// The generation a whole round found nothing to seal under.
+    clean: Option<u32>,
+}
+
+/// Batches of the pass one checkpoint runs, at most: about 4,000 values.
+const CHECKPOINT_BATCHES: usize = 16;
 
 impl fmt::Debug for ContentEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -347,11 +387,16 @@ impl ContentEngine {
     pub(crate) fn open(
         dir: &Path,
         collection: u32,
+        keys: Option<seal::SpaceKeys>,
         wake: Arc<Wake>,
         store: lsm_db::LsmConfig,
         shares: crate::budget::Shares,
     ) -> Result<Self> {
-        let store = Lsm::open_with(dir, store)?;
+        let store = Store::open(Lsm::open_with(dir, store)?, collection, keys)?;
+        let clean = store
+            .keys()
+            .filter(|_| store.is_sealed() && store.mark_is_current())
+            .map(|keys| keys.generation);
         let applied = read_mark(&store, META_APPLIED)?.unwrap_or(0);
         let search = SearchIndex::new();
         let schedules = Schedules::new(wake);
@@ -489,6 +534,18 @@ impl ContentEngine {
             cache: EntryCache::new(shares.entry_cache),
             conflicts: ConflictTable::new(),
             published_ms: AtomicU64::new(published_ms),
+            last_plain: AtomicU64::new(0),
+            sections: Mutex::new(std::collections::BTreeMap::new()),
+            // A store marked sealed under its current key holds nothing
+            // to seal, and that is on disk.
+            flushes: AtomicU64::new(1),
+            clean_at: AtomicU64::new(if clean.is_some() { 0 } else { u64::MAX }),
+            switched: AtomicBool::new(false),
+            sweep: Mutex::new(Sweep {
+                clean,
+                ..Sweep::default()
+            }),
+            resealed: AtomicU64::new(0),
         })
     }
 
@@ -514,6 +571,138 @@ impl ContentEngine {
     /// The space this engine holds.
     pub(crate) fn collection(&self) -> u32 {
         self.collection
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// The space's keys, when this process holds them: `None` with split
+    /// auth, where the space is stored in plaintext.
+    pub(crate) fn space_keys(&self) -> Option<Arc<seal::SpaceKeys>> {
+        self.store.keys()
+    }
+
+    /// Run the pass that seals the store's values under the current file
+    /// key for at most `batches` batches. True once a whole round finds
+    /// nothing left to seal.
+    fn sweep(&self, batches: usize) -> Result<bool> {
+        let Some(keys) = self.store.keys() else {
+            return Ok(true);
+        };
+        let mut sweep = self.sweep.lock().unwrap_or_else(PoisonError::into_inner);
+        if sweep.clean == Some(keys.generation) {
+            return Ok(true);
+        }
+        for _ in 0..batches {
+            let generation = self.store.keys().map_or(keys.generation, |k| k.generation);
+            if sweep.round != Some(generation) {
+                sweep.round = Some(generation);
+                sweep.at.clear();
+                sweep.found = false;
+            }
+            let at = std::mem::take(&mut sweep.at);
+            let (next, count) = self.store.reseal(&at, &self.writing)?;
+            if count > 0 {
+                sweep.found = true;
+                self.resealed.fetch_add(count as u64, Ordering::AcqRel);
+            }
+            match next {
+                Some(at) => sweep.at = at,
+                None if sweep.found => sweep.found = false,
+                None => {
+                    sweep.clean = Some(generation);
+                    sweep.round = None;
+                    self.clean_at
+                        .store(self.flushes.load(Ordering::Acquire), Ordering::Release);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Seal every value of the store under the current file key now
+    /// (readers and writers go on); the next checkpoint records it.
+    pub(crate) fn seal_all(&self) -> Result<()> {
+        while !self.sweep(64)? {}
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// True while values or log sections of the space are still to be
+    /// sealed under the current keys: a conversion from plaintext, or a
+    /// re-key, under way.
+    pub(crate) fn sealing(&self) -> bool {
+        let Some(keys) = self.store.keys() else {
+            return false;
+        };
+        let clean = self
+            .sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clean;
+        !self.store.is_sealed() || clean != Some(keys.generation) || keys.retiring.is_some()
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// Values the pass sealed in this process.
+    pub(crate) fn resealed_values(&self) -> u64 {
+        self.resealed.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// Take the keys of a new generation; the previous ones are kept until
+    /// [`retire`](Self::retire).
+    pub(crate) fn rekey_switch(&self, keys: seal::SpaceKeys) {
+        self.switched.store(true, Ordering::Release);
+        self.store.set_keys(keys);
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// True when the previous generation's keys can go: every value is
+    /// sealed under the current key and on disk, and the log is truncated
+    /// past every section under the previous keys (`floor`). Where one may
+    /// still be on its way (after a re-key in this process, or on a
+    /// `replica`, which receives what its primary wrote before the re-key),
+    /// a section under the current keys must also have followed them all.
+    pub(crate) fn ready_to_retire(&self, floor: Seq, replica: bool) -> bool {
+        let Some(keys) = self.store.keys() else {
+            return true;
+        };
+        if keys.retiring.is_none() {
+            return true;
+        }
+        let clean = self
+            .sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clean;
+        if clean != Some(keys.generation)
+            || self.flushes.load(Ordering::Acquire) <= self.clean_at.load(Ordering::Acquire)
+            || !self.store.mark_is_current()
+        {
+            return false;
+        }
+        let sections = self.sections.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = sections
+            .range(..keys.generation)
+            .map(|(_, seq)| *seq)
+            .max()
+            .unwrap_or(0);
+        let new = sections.get(&keys.generation).copied().unwrap_or(0);
+        let followed = new > old || !(replica || self.switched.load(Ordering::Acquire));
+        followed && floor >= old
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// Drop the previous generation's keys.
+    pub(crate) fn retire(&self) {
+        if let Some(keys) = self.store.keys() {
+            self.switched.store(false, Ordering::Release);
+            self.store.set_keys(keys.retired());
+            self.sections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|g, _| *g >= keys.generation);
+        }
     }
 
     /// Take `definition` (as the catalog holds it): the settings a new
@@ -942,7 +1131,7 @@ impl ContentEngine {
 /// The body of revision `n`, published in `locale` of `head`: the stored
 /// revision, or for a record from 0.1 to 0.3 (`legacy`), its draft.
 fn published_body(
-    store: &Lsm,
+    store: &Store,
     collection: u32,
     head: &Head,
     legacy: bool,
@@ -977,7 +1166,7 @@ fn unique_published(types: &Types, head: &Head) -> Vec<(Locale, u32)> {
 /// holds. A revision the applying commit writes is read from `written`
 /// (revision key to record), any other from the store.
 fn unique_keys_at(
-    store: &Lsm,
+    store: &Store,
     collection: u32,
     types: &Types,
     (head, legacy): (&Head, bool),
@@ -1046,6 +1235,7 @@ enum Op<'a> {
     DeleteEntity(EntityId),
     PutLink(EntityId, EntityId),
     DeleteLink(EntityId, EntityId),
+    Rekeyed,
 }
 
 fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
@@ -1071,6 +1261,7 @@ fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
                 EntityId::from_bytes(r.fixed()?),
                 EntityId::from_bytes(r.fixed()?),
             ),
+            (FORMAT, OP_REKEYED) => Op::Rekeyed,
             _ => return Err(Error::corrupt("a content operation", seq)),
         };
         ops.push(op);
@@ -1104,13 +1295,33 @@ impl Engine for ContentEngine {
 
     fn apply(&self, seq: Seq, section: &Section<'_>, changes: &mut Vec<Change>) -> Result<()> {
         let known = section.format == FORMAT || section.format == FORMAT_CREATE_ONLY;
-        if !known || section.flags != 0 || section.collection != self.collection {
+        let sealed = section.flags == crate::core::record::SEALED && section.format == FORMAT;
+        if !known || (section.flags != 0 && !sealed) || section.collection != self.collection {
             return Err(Error::corrupt("a content section header", seq));
         }
         if seq <= self.applied.load(Ordering::Acquire) {
             return Ok(());
         }
-        let ops = decode_ops(seq, section.format, section.body)?;
+        let opened;
+        let body: &[u8] = if sealed {
+            let keys = self.store.keys().ok_or(Error::KeyUnavailable)?;
+            let (plain, generation) = keys.open_section(seq, section)?;
+            let mut sections = self.sections.lock().unwrap_or_else(PoisonError::into_inner);
+            let last = sections.entry(generation).or_insert(0);
+            *last = (*last).max(seq);
+            drop(sections);
+            opened = plain;
+            &opened
+        } else {
+            // Once the store is sealed, a plaintext section past its mark
+            // was not written by this database.
+            if self.store.sealed_from().is_some_and(|from| seq > from) {
+                return Err(Error::corrupt("a content section in plaintext", seq));
+            }
+            let _ = self.last_plain.fetch_max(seq, Ordering::AcqRel);
+            section.body
+        };
+        let ops = decode_ops(seq, section.format, body)?;
         let mut batch = Batch::new();
         let mut routes: Vec<(String, String)> = Vec::new();
         let mut heads = Vec::new();
@@ -1142,7 +1353,7 @@ impl Engine for ContentEngine {
                     let key = entity_key(self.collection, head.rid);
                     let prior = self
                         .versions
-                        .record_prior(&key, seq, Some(record), || Ok(self.store.get(&key)?))?;
+                        .record_prior(&key, seq, Some(record), || self.store.get(&key))?;
                     let new = self.derive(
                         &mut batch,
                         &mut derived,
@@ -1164,9 +1375,8 @@ impl Engine for ContentEngine {
                         let entry = page(&head, base.locale, 1);
                         let stored = stored_route_key(self.collection, &head.site, path);
                         let value = encode_route(&entry);
-                        self.versions.record(&stored, seq, Some(&value), || {
-                            Ok(self.store.get(&stored)?)
-                        })?;
+                        self.versions
+                            .record(&stored, seq, Some(&value), || self.store.get(&stored))?;
                         batch.put(stored, value);
                         routes.push((head.site.clone(), path.to_owned()));
                     }
@@ -1177,7 +1387,7 @@ impl Engine for ContentEngine {
                     let head = Head::decode(value, seq)?;
                     let prior = self
                         .versions
-                        .record_prior(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
+                        .record_prior(&key, seq, Some(value), || self.store.get(&key))?;
                     let legacy = Head::is_legacy(value);
                     let new = self.derive(
                         &mut batch,
@@ -1211,14 +1421,14 @@ impl Engine for ContentEngine {
                     let _ = decode_route(value, seq)?;
                     let key = stored_route_key(self.collection, site, path);
                     self.versions
-                        .record(&key, seq, Some(value), || Ok(self.store.get(&key)?))?;
+                        .record(&key, seq, Some(value), || self.store.get(&key))?;
                     batch.put(key, *value);
                     routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
                 Op::DeleteRoute(site, path) => {
                     let key = stored_route_key(self.collection, site, path);
                     self.versions
-                        .record(&key, seq, None, || Ok(self.store.get(&key)?))?;
+                        .record(&key, seq, None, || self.store.get(&key))?;
                     batch.delete(key);
                     routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
@@ -1270,6 +1480,7 @@ impl Engine for ContentEngine {
                 Op::DeleteLink(target, source) => {
                     batch.delete(link_key(self.collection, *target, *source));
                 }
+                Op::Rekeyed => {}
             }
         }
         for (key, holder) in derived.unique {
@@ -1361,12 +1572,23 @@ impl Engine for ContentEngine {
         Ok(())
     }
 
+    fn readable(&self, seq: Seq, section: &Section<'_>) -> Result<()> {
+        if section.flags != crate::core::record::SEALED {
+            return Ok(());
+        }
+        self.store
+            .keys()
+            .ok_or(Error::KeyUnavailable)?
+            .can_open(seq, section)
+    }
+
     fn durable_through(&self) -> Seq {
         self.durable.load(Ordering::Acquire)
     }
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
-        let mut pairs = self.store.scan(Vec::new()..)?;
+        // Values as stored: sealed ones stay sealed in the backup.
+        let mut pairs = self.store.lsm().scan(Vec::new()..)?;
         out.store(&self.dir, &mut pairs)
     }
 
@@ -1388,8 +1610,21 @@ impl Engine for ContentEngine {
             self.applied.store(mark, Ordering::Release);
             mark
         };
+        // Go on sealing values a conversion or a re-key left, a few
+        // thousand at a time; once none is left, record it with this flush.
+        if self.sweep(CHECKPOINT_BATCHES)? && self.store.keys().is_some() {
+            match self.store.sealed_from() {
+                Some(from) if !self.store.mark_is_current() => self.store.mark_sealed(from)?,
+                None if self.last_plain.load(Ordering::Acquire) <= mark => {
+                    self.store.mark_sealed(mark)?;
+                }
+                _ => {}
+            }
+        }
+        crash_point!();
         self.store.flush()?;
         crate::core::fs::sync_names(&self.dir)?;
+        self.flushes.fetch_add(1, Ordering::AcqRel);
         let _ = self.durable.fetch_max(mark, Ordering::AcqRel);
         Ok(mark)
     }
@@ -1413,7 +1648,7 @@ impl Engine for ContentEngine {
         out.search_words += words;
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
-        crate::engine::add_store(out, &self.store);
+        crate::engine::add_store(out, self.store.lsm());
     }
 
     fn budget_parts(&self) -> (usize, usize) {
@@ -1423,7 +1658,10 @@ impl Engine for ContentEngine {
     fn set_shares(&self, shares: crate::budget::Shares) -> Result<()> {
         self.cache.set_capacity(shares.entry_cache);
         self.routes.set_capacity(shares.route_cache);
-        Ok(self.store.set_memtable_capacity(shares.write_buffer)?)
+        Ok(self
+            .store
+            .lsm()
+            .set_memtable_capacity(shares.write_buffer)?)
     }
 }
 
@@ -1435,6 +1673,9 @@ enum StagedOp {
     Space(Vec<u8>),
     Types(Vec<u8>),
     Delete(EntityId),
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// Marks the first section under a re-key's new keys.
+    Rekeyed,
 }
 
 /// One transaction's content work.
@@ -1545,7 +1786,27 @@ impl Staged for ContentStaged<'_> {
             .record(self.writes.iter().map(Vec::as_slice), seq);
     }
 
-    fn encode(&self, _seq: Seq, out: &mut Vec<u8>) -> Result<()> {
+    fn sealed(&self) -> bool {
+        self.engine.store.keys().is_some()
+    }
+
+    fn encode(&self, seq: Seq, out: &mut Vec<u8>) -> Result<()> {
+        // Sealed under the keys current as the commit is sequenced, so
+        // sections never go back to an older generation.
+        match self.engine.store.keys() {
+            Some(keys) => {
+                let mut plain = crypt_io::Zeroizing::new(Vec::new());
+                self.encode_ops(&mut plain)?;
+                keys.seal_section(seq, self.engine.collection, FORMAT, &plain, out)
+            }
+            None => self.encode_ops(out),
+        }
+    }
+}
+
+impl ContentStaged<'_> {
+    /// The operations, as a section body holds them before sealing.
+    fn encode_ops(&self, out: &mut Vec<u8>) -> Result<()> {
         let mut w = Writer::new(out);
         for op in &self.ops {
             match op {
@@ -1578,6 +1839,7 @@ impl Staged for ContentStaged<'_> {
                     w.u8(OP_DELETE_ENTITY);
                     w.bytes(rid.as_bytes());
                 }
+                StagedOp::Rekeyed => w.u8(OP_REKEYED),
             }
         }
         let mut links: Vec<_> = self.links.iter().collect();
@@ -1616,6 +1878,15 @@ impl fmt::Debug for ContentTx<'_, '_> {
 }
 
 impl ContentTx<'_, '_> {
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// Stage the first section under a re-key's new keys: it changes
+    /// nothing, and the previous keys are dropped only after it.
+    pub(crate) fn mark_rekeyed(&mut self) {
+        if self.staged.engine.store.keys().is_some() {
+            self.staged.ops.push(StagedOp::Rekeyed);
+        }
+    }
+
     /// The head of `rid` as this transaction sees it.
     fn head(&self, rid: EntityId) -> Result<Head> {
         self.staged
@@ -3691,6 +3962,7 @@ mod tests {
             let engine = ContentEngine::open(
                 &dir,
                 2,
+                None,
                 Arc::default(),
                 lsm_db::LsmConfig::default(),
                 test_shares(),
@@ -3731,6 +4003,7 @@ mod tests {
             let engine = ContentEngine::open(
                 &dir,
                 2,
+                None,
                 Arc::default(),
                 lsm_db::LsmConfig::default(),
                 test_shares(),
@@ -3991,7 +4264,7 @@ mod tests {
             // An older build's writes: the mark is gone, a row is lost, and
             // a row is left for an entity no longer listed.
             let store = Lsm::open(dir.join("content").join("store")).unwrap();
-            let mut batch = Batch::new();
+            let mut batch = lsm_db::Batch::new();
             batch.delete(META_LISTS);
             batch.delete(rows[3].clone());
             let mut stale = rows[0].clone();
@@ -4123,6 +4396,7 @@ mod tests {
             let engine = ContentEngine::open(
                 &dir,
                 2,
+                None,
                 Arc::default(),
                 lsm_db::LsmConfig::default(),
                 test_shares(),
@@ -4161,6 +4435,7 @@ mod tests {
         let engine = ContentEngine::open(
             &dir,
             2,
+            None,
             Arc::default(),
             lsm_db::LsmConfig::default(),
             test_shares(),
@@ -4294,7 +4569,7 @@ mod tests {
             // An older build's writes: the mark is gone, rows are lost, and
             // stale rows are left behind.
             let store = Lsm::open(dir.join("content").join("store")).unwrap();
-            let mut batch = Batch::new();
+            let mut batch = lsm_db::Batch::new();
             batch.delete(META_INDEXES);
             batch.delete(unique[3].0.clone());
             batch.delete(tree[1].0.clone());
@@ -4320,7 +4595,7 @@ mod tests {
         // stays removed.
         {
             let store = Lsm::open(dir.join("content").join("store")).unwrap();
-            let mut batch = Batch::new();
+            let mut batch = lsm_db::Batch::new();
             batch.delete(tree[1].0.clone());
             store.write(batch).unwrap();
         }

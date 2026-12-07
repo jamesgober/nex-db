@@ -59,7 +59,7 @@ use crate::{
         codec::{Reader, Writer},
         conflict::ConflictTable,
         fs,
-        keys::{LASTING, Lasting, RealmKeys, Retiring},
+        keys::{LASTING, Lasting, RealmKeys, Retiring, generation_id, key_of},
         now_ms,
         pipeline::SnapshotGuard,
         record::{SEALED, Section, Seq},
@@ -294,34 +294,6 @@ pub(crate) fn lasting_keys(keys: &RealmKeys) -> Lasting {
     keys.lasting
         .clone()
         .unwrap_or_else(|| Lasting(std::array::from_fn(|i| keys.root.derive(LASTING_LABELS[i]))))
-}
-
-/// The id of a key of kind `kind` (the low byte) in key generation
-/// `generation`: generation 0 keeps the ids from before re-keying.
-fn generation_id(kind: u32, generation: u32) -> u32 {
-    (generation << 8) | kind
-}
-
-/// The key `id` names among `current` (of `generation`) and `retiring`.
-/// [`Error::KeyUnavailable`] for a generation this process does not hold.
-fn key_of<'k>(
-    id: u32,
-    kind: u32,
-    generation: u32,
-    current: &'k [u8; 32],
-    retiring: Option<(u32, &'k [u8; 32])>,
-) -> Result<&'k [u8; 32]> {
-    if id & 0xff != kind {
-        return Err(Error::corrupt("a key id", 0));
-    }
-    let wanted = id >> 8;
-    if wanted == generation {
-        return Ok(current);
-    }
-    match retiring {
-        Some((g, key)) if g == wanted => Ok(key),
-        _ => Err(Error::KeyUnavailable),
-    }
 }
 
 /// First byte of a sealed account-store value. Plain values from 0.1 and 0.2
@@ -7041,6 +7013,123 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With split auth the application process holds the content keys: no
+    /// key it can derive from them is an auth key, so it opens no auth log
+    /// section, account value, or data key slot, of any realm, under the
+    /// current keys or the previous generation's.
+    #[cfg(feature = "content")]
+    #[test]
+    fn test_the_content_keys_open_no_auth_entry() {
+        use crate::core::{
+            content_keys::{ContentRoot, SPACE_TAG},
+            keys::{KeyRing, Root, RootKey},
+        };
+        let old = |byte: u8| Retiring {
+            generation: 0,
+            seal: Zeroizing::new([byte; 32]),
+            file: Zeroizing::new([byte; 32]),
+        };
+        // Generation 1, with the previous keys of realms 1 and 5 and of
+        // space 3 still in the ring.
+        let root = Root {
+            key: RootKey::from_bytes([7; 32]),
+            ring: Some(KeyRing {
+                generation: 1,
+                ship: Zeroizing::new([8; 32]),
+                lasting: Vec::new(),
+                retiring: vec![(1, old(1)), (5, old(5)), (3 | SPACE_TAG, old(3))],
+            }),
+        };
+        let content = ContentRoot::of(&root);
+
+        // Every key of the auth side: each realm's keys, current and
+        // previous, and the keys the root key itself gives.
+        let auth_labels: [&[u8]; 12] = [
+            TOKEN_KEY_LABEL,
+            SINGLE_USE_KEY_LABEL,
+            SESSION_ID_KEY_LABEL,
+            API_KEY_LABEL,
+            RECOVERY_LABEL,
+            PASSKEY_LABEL,
+            IDENTIFIER_KEY_LABEL,
+            SEAL_KEY_LABEL,
+            FILE_KEY_LABEL,
+            AUDIT_KEY_LABEL,
+            AUDIT_SIGN_LABEL,
+            b"nex-db 2026 realm root ",
+        ];
+        let mut secret: Vec<[u8; 32]> = vec![*root.key.secret()];
+        for label in [
+            &b"nex-db 2026 root key check"[..],
+            b"nex-db 2026 key ring",
+            b"nex-db replication stream v1",
+        ] {
+            secret.push(*root.key.derive(label));
+        }
+        let realms = [crate::core::catalog::DEFAULT_REALM.id, 5]
+            .map(|id| (id, crate::db::realm_keys(&root, id)));
+        for (_, realm) in &realms {
+            secret.push(*realm.root.secret());
+            for label in auth_labels {
+                secret.push(*realm.root.derive(label));
+            }
+            let previous = realm.retiring.as_ref().unwrap();
+            secret.push(*previous.seal);
+            secret.push(*previous.file);
+        }
+
+        // Every key the application process can derive: the content root,
+        // each space's root for any id, and each of those under every label
+        // either engine uses, and the spaces' previous keys.
+        let content_labels: [&[u8]; 2] =
+            [b"nex-db 2026 content log seal", b"nex-db 2026 content file"];
+        let mut roots = vec![content.root_key().clone()];
+        let mut derived: Vec<[u8; 32]> = Vec::new();
+        for id in 0..=64 {
+            let space = content.space(id);
+            if let Some(previous) = &space.retiring {
+                derived.push(*previous.seal);
+                derived.push(*previous.file);
+            }
+            roots.push(space.root);
+        }
+        for key in &roots {
+            derived.push(*key.secret());
+            for label in auth_labels.iter().chain(&content_labels) {
+                derived.push(*key.derive(label));
+            }
+            for id in 0..=64u32 {
+                let mut label = b"nex-db 2026 realm root ".to_vec();
+                label.extend_from_slice(&id.to_be_bytes());
+                derived.push(*key.derive(&label));
+            }
+        }
+        for key in &derived {
+            assert!(!secret.contains(key), "a content key is an auth key");
+        }
+
+        // And directly: a section and an account value sealed by each realm
+        // open under the realm's keys and under none of the derived ones.
+        for (id, realm) in &realms {
+            let keys = GenKeys::of(realm);
+            let mut plain = Zeroizing::new(vec![0u8; 4 + 40]);
+            let mut body = Vec::new();
+            seal(&keys.seal_key, 1, 9, *id, &mut plain, &mut body).unwrap();
+            let value = seal_value(&keys.file_key, b"acct", b"an account record").unwrap();
+            let opens_section = |key: &[u8; 32]| {
+                Crypt::xchacha20_poly1305()
+                    .decrypt_with_aad(&key[..], &body[4..], &seal_aad(9, *id))
+                    .is_ok()
+            };
+            assert!(opens_section(&keys.seal_key));
+            assert!(open_value(&keys.file_key, b"acct", &value).is_ok());
+            for key in &derived {
+                assert!(!opens_section(key));
+                assert!(open_value(key, b"acct", &value).is_err());
+            }
+        }
+    }
 
     #[test]
     fn test_a_listing_window_refuses_at_its_budget_and_resets_each_minute() {

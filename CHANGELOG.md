@@ -6,6 +6,25 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.18] - 2026-12-07
+
+Content at rest: the content parts of the log, the content stores' values, and backups hold content sealed, and a database written before converts in place while it serves calls.
+
+### Added
+
+- Content encryption at rest. Every content part of the log (sealed sections, flag bit 0) and the values of entity heads, revisions, routes, a space's settings, and its types are encrypted with XChaCha20-Poly1305 under a log seal key and a file key of each space's own, derived from the root key through a content root key. A value is bound to its store key and a log record to its place in the log. Listing, tree, schedule, unique, and reference rows hold ids or flags in their values and stay as they are; every store key stays readable (see `docs/API.md`, Content at rest).
+- In-place conversion of content stored in plaintext: from the first open with 0.9.18 every new record and value is sealed, and a pass seals the stored values, 16 batches of 256 at each checkpoint. Readers and writers go on throughout. Once a space holds no plaintext, its store records it (`\0meta/sealed`), and plaintext where a sealed value or record belongs is refused as damage.
+- `Database::encrypt_content()` runs the pass to the end now and checkpoints.
+- `KeyStatus::content_sealing()` and `KeyStatus::content_resealed()`.
+- Content log operation 11: the first section under a re-key's new keys.
+
+### Changed
+
+- `Database::rekey` seals content again under the new keys, and keeps each space's previous keys in the key ring until its values are sealed again and the log holds nothing under them.
+- Sealed mode keeps the content keys (a content root key derives no auth key): content goes on, and spaces can be defined, while sealed.
+- Versions before 0.9.18 do not open a database once it has written a sealed content record.
+- With split auth the auth process derives the content keys and hands them to the application process at the open and at each re-key (a change to the split-auth wire; both processes come from the same build, as before): content is sealed in both modes and a directory still opens in either. No auth key can be derived from the content keys.
+
 ## [0.9.17] - 2026-12-07
 
 A root key the application holds in memory, so neither the database directory nor its backups need to hold key material.
@@ -577,7 +596,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.17...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.18...HEAD
+[0.9.18]: https://github.com/jamesgober/nex-db/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/jamesgober/nex-db/compare/v0.9.16...v0.9.17
 [0.9.16]: https://github.com/jamesgober/nex-db/compare/v0.9.15...v0.9.16
 [0.9.15]: https://github.com/jamesgober/nex-db/compare/v0.9.14...v0.9.15

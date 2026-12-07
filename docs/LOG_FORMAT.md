@@ -118,7 +118,7 @@ offset  size  field
 - **flags** bit 0 marks a sealed section: a body encrypted by its engine,
   so the rest of the database moves the bytes without being able to read
   them. Other bits are reserved and must be 0. Auth sections are sealed from
-  0.3; no other engine seals.
+  0.3, content sections from 0.9.18; the catalog does not seal.
 
 ### Engine ids
 
@@ -233,6 +233,29 @@ an Argon2id string in the PHC format.
 | 8 | delete an entity | `rid [16]`: its head and every revision |
 | 9 | record a reference | `target rid [16]`, `source rid [16]` |
 | 10 | remove a reference record | `target rid [16]`, `source rid [16]` |
+| 11 | none: the first section under a re-key's new keys (0.9.18) | none |
+
+From 0.9.18 a database that holds its root key seals every content section:
+the flags have bit 0 set and the body is
+
+```text
+key id u32          generation << 8 | 1: XChaCha20-Poly1305 under the
+                    space's log seal key (see FILE_FORMATS.md, content keys)
+nonce [24]          random
+ciphertext          the operations, encrypted
+tag [16]
+```
+
+with associated data `seq u64 | engine u16 | collection u32 | format u16`, as
+for auth sections. The operations are not padded: a section's size stays
+visible. With split auth the application process seals content sections
+too, under the content keys the auth process hands it.
+
+Sections written in plaintext before 0.9.18 still apply. Once a space's store
+records that it holds no plaintext (`\0meta/sealed`, see FILE_FORMATS.md), a
+plaintext section after the sequence number it records is damage and keeps
+the database closed: nothing this database writes after that point is in
+plaintext.
 
 Heads, revisions, routes, and reference records are the records stored in
 the content store; see

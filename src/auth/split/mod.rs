@@ -59,6 +59,10 @@ pub(crate) mod op {
     /// A checkpoint dropped the log below the mark that follows: retire
     /// the previous key generation when nothing is under it.
     pub(crate) const RETIRE: u16 = 30;
+    /// The content root key and the spaces' previous keys, which the
+    /// application process seals content with.
+    #[cfg(feature = "content")]
+    pub(crate) const CONTENT_KEYS: u16 = 31;
 
     pub(crate) const VALIDATE: u16 = 10;
     pub(crate) const HASH: u16 = 11;
@@ -190,9 +194,26 @@ pub(crate) fn unseal(channel: &Channel) -> Result<()> {
     process_call(channel, op::UNSEAL, |_| Ok(()))
 }
 
+/// The content keys the auth process derives from the root key: the
+/// content root derives no auth key, so the application process may hold
+/// it (and keeps it while sealed, as an embedded database does).
+#[cfg(feature = "content")]
+pub(crate) fn content_keys(channel: &Channel) -> Result<crate::core::content_keys::ContentRoot> {
+    process_call(
+        channel,
+        op::CONTENT_KEYS,
+        crate::core::content_keys::ContentRoot::get,
+    )
+}
+
 /// Have the auth process re-key under the root key from `keys`: the
-/// application process sends where the key is, never the key.
-pub(crate) fn rekey(channel: &Channel, keys: &crate::core::keys::Keys) -> Result<()> {
+/// application process sends where the key is, never the key, and its
+/// spaces' keys for the key ring. Returns the new content keys.
+pub(crate) fn rekey(
+    channel: &Channel,
+    keys: &crate::core::keys::Keys,
+    spaces: &[(u32, crate::core::keys::Retiring)],
+) -> Result<Option<ContentKeys>> {
     let (kind, name) = keys.wire()?;
     channel
         .request(op::REKEY, |w| {
@@ -201,20 +222,46 @@ pub(crate) fn rekey(channel: &Channel, keys: &crate::core::keys::Keys) -> Result
             if let Some(name) = name {
                 wire::put_str(w, name)?;
             }
+            #[cfg(feature = "content")]
+            crate::core::content_keys::put_retiring(w, spaces)?;
+            #[cfg(not(feature = "content"))]
+            let _ = spaces;
             Ok(())
         })?
-        .decode(|_| Ok(()))
+        .decode(|r| {
+            #[cfg(feature = "content")]
+            return crate::core::content_keys::ContentRoot::get(r).map(Some);
+            #[cfg(not(feature = "content"))]
+            {
+                let _ = r;
+                Ok(None)
+            }
+        })
 }
 
-/// Tell the auth process a checkpoint dropped the log below `floor`.
-pub(crate) fn retire(channel: &Channel, floor: crate::core::record::Seq) -> Result<()> {
+/// The content keys a re-key returns.
+#[cfg(feature = "content")]
+pub(crate) type ContentKeys = crate::core::content_keys::ContentRoot;
+/// Without the content engine there are none.
+#[cfg(not(feature = "content"))]
+pub(crate) type ContentKeys = ();
+
+/// Tell the auth process a checkpoint dropped the log below `floor`, and
+/// whether the spaces hold nothing under the previous keys. True when the
+/// previous keys left the key ring.
+pub(crate) fn retire(
+    channel: &Channel,
+    floor: crate::core::record::Seq,
+    spaces_ready: bool,
+) -> Result<bool> {
     channel
         .request(op::RETIRE, |w| {
             w.u32(crate::core::catalog::DEFAULT_REALM.id);
             w.u64(floor);
+            wire::put_bool(w, spaces_ready);
             Ok(())
         })?
-        .decode(|_| Ok(()))
+        .decode(wire::get_bool)
 }
 
 /// Start the auth process for the database in `dir` and open its default

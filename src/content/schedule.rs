@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use lsm_db::{Batch, Lsm};
+use super::store::{Batch, Store};
 
 use super::{entity::Action, entity::Head, locale::Locale};
 use crate::{
@@ -138,7 +138,7 @@ impl Schedules {
 
     /// Read the earliest schedule of `collection` from `store`; wake the
     /// thread when it changed.
-    pub(crate) fn refresh(&self, store: &Lsm, collection: u32) -> Result<()> {
+    pub(crate) fn refresh(&self, store: &Store, collection: u32) -> Result<()> {
         let start = prefix(collection);
         let end = super::prefix_end(&start);
         let first = store.scan_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
@@ -158,7 +158,7 @@ impl Schedules {
     }
 
     /// Schedules due at `now`, earliest first: at most [`DUE_PAGE`].
-    pub(crate) fn due(store: &Lsm, collection: u32, now: u64) -> Result<Vec<Row>> {
+    pub(crate) fn due(store: &Store, collection: u32, now: u64) -> Result<Vec<Row>> {
         let start = prefix(collection);
         let end = match now.checked_add(1) {
             Some(after) => {

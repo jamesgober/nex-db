@@ -647,7 +647,9 @@ calls again; sessions issued before the seal are valid again until they
 expire. Both raise a security event (`Sealed`, `Unsealed`) and both are
 idempotent. While sealed, `define_realm` is refused, commits that touch only
 content go through, checkpoints still truncate the log, and a primary still
-ships to its replicas. With split auth the auth process does the same, and
+ships to its replicas. Content keeps its keys while sealed (since 0.9.18):
+they come from a content root key that derives no auth key, so content is
+read, written, and sealed as before, and spaces can be defined. With split auth the auth process does the same, and
 the application process still never loads the key.
 
 A seal from inside a commit's closure is refused with `Error::Invalid` (it
@@ -673,11 +675,12 @@ source to `Builder::keys` at the next open.
 |---|---|---|
 | `db.rekey(keys: Keys) -> Result<()>` | 0.9.15 | defence |
 | `replica.rekey(keys: Keys) -> Result<()>` | 0.9.15 | defence |
-| `db.key_status() -> Option<KeyStatus>`, `replica.key_status()`: `generation()` (the number of re-keys), `finishing()` (the previous keys are still held), `resealed()` (values the re-key under way has sealed again in this process); `None` while sealed and with split auth | 0.9.15 | defence |
+| `db.key_status() -> Option<KeyStatus>`, `replica.key_status()`: `generation()` (the number of re-keys), `finishing()` (the previous keys are still held), `resealed()` (values the re-key under way has sealed again in this process); since 0.9.18 `content_sealing()` (content is still being sealed under the current keys) and `content_resealed()` (content values sealed in this process); `None` while sealed and with split auth | 0.9.15 | defence |
 
 What changes: every realm's encryption keys, which seal the auth parts of
 the log, the account store's values, the session checkpoint, and the
-accounts' data keys. What does not: the keyed digests of tokens, API keys,
+accounts' data keys; and since 0.9.18 every space's keys, which seal the
+content parts of the log and the content stores' values. What does not: the keyed digests of tokens, API keys,
 recovery codes, passkey credential ids, and identifiers (nex-db keeps only
 the digests, so it cannot compute them again under a new key), the audit
 chain's keys and the audit export signing key (an auditor's public key stays
@@ -697,7 +700,8 @@ The steps, each one safe to crash after:
 4. One commit adds a `keys.rekeyed` event to every realm's audit chain.
 5. The account store's values are sealed again under the new keys, a
    page of 256 at a time, and the data key file is written again whole
-   beside the old one and renamed over it; then a checkpoint.
+   beside the old one and renamed over it; so are the content stores'
+   values (0.9.18); then a checkpoint.
 6. Once nothing the database may read again is under the previous keys
    (usually at that checkpoint), the ring is written without them.
 
@@ -751,6 +755,58 @@ release build, a re-key took 6.6 s. During it, the p99 of an account read
 rose from 22.5 µs to 59.4 µs and of a session check from 288 ns to 400 ns;
 a commit's did not change.
 
+### Content at rest (0.9.18)
+
+From 0.9.18 content is stored sealed. Every content part of the log and the
+values of entity heads, revisions, routes, a space's settings, and its types
+in the content stores are encrypted with XChaCha20-Poly1305 under keys of
+each space's own, derived from the root key (`docs/FILE_FORMATS.md`, Content
+keys). Backups copy them as stored. A re-key seals content again under new
+keys, as it does auth data.
+
+| Call | Since | Grade |
+|---|---|---|
+| `db.encrypt_content() -> Result<()>`: seal every space's content still in plaintext (or under the previous keys after a re-key) now, then checkpoint | 0.9.18 | defence |
+
+A database written before 0.9.18 converts in place at its first open with
+0.9.18: from then on every new log record and store value is sealed, and a
+pass seals the values already stored, 16 batches of 256 at each checkpoint,
+or all at once from `encrypt_content`. Readers and writers go on throughout:
+the pass holds a space's write lock for at most 256 values. A crash at any
+point leaves a database that opens and finishes the pass later. Once a
+space holds no plaintext value and the log no plaintext record of it, its
+store records it, and from then on plaintext where a sealed value or record
+belongs is damage (`Error::Corrupt`), so a value or record planted in
+plaintext is refused. `key_status().content_sealing()` is true until then.
+
+What stays readable:
+
+- Every store key: a route's site and path, a unique field's type, name,
+  and value, a listing row's site, type, locale, author, and publication
+  times, a schedule row's time and locale, and a page tree row's order.
+- The sizes of values and log records (they are not padded), and the number
+  of rows.
+- The catalog: collection names and space settings (sites, locales).
+- Until secure deletion: plaintext written before the conversion in the
+  stores' older files until compaction rewrites them, in the log's current
+  segment file (16 MiB) until the log moves past it, in freed disk blocks,
+  and in backups taken before the conversion.
+
+Cost, measured against 0.9.17 (`docs/release/v0.9.18.md`): a value read
+from the store and opened costs about 1.2 µs more; cached reads open
+nothing; a commit's sealing stays within its fsync's spread; a sealed value
+is 45 bytes longer and a content log section 44 bytes. A conversion of
+300,000 values took 6.5 to 9.3 s on one machine, with read p99 about twice
+its value after the conversion while it ran.
+
+With split auth the auth process derives the content root key from the root
+key and hands it, with the spaces' previous keys while a re-key finishes, to
+the application process at the open and at each re-key. The content root
+derives no auth key (`docs/FILE_FORMATS.md`, Content keys), so content is
+sealed in both modes and a directory opens in either, while the application
+process still holds no auth key. `key_status` is `None` with split auth;
+`encrypt_content` returning is the sign that a conversion is done.
+
 ### Transactions
 
 Inside `db.commit`, `tx.auth()` stages:
@@ -776,7 +832,9 @@ program (or from `AuthMode::separate_process_program(path)`). That process
 loads the root key, holds the sessions, the account stores, and the password
 hashes, and seals and opens the auth parts of the log. The application
 process keeps the commit log, the catalog, and the content engine, and holds
-no auth key: it stores the auth parts of each commit as they come sealed. A
+no auth key: it stores the auth parts of each commit as they come sealed.
+Since 0.9.18 it holds the content keys, which the auth process derives and
+hands over; no auth key can be derived from them. A
 commit across auth and content is still one record of one log, so it stays
 atomic. Split auth takes the key from a file (`Keys::file`, or
 `Keys::in_directory`); since 0.8 it refuses `Keys::env`, because the auth

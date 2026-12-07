@@ -326,6 +326,34 @@ pub(crate) struct Retiring {
     pub(crate) file: Zeroizing<[u8; 32]>,
 }
 
+/// The id of a key of kind `kind` (the low byte) in key generation
+/// `generation`: generation 0 keeps the ids from before re-keying.
+pub(crate) fn generation_id(kind: u32, generation: u32) -> u32 {
+    (generation << 8) | kind
+}
+
+/// The key `id` names among `current` (of `generation`) and `retiring`.
+/// [`Error::KeyUnavailable`] for a generation this process does not hold.
+pub(crate) fn key_of<'k>(
+    id: u32,
+    kind: u32,
+    generation: u32,
+    current: &'k [u8; 32],
+    retiring: Option<(u32, &'k [u8; 32])>,
+) -> Result<&'k [u8; 32]> {
+    if id & 0xff != kind {
+        return Err(Error::corrupt("a key id", 0));
+    }
+    let wanted = id >> 8;
+    if wanted == generation {
+        return Ok(current);
+    }
+    match retiring {
+        Some((g, key)) if g == wanted => Ok(key),
+        _ => Err(Error::KeyUnavailable),
+    }
+}
+
 /// A database's key ring: what the current root key does not give.
 #[derive(Clone)]
 pub(crate) struct KeyRing {
@@ -581,7 +609,8 @@ const FORMAT: u16 = 1;
 /// Key file length: format, key, checksum.
 const FILE_LEN: usize = 2 + 32 + 32;
 
-/// The 32-byte root key, wiped when dropped.
+/// The 32-byte root key, wiped when dropped (each copy too).
+#[derive(Clone)]
 pub(crate) struct RootKey(Zeroizing<[u8; 32]>);
 
 impl std::fmt::Debug for RootKey {
@@ -598,6 +627,24 @@ impl RootKey {
             .zip(b.iter())
             .fold(0u8, |acc, (x, y)| acc | (x ^ y))
             == 0
+    }
+
+    /// A root key of `bytes`, for tests.
+    #[cfg(all(test, feature = "content"))]
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> RootKey {
+        RootKey(Zeroizing::new(bytes))
+    }
+
+    /// A root key received from the auth process.
+    #[cfg(all(feature = "split-auth", feature = "content"))]
+    pub(crate) fn from_secret(bytes: Zeroizing<[u8; 32]>) -> RootKey {
+        RootKey(bytes)
+    }
+
+    /// The key's bytes, to send to the application process.
+    #[cfg(all(feature = "content", any(test, feature = "split-auth")))]
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// A root of its own for one realm (or other part) named by `label`.

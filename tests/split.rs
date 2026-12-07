@@ -11,8 +11,9 @@ use std::{
 };
 
 use nex_db::{
-    ApiKeyCheck, AuthMode, Change, Database, Entity, Error, Health, Keys, PasswordCheck, Purpose,
-    RealmPolicy, RestorePoint, RevokeReason, Role, SessionSpec, SignIn, Standing, Validation,
+    ApiKeyCheck, AuthMode, Change, DEFAULT_SITE, Database, Entity, Error, Health, Keys,
+    PasswordCheck, Purpose, RealmPolicy, RestorePoint, RevokeReason, Role, SessionSpec, SignIn,
+    Standing, Validation, Value,
 };
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -1124,6 +1125,93 @@ fn test_rekey_while_split() {
     }
 }
 
+/// True when a file under `dir` (or `dir` itself) holds `needle`. Lock
+/// files hold nothing and an open database keeps them from being read.
+fn holds(dir: &Path, needle: &[u8]) -> bool {
+    if dir.is_file() {
+        if dir.file_name().is_some_and(|name| name == "LOCK") {
+            return false;
+        }
+        return std::fs::read(dir)
+            .unwrap()
+            .windows(needle.len())
+            .any(|w| w == needle);
+    }
+    std::fs::read_dir(dir)
+        .unwrap()
+        .any(|entry| holds(&entry.unwrap().path(), needle))
+}
+
+/// A page body no other test writes, so a scan finds only this one.
+const BODY: &str = "a body only the split content test stores, 9d1e44";
+
+fn page(db: &Database, path: &str, n: usize) {
+    let rid = db
+        .content()
+        .create(
+            Entity::new("page")
+                .field("body", format!("{BODY} {n}"))
+                .path(path),
+        )
+        .unwrap();
+    let _ = db.content().publish(rid).unwrap();
+}
+
+fn body(db: &Database, path: &str) -> Option<String> {
+    let route = db.content().resolve(DEFAULT_SITE, path).unwrap()?;
+    db.content()
+        .get(route.entity())
+        .unwrap()?
+        .field("body")
+        .and_then(Value::as_text)
+        .map(str::to_owned)
+}
+
+/// The auth process hands the application process the content keys:
+/// content is sealed with split auth as embedded, goes on while sealed, and
+/// a re-key seals it again; the directory opens in either mode.
+fn test_content_is_sealed_while_split() {
+    let t = TempDir::new("content");
+    let dir = t.at("db");
+    std::fs::create_dir_all(t.at("keys")).unwrap();
+    let key = |name: &str| Keys::file(t.at("keys").join(name));
+    let open = |name: &str| {
+        Database::builder(&dir)
+            .auth(AuthMode::separate_process())
+            .keys(key(name))
+            .open()
+    };
+    let db = open("a").unwrap();
+    for n in 0..20 {
+        page(&db, &format!("/page-{n}"), n);
+    }
+    db.encrypt_content().unwrap();
+    assert!(!holds(&dir, BODY.as_bytes()));
+    db.seal().unwrap();
+    page(&db, "/sealed", 20);
+    db.unseal().unwrap();
+    db.rekey(key("b")).unwrap();
+    page(&db, "/after", 21);
+    db.encrypt_content().unwrap();
+    assert_eq!(body(&db, "/page-7").unwrap(), format!("{BODY} 7"));
+    drop(db);
+    assert!(!holds(&dir, BODY.as_bytes()));
+    // Paths are store keys and stay readable: the scan reads the files.
+    assert!(holds(&dir, b"/page-7"));
+    assert!(open("a").is_err());
+    let db = open("b").unwrap();
+    assert_eq!(body(&db, "/sealed").unwrap(), format!("{BODY} 20"));
+    page(&db, "/split-again", 22);
+    drop(db);
+    let db = Database::builder(&dir).keys(key("b")).open().unwrap();
+    let status = db.key_status().unwrap();
+    assert_eq!((status.generation(), status.finishing()), (1, false));
+    assert!(!status.content_sealing());
+    for (path, n) in [("/page-19", 19), ("/after", 21), ("/split-again", 22)] {
+        assert_eq!(body(&db, path).unwrap(), format!("{BODY} {n}"));
+    }
+}
+
 const TESTS: &[Test] = &[
     (
         "sign_up_across_engines_reopens_in_either_mode",
@@ -1192,6 +1280,10 @@ const TESTS: &[Test] = &[
         test_the_auth_process_holds_the_listing_budget,
     ),
     ("rekey_while_split", test_rekey_while_split),
+    (
+        "content_is_sealed_while_split",
+        test_content_is_sealed_while_split,
+    ),
 ];
 
 fn main() {

@@ -642,7 +642,7 @@ impl RootKey {
     }
 
     /// The key's bytes, to send to the application process.
-    #[cfg(all(feature = "split-auth", feature = "content"))]
+    #[cfg(all(feature = "content", any(test, feature = "split-auth")))]
     pub(crate) fn secret(&self) -> &[u8; 32] {
         &self.0
     }

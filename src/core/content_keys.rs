@@ -61,6 +61,12 @@ impl ContentRoot {
         }
     }
 
+    /// The content root key itself, for tests.
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) fn root_key(&self) -> &RootKey {
+        &self.key
+    }
+
     /// The same keys after the previous generation's left the key ring.
     #[cfg(feature = "auth")]
     pub(crate) fn without_retiring(&self) -> ContentRoot {

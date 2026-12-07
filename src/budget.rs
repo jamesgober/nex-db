@@ -13,13 +13,17 @@
 //! budget holds however many collections there are (above the 256 KiB floor
 //! per write buffer: 32 stores at the smallest budget take 8 MiB).
 //!
+//! The stores' block indexes are read through the block cache in parts
+//! (lsm-db's `cache_index`), so they are in the budget too; only each run's
+//! top level stays in memory, about a 64th of the index
+//! (`Memory::store_index_bytes`).
+//!
 //! Not in the budget, each bounded on its own: the snapshot overlay, the
 //! change feed, sessions, the auth engine's data-key cache, and a
-//! compaction's transient buffers. Two parts grow with the data instead:
-//! the stores' block indexes and bloom filters (about 16 bytes per entity,
-//! `Memory::store_index_bytes`) and the search index (with searchable
-//! fields). An auth engine in another process (`split-auth`) keeps lsm-db's
-//! defaults there.
+//! compaction's transient buffers. Two parts grow with the data: the runs'
+//! top levels (about 0.25 bytes per entity) and the search index (with
+//! searchable fields). An auth engine in another process (`split-auth`)
+//! keeps lsm-db's defaults there.
 
 use lsm_db::{BlockCache, LsmConfig};
 
@@ -100,6 +104,7 @@ impl Budget {
     pub(crate) fn store_config(&self, shares: Shares) -> LsmConfig {
         LsmConfig::new()
             .block_cache(&self.cache)
+            .cache_index(true)
             .memtable_capacity(shares.write_buffer)
     }
 }

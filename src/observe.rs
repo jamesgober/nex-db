@@ -245,12 +245,12 @@ impl Memory {
         self.store_cache_bytes
     }
 
-    /// The heap the stores' runs' block indexes and bloom filters hold
-    /// (with those of runs retired but still being read): one index entry
-    /// per 4 KiB block on disk and about 10 bits of filter per key. It is
-    /// outside the memory budget and grows with the data: about 16 bytes
-    /// per entity, measured at 1,000,000 and 10,000,000 published pages
-    /// with a path.
+    /// The heap the stores' runs' indexes hold outside the block cache
+    /// (with those of runs retired but still being read). Since 0.9.12 a
+    /// run's block index is read through the block cache in parts of 64
+    /// entries, inside the memory budget; this counts the top levels that
+    /// stay in memory, one entry per part, about a 64th of the index: about
+    /// 2.4 MiB at 10,000,000 published pages with a path (154 MiB before).
     #[must_use]
     pub const fn store_index_bytes(&self) -> usize {
         self.store_index_bytes

@@ -1027,6 +1027,7 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
             w.u8(13);
             w.u64(*oldest);
         }
+        Error::Sealed => w.u8(14),
     }
 }
 
@@ -1073,6 +1074,7 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
             Error::storage(what, source)
         }
         9 => Error::SnapshotTooOld,
+        14 => Error::Sealed,
         10 => Error::Restricted { what: text(r)? },
         11 => Error::FeedBehind { oldest: r.u64()? },
         12 => Error::ReadOnlyReplica,

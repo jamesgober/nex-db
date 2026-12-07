@@ -351,6 +351,11 @@ pub enum SecurityEvent {
     /// A decoy token was presented ([`AuthTx::plant_decoy`](crate::AuthTx::plant_decoy)):
     /// someone is using a token that was only ever planted for attackers.
     DecoyPresented,
+    /// The database was sealed ([`Database::seal`](crate::Database::seal)):
+    /// its auth keys are out of memory and auth calls are refused.
+    Sealed,
+    /// The database was unsealed ([`Database::unseal`](crate::Database::unseal)).
+    Unsealed,
 }
 
 /// Receives commits, errors, and security events. Every method has an

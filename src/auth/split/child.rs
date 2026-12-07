@@ -13,7 +13,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -53,7 +56,12 @@ const MAX_TXS: usize = 65_536;
 /// The engines the auth process hosts.
 struct Host {
     dir: PathBuf,
-    root: RootKey,
+    /// `None` while the database is sealed.
+    root: RwLock<Option<RootKey>>,
+    /// Where the root key comes from, to fetch it again at an unseal.
+    keys: Keys,
+    /// True from the start of a seal to the end of an unseal.
+    sealed: AtomicBool,
     max_sessions: usize,
     auth: AuthEngine,
     realms: [OnceLock<AuthEngine>; MAX_REALMS],
@@ -79,16 +87,21 @@ impl Host {
         fs::create_dir(&auth_dir)?;
         let lock = crate::auth::lock_auth(&auth_dir)?;
         let root = keys::root_key(&keys, &auth_dir, new_database)?;
+        // Sealed: the key is checked above, then dropped.
+        let sealed = crate::auth::is_sealed(&auth_dir);
+        let root = (!sealed).then_some(root);
         let auth = AuthEngine::open(
             &auth_dir.join("accounts"),
-            &root,
+            root.as_ref(),
             DEFAULT_REALM.id,
             max_sessions,
             lsm_db::LsmConfig::default(),
         )?;
         Ok(Host {
             dir,
-            root,
+            root: RwLock::new(root),
+            keys,
+            sealed: AtomicBool::new(sealed),
             max_sessions,
             auth,
             realms: [const { OnceLock::new() }; MAX_REALMS],
@@ -119,11 +132,19 @@ impl Host {
         fs::create_dir(&dir)?;
         let dir = dir.join(collection.to_string());
         fs::create_dir(&dir)?;
-        let mut label = b"nex-db 2026 realm root ".to_vec();
-        label.extend_from_slice(&collection.to_be_bytes());
+        // Sealed, the realm opens without its keys, as every other did.
+        let root = if self.sealed.load(Ordering::Acquire) {
+            None
+        } else {
+            let root = self.root.read().unwrap_or_else(PoisonError::into_inner);
+            Some(realm_root(
+                root.as_ref().ok_or(Error::KeyUnavailable)?,
+                collection,
+            ))
+        };
         let engine = AuthEngine::open(
             &dir.join("accounts"),
-            &self.root.sub(&label),
+            root.as_ref(),
             collection,
             self.max_sessions,
             lsm_db::LsmConfig::default(),
@@ -140,6 +161,97 @@ impl Host {
         slot.set(engine)
             .map_err(|_| Error::invalid("collections", "hosted twice"))
     }
+}
+
+impl Host {
+    /// Every realm, the default first.
+    fn each(&self, f: &mut dyn FnMut(&AuthEngine) -> Result<()>) -> Result<()> {
+        for engine in
+            std::iter::once(&self.auth).chain(self.realms.iter().filter_map(OnceLock::get))
+        {
+            f(engine)?;
+        }
+        Ok(())
+    }
+
+    /// Start a seal: new realms open sealed and auth commits are refused;
+    /// then wait for the auth commits under way.
+    fn seal_begin(&self) -> Result<()> {
+        {
+            let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+            self.sealed.store(true, Ordering::Release);
+            self.each(&mut |engine| {
+                engine.seal_begin_flag();
+                Ok(())
+            })?;
+        }
+        self.each(&mut |engine| {
+            engine.wait_idle();
+            Ok(())
+        })
+    }
+
+    /// Finish a seal, after its checkpoint: the sealed mark, then every key
+    /// dropped.
+    fn seal_finish(&self) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::auth::mark_sealed(&self.dir.join("auth"))?;
+        self.each(&mut |engine| {
+            engine.seal_finish();
+            Ok(())
+        })?;
+        drop(
+            self.root
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        Ok(())
+    }
+
+    /// Unseal (the root key fetched again), or undo a seal that failed
+    /// before its keys were dropped (the root key still held).
+    fn unseal(&self) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        let auth_dir = self.dir.join("auth");
+        let held = self
+            .root
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let was_held = held.is_some();
+        let root = match held {
+            Some(root) => root,
+            None => keys::root_key(&self.keys, &auth_dir, false)?,
+        };
+        let done = self
+            .each(&mut |engine| {
+                if engine.collection() == DEFAULT_REALM.id {
+                    engine.unseal(&root)
+                } else {
+                    engine.unseal(&realm_root(&root, engine.collection()))
+                }
+            })
+            .and_then(|()| crate::auth::clear_sealed(&auth_dir));
+        // A failed unseal keeps no key it fetched; a failed undo keeps the
+        // one it held.
+        if done.is_ok() || was_held {
+            *self.root.write().unwrap_or_else(PoisonError::into_inner) = Some(root);
+        }
+        done?;
+        self.sealed.store(false, Ordering::Release);
+        self.each(&mut |engine| {
+            engine.resume();
+            Ok(())
+        })
+    }
+}
+
+/// The root key of named realm `collection`, from the database's.
+fn realm_root(root: &RootKey, collection: u32) -> RootKey {
+    let mut label = b"nex-db 2026 realm root ".to_vec();
+    label.extend_from_slice(&collection.to_be_bytes());
+    root.sub(&label)
 }
 
 /// A password hash held for the application.
@@ -234,8 +346,16 @@ impl<'h> State<'h> {
             _ => {}
         }
         let collection = r.u32()?;
-        if op == op::HOST {
-            return self.host.host(collection, r.bytes32()?);
+        match op {
+            op::HOST => return self.host.host(collection, r.bytes32()?),
+            op::SEALED => {
+                wire::put_bool(w, self.host.sealed.load(Ordering::Acquire));
+                return Ok(());
+            }
+            op::SEAL_BEGIN => return self.host.seal_begin(),
+            op::SEAL_FINISH => return self.host.seal_finish(),
+            op::UNSEAL => return self.host.unseal(),
+            _ => {}
         }
         let engine = self.host.engine(collection)?;
         match op {
@@ -285,7 +405,7 @@ impl<'h> State<'h> {
                 }
             }
             op::VALIDATE => {
-                let (validation, decoy) = engine.validate_checked(get_str(r)?);
+                let (validation, decoy) = engine.validate_checked(get_str(r)?)?;
                 wire::put_checked_validation(w, &validation, decoy)?;
             }
             op::CHECK => {
@@ -314,7 +434,7 @@ impl<'h> State<'h> {
                 wire::put_opt_account(w, engine.account_named(get_str(r)?)?);
             }
             op::SESSIONS => {
-                wire::put_session_infos(w, &engine.session_list(wire::get_account(r)?))?;
+                wire::put_session_infos(w, &engine.session_list(wire::get_account(r)?)?)?;
             }
             op::API_KEY_CHECK => wire::put_key_check(w, &engine.api_key_check(get_str(r)?)?)?,
             op::API_KEYS => {

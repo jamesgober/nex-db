@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.12" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.13" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.12", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.13", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -593,6 +593,44 @@ none left out. Events carry ids, kinds, and times only. Each export carries
 the chain's link before and after its range, so exports of consecutive
 ranges join (`continues`). Not with split auth in 0.8.
 
+### Sealed mode (0.9.13)
+
+An operator who suspects an intrusion seals the database: every auth key
+leaves memory, and every auth call is refused with `Error::Sealed` until the
+operator unseals it. Content calls go on.
+
+| Call | Since | Grade |
+|---|---|---|
+| `db.seal() -> Result<()>` | 0.9.13 | defence |
+| `db.unseal() -> Result<()>` | 0.9.13 | defence |
+| `db.is_sealed() -> bool` | 0.9.13 | defence |
+
+A seal refuses new auth commits, waits for the ones under way, checkpoints,
+writes the file `auth/sealed`, and drops every realm's keys, data keys, and
+audit chain, and the root key. The mark outlives the process: the database
+opens sealed (it still checks its root key) until it is unsealed. An unseal
+fetches the root key again from its source (`Builder::keys`), checks it,
+loads every realm's keys and sessions, removes the mark, and serves auth
+calls again; sessions issued before the seal are valid again until they
+expire. Both raise a security event (`Sealed`, `Unsealed`) and both are
+idempotent. While sealed, `define_realm` is refused, commits that touch only
+content go through, checkpoints still truncate the log, and a primary still
+ships to its replicas. With split auth the auth process does the same, and
+the application process still never loads the key.
+
+A seal from inside a commit's closure is refused with `Error::Invalid` (it
+would wait for itself); a replica refuses it with `Error::ReadOnlyReplica`.
+
+What it does not do: code already running in the process can call
+`unseal` itself when the key source is still there to read, so the key
+source needs its own protection (a key file the operator takes offline, an
+environment the process no longer has). Sessions stay in memory while
+sealed (they hold no secret), and so do the account record versions kept
+for running snapshots, which are sealed values. The cost: a session check
+reads the keys under a read lock of its thread's own stripe (32 stripes per
+realm, each on its own cache line), about 18 ns more per check on one
+thread and within the machine's spread on eight.
+
 ### Transactions
 
 Inside `db.commit`, `tx.auth()` stages:
@@ -1065,7 +1103,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
 | `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
-| `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only | 0.4 | P2 |
+| `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code to NEX-1014 is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
 
 Security events (repeated failures, a lock-out, a revoked session presented
 again) always reach the observer, with ids and kinds only, never an
@@ -1075,7 +1113,7 @@ identifier no account has), `LockedOut { account }`, `SignInBlocked`,
 `RevokedSessionPresented`, `CanaryRequested` (a canary path was resolved; the
 path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
-redeemed). Observers run on the calling thread, so they hand
+redeemed), and since 0.9.13 `Sealed` and `Unsealed`. Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 
@@ -1192,7 +1230,7 @@ ever contains a token, password, hash, or key.
 | `Storage { what, source }` | NEX-1008 | 0.1 | the operating system refused, or a write could not be made durable | check the disk; restart |
 | `SnapshotTooOld` | NEX-1009 | 0.3 | a `db.read` outlived its age limit, or was ended early to keep snapshot memory under its cap | read again |
 | `Restricted { what }` | NEX-1010 | 0.4 | a reference rule refuses a delete | remove the references first |
-| `AuthHalted` | NEX-1011 | planned, with sealed mode | the auth engine refuses every call after a security event | an operator resumes it |
+| `Sealed` | NEX-1011 | 0.9.13 | the database is sealed: auth calls are refused (content calls go on) | an operator unseals it (`db.unseal()`) |
 | `FeedBehind { oldest }` | NEX-1012 | 0.4 | a change feed was asked for changes older than it keeps | drop what was built from the feed; start again from `db.position()` |
 | `ReadOnlyReplica` | NEX-1013 | 0.8 | a write was asked of a read replica | send it to the primary |
 | `ReplicaBehind { oldest }` | NEX-1014 | 0.8 | the primary no longer holds the commits a replica needs | seed the replica again from a new backup |

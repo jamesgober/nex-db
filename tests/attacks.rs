@@ -1,5 +1,6 @@
 //! Attacks that must fail: what a stolen disk, a timing probe, a guessing
-//! attacker, or an application bug can get out of the database.
+//! attacker, an application bug, or an intruder in the process can get out
+//! of the database.
 //!
 //! Each test states the attack and what stops it. Other attacks are tested
 //! where the defence lives: tampered log and checkpoint bytes (`recovery`),
@@ -11,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nex_db::{Database, Keys, SessionSpec, SignIn, Validation};
+use nex_db::{Database, Entity, Error, Keys, SessionSpec, SignIn, Validation};
 
 struct TempDir(PathBuf);
 
@@ -452,5 +453,64 @@ fn test_no_session_for_an_account_that_may_not_sign_in() {
             reason: "no such account",
             ..
         })
+    ));
+}
+
+/// An intruder running code in the process, after the operator sealed the
+/// database and took the key file away: the keys are out of memory, so the
+/// intruder can neither check nor issue a token, nor read an account; an
+/// unseal fails without the key, and so does a restart. Content still
+/// serves. Stops it: the seal drops every auth key and refuses every auth
+/// call; the key is fetched again only from its source.
+#[test]
+fn test_an_intruder_after_a_seal_gets_no_auth_key_back() {
+    let dir = TempDir::new("sealed");
+    let key_dir = TempDir::new("sealed-key");
+    std::fs::create_dir_all(&key_dir.0).unwrap();
+    let key = key_dir.0.join("root.key");
+    let offline = key_dir.0.join("offline.key");
+    let open = || Database::builder(&dir.0).keys(Keys::file(&key)).open();
+    let db = open().unwrap();
+    let account = db
+        .auth()
+        .sign_up("ann@example.com", "a long password")
+        .unwrap();
+    let token = db
+        .auth()
+        .issue_session(account, SessionSpec::web())
+        .unwrap();
+    let page = db.content().create(Entity::new("page").path("/a")).unwrap();
+
+    // The operator seals and takes the key offline.
+    db.seal().unwrap();
+    std::fs::rename(&key, &offline).unwrap();
+
+    // The intruder, with the database handle.
+    assert!(matches!(db.auth().validate(&token), Err(Error::Sealed)));
+    assert!(matches!(
+        db.auth().issue_session(account, SessionSpec::web()),
+        Err(Error::Sealed)
+    ));
+    assert!(matches!(db.auth().account(account), Err(Error::Sealed)));
+    assert!(matches!(
+        db.auth()
+            .sign_in("ann@example.com", "a long password", SessionSpec::web()),
+        Err(Error::Sealed)
+    ));
+    assert!(matches!(db.unseal(), Err(Error::KeyUnavailable)));
+    assert!(db.is_sealed());
+    assert!(db.content().draft(page).unwrap().is_some());
+    // A restart does not help: the database does not open without its key.
+    drop(db);
+    assert!(open().is_err());
+
+    // The operator brings the key back and unseals.
+    std::fs::rename(&offline, &key).unwrap();
+    let db = open().unwrap();
+    assert!(db.is_sealed());
+    db.unseal().unwrap();
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
     ));
 }

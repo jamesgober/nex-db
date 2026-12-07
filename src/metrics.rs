@@ -24,19 +24,21 @@ const ERRORS: &str = "nex_db_errors_total";
 const SECURITY: &str = "nex_db_security_events_total";
 
 /// Every error code, in the order of [`Error::code`]'s numbers.
-const CODES: [&str; 12] = [
+const CODES: [&str; 14] = [
     "NEX-1001", "NEX-1002", "NEX-1003", "NEX-1004", "NEX-1005", "NEX-1006", "NEX-1007", "NEX-1008",
-    "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012",
+    "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012", "NEX-1013", "NEX-1014",
 ];
 
 /// Security event kinds, as labels.
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 8] = [
     "sign_in_failed",
     "locked_out",
     "sign_in_blocked",
     "revoked_session_presented",
     "canary_requested",
     "decoy_presented",
+    "sealed",
+    "unsealed",
 ];
 
 /// Reports a database's commits, errors, and security events into a
@@ -119,6 +121,8 @@ impl Observer for Recorder {
             SecurityEvent::RevokedSessionPresented => 3,
             SecurityEvent::CanaryRequested => 4,
             SecurityEvent::DecoyPresented => 5,
+            SecurityEvent::Sealed => 6,
+            SecurityEvent::Unsealed => 7,
         };
         if let Some(counter) = self.security.get(kind) {
             counter.inc();
@@ -151,5 +155,33 @@ mod tests {
         let locked = LabelSet::from([("kind", "locked_out")]);
         assert_eq!(registry.counter_with(SECURITY, &locked).get(), 1);
         assert_eq!(registry.timer(COMMIT_TIME).count(), 1);
+    }
+
+    #[test]
+    fn test_recorder_counts_every_error_code_and_event_kind() {
+        let registry = Registry::new();
+        let recorder = Recorder::new(&registry);
+        for err in [
+            Error::Sealed,
+            Error::ReadOnlyReplica,
+            Error::ReplicaBehind { oldest: 2 },
+        ] {
+            recorder.on_error(&err);
+            let code = LabelSet::from([("code", err.code())]);
+            assert_eq!(
+                registry.counter_with(ERRORS, &code).get(),
+                1,
+                "{}",
+                err.code()
+            );
+        }
+        for (event, kind) in [
+            (SecurityEvent::Sealed, "sealed"),
+            (SecurityEvent::Unsealed, "unsealed"),
+        ] {
+            recorder.on_security_event(&event);
+            let kind = LabelSet::from([("kind", kind)]);
+            assert_eq!(registry.counter_with(SECURITY, &kind).get(), 1);
+        }
     }
 }

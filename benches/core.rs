@@ -9,6 +9,7 @@ use std::{
     hint::black_box,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use criterion::{BatchSize, Criterion, criterion_group};
@@ -115,6 +116,7 @@ fn auth(c: &mut Criterion) {
         b.iter(|| db.auth().validate(black_box(token.as_str())).unwrap());
     });
     group.finish();
+    validate_threads(c, db, account);
     validate_many(c);
     c.bench_function("auth/issue_durable", |b| {
         b.iter(|| {
@@ -144,6 +146,37 @@ fn auth(c: &mut Criterion) {
         });
     });
     group.finish();
+}
+
+/// `auth/validate_threads_8`: session checks from 8 threads at once, each
+/// on a token of its own, as a busy server makes them. The time is per
+/// check on each thread (each thread makes as many checks as an iteration
+/// counts), so it rises above `validate_hit/1` with contention.
+fn validate_threads(c: &mut Criterion, db: &Database, account: nex_db::AccountId) {
+    const THREADS: usize = 8;
+    let tokens: Vec<_> = (0..THREADS)
+        .map(|_| {
+            db.auth()
+                .issue_session(account, SessionSpec::web())
+                .unwrap()
+        })
+        .collect();
+    let _ = c.bench_function("auth/validate_threads_8", |b| {
+        b.iter_custom(|iters| {
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                for token in &tokens {
+                    let _ = s.spawn(move || {
+                        for _ in 0..iters {
+                            let _ =
+                                black_box(db.auth().validate(black_box(token.as_str())).unwrap());
+                        }
+                    });
+                }
+            });
+            started.elapsed()
+        });
+    });
 }
 
 /// `auth/validate_hit` over a table of one and ten million sessions, each

@@ -258,6 +258,8 @@ fn run_child(dir: &Path, step: &str, envs: &[(&str, String)]) -> Ended {
 /// Open `dir` and check every acknowledgement in `acks`.
 fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
     let db = Database::open(dir).map_err(|e| format!("open: {e}"))?;
+    // A crash during a seal or an unseal may leave the database sealed.
+    db.unseal().map_err(|e| format!("unseal: {e}"))?;
     for ack in acks {
         let found = match ack {
             Ack::Realm(name) => db.auth_realm(name).is_ok(),
@@ -356,6 +358,11 @@ mod sweep {
         space(&db, "wiki");
         page_in(&db, "wiki", "/w0");
         session_in(&db, "users", "u1@example.com");
+        // A seal, content while sealed, and an unseal.
+        db.seal().unwrap();
+        page_in(&db, "wiki", "/w1");
+        db.unseal().unwrap();
+        session_in(&db, "ops", "o1@example.com");
     }
 
     /// The child: stop at crash point `NEX_CRASH_AT` (counted from 1), or

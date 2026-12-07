@@ -33,8 +33,8 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -427,6 +427,34 @@ pub(crate) fn lock_auth(auth_dir: &Path) -> Result<fs::DirLock> {
     }
 }
 
+/// The file whose presence in the auth directory means the database is
+/// sealed: it opens with no auth key until an operator unseals it.
+const SEALED_FILE: &str = "sealed";
+
+/// True when the database whose auth directory is `auth_dir` is sealed.
+pub(crate) fn is_sealed(auth_dir: &Path) -> bool {
+    auth_dir.join(SEALED_FILE).exists()
+}
+
+/// Mark the database sealed, durably: the file, then its name.
+pub(crate) fn mark_sealed(auth_dir: &Path) -> Result<()> {
+    fs::write_atomic(
+        &auth_dir.join(SEALED_FILE),
+        b"sealed
+",
+    )
+}
+
+/// Remove the sealed mark, durably.
+pub(crate) fn clear_sealed(auth_dir: &Path) -> Result<()> {
+    match std::fs::remove_file(auth_dir.join(SEALED_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::storage("removing the sealed mark", e)),
+    }
+    fs::sync_names(auth_dir)
+}
+
 fn check_password(password: &str) -> Result<()> {
     if password.is_empty() || password.len() > MAX_PASSWORD {
         return Err(Error::invalid("password", "must be 1 to 1024 bytes"));
@@ -434,13 +462,10 @@ fn check_password(password: &str) -> Result<()> {
     Ok(())
 }
 
-/// The auth engine.
-pub(crate) struct AuthEngine {
-    collection: u32,
-    /// The account store's directory.
-    dir: PathBuf,
-    /// The session checkpoint file.
-    sessions_file: PathBuf,
+/// What only the root key opens: the realm's keys, its accounts' data keys,
+/// and its audit chain. Dropped whole when the database is sealed, and every
+/// key is wiped when the last holder lets go.
+struct Unsealed {
     token_key: Zeroizing<[u8; 32]>,
     /// Digests single-use tokens, apart from sessions: one is never the
     /// other.
@@ -461,6 +486,139 @@ pub(crate) struct AuthEngine {
     file_key: Zeroizing<[u8; 32]>,
     /// Each account's data key.
     keys: datakeys::DataKeys,
+    /// The realm's audit chain.
+    audit: AuditChain,
+    /// The seed of the realm's key for signed audit exports.
+    #[cfg(feature = "audit-export")]
+    audit_sign: Zeroizing<[u8; 32]>,
+}
+
+/// A session's listed id, from its digest.
+fn session_id_of(unsealed: &Unsealed, digest: &[u8; 32]) -> SessionId {
+    let full = mac::blake3_keyed(&unsealed.session_id_key, digest);
+    let mut id = [0; 16];
+    id.copy_from_slice(&full[..16]);
+    SessionId(id)
+}
+
+/// Stripes of a realm's key slot. A thread reads its own stripe, so session
+/// checks on many threads write no shared cache line; a seal or an unseal
+/// writes every stripe.
+const KEY_STRIPES: usize = 32;
+
+/// The stripe each new thread takes next.
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's stripe.
+    static STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % KEY_STRIPES;
+}
+
+/// One stripe, on a cache line of its own.
+#[derive(Default)]
+#[repr(align(128))]
+struct KeyStripe(RwLock<Option<Arc<Unsealed>>>);
+
+/// A realm's keys, `None` while sealed, held in every stripe.
+struct KeySlot {
+    stripes: Box<[KeyStripe]>,
+}
+
+impl KeySlot {
+    fn new() -> KeySlot {
+        KeySlot {
+            stripes: (0..KEY_STRIPES).map(|_| KeyStripe::default()).collect(),
+        }
+    }
+
+    fn mine(&self) -> &RwLock<Option<Arc<Unsealed>>> {
+        &self.stripes[STRIPE.with(|s| *s)].0
+    }
+
+    /// A reference to the keys, for a call that holds them a while.
+    fn get(&self) -> Option<Arc<Unsealed>> {
+        self.mine()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `f` of the keys under this thread's stripe's read lock.
+    fn with<T>(&self, f: impl FnOnce(&Unsealed) -> T) -> Option<T> {
+        self.mine()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            .map(f)
+    }
+
+    /// Put `keys` in every stripe. Once `None` is in every stripe, the old
+    /// keys are dropped when the last call holding them ends.
+    fn set(&self, keys: Option<Arc<Unsealed>>) {
+        for stripe in self.stripes.iter() {
+            let old = std::mem::replace(
+                &mut *stripe.0.write().unwrap_or_else(PoisonError::into_inner),
+                keys.clone(),
+            );
+            drop(old);
+        }
+    }
+}
+
+/// A count of the transactions with an auth part on a realm, and a wait for
+/// none. A seal sets the realm's `sealing` flag first and then waits: a
+/// transaction that entered before sees the flag when it commits and is
+/// refused, or commits before the wait ends.
+#[derive(Default)]
+struct InFlight {
+    count: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl InFlight {
+    fn enter(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    }
+
+    fn leave(&self) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    fn wait_idle(&self) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count > 0 {
+            count = self
+                .idle
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The auth engine.
+pub(crate) struct AuthEngine {
+    collection: u32,
+    /// The account store's directory.
+    dir: PathBuf,
+    /// The session checkpoint file.
+    sessions_file: PathBuf,
+    /// Every key of the realm, its data keys, and its audit chain: `None`
+    /// while the database is sealed. A call holds them as an `Arc` for its
+    /// length, or (the digests on hot paths) borrows them under its
+    /// stripe's read lock; a seal waits only for those borrows.
+    unsealed: KeySlot,
+    /// Set from the start of a seal to the end of an unseal: auth commits
+    /// are refused.
+    sealing: AtomicBool,
+    /// Transactions with an auth part on this realm: a seal waits for them.
+    in_flight: InFlight,
+    /// Whether the session checkpoint was read into the tables: not yet,
+    /// when the database opened sealed.
+    loaded: AtomicBool,
     accounts: Lsm,
     /// Highest seq whose account changes the account store holds.
     applied: AtomicU64,
@@ -472,11 +630,6 @@ pub(crate) struct AuthEngine {
     writing: Mutex<()>,
     sessions: SessionTable,
     epochs: EpochTable,
-    /// The realm's audit chain.
-    audit: AuditChain,
-    /// The seed of the realm's key for signed audit exports.
-    #[cfg(feature = "audit-export")]
-    audit_sign: Zeroizing<[u8; 32]>,
     /// Account record versions kept for running snapshots.
     versions: Versions,
     /// Failed sign-ins and second-factor checks, by [`Throttled`] key: an
@@ -508,10 +661,13 @@ impl fmt::Debug for AuthEngine {
 }
 
 impl AuthEngine {
-    /// Open the engine's store in `dir`, configured by `store`.
+    /// Open the engine's store in `dir`, configured by `store`. With no
+    /// `root` the database is sealed: the engine opens without a key, its
+    /// session checkpoint unread, and refuses every call until
+    /// [`unseal`](Self::unseal).
     pub(crate) fn open(
         dir: &Path,
-        root: &RootKey,
+        root: Option<&RootKey>,
         collection: u32,
         max_sessions: usize,
         store: lsm_db::LsmConfig,
@@ -519,14 +675,6 @@ impl AuthEngine {
         let accounts = Lsm::open_with(dir, store)?;
         let auth_dir = dir.parent().unwrap_or(dir).to_path_buf();
         let sessions_file = auth_dir.join(SESSIONS_FILE);
-        let file_key = root.derive(FILE_KEY_LABEL);
-        let checkpoint = read_checkpoint(&sessions_file, &file_key)?;
-        let keys = datakeys::DataKeys::open(&auth_dir.join(KEYS_FILE), file_key.clone())?;
-        let audit = AuditChain::open(
-            &auth_dir,
-            root.derive(AUDIT_KEY_LABEL),
-            checkpoint.as_ref().map(|c| c.tail),
-        )?;
         let applied = match accounts.get(META_APPLIED)? {
             Some(bytes) => {
                 let bytes: [u8; 8] = bytes
@@ -546,26 +694,21 @@ impl AuthEngine {
             collection,
             dir: dir.to_path_buf(),
             sessions_file,
-            token_key: root.derive(TOKEN_KEY_LABEL),
-            single_use_key: root.derive(SINGLE_USE_KEY_LABEL),
-            session_id_key: root.derive(SESSION_ID_KEY_LABEL),
-            api_key_key: root.derive(API_KEY_LABEL),
-            recovery_key: root.derive(RECOVERY_LABEL),
-            passkey_key: root.derive(PASSKEY_LABEL),
-            identifier_key: root.derive(IDENTIFIER_KEY_LABEL),
-            seal_key: root.derive(SEAL_KEY_LABEL),
-            file_key,
-            keys,
+            unsealed: KeySlot::new(),
+            sealing: AtomicBool::new(root.is_none()),
+            in_flight: InFlight::default(),
+            loaded: AtomicBool::new(false),
             accounts,
             applied: AtomicU64::new(applied),
             accounts_durable: AtomicU64::new(applied),
-            sessions_through: AtomicU64::new(0),
+            // Sealed, the session checkpoint is unread; it holds everything
+            // through the store's mark, since a seal checkpoints first and
+            // nothing changes a session while sealed. Unsealed, the
+            // checkpoint sets it.
+            sessions_through: AtomicU64::new(if root.is_none() { applied } else { 0 }),
             writing: Mutex::new(()),
             sessions: SessionTable::new(max_sessions, now_ms()),
             epochs: EpochTable::new(),
-            audit,
-            #[cfg(feature = "audit-export")]
-            audit_sign: root.derive(AUDIT_SIGN_LABEL),
             versions: Versions::new(),
             failures: Mutex::new(HashMap::new()),
             conflicts: ConflictTable::new(),
@@ -576,33 +719,75 @@ impl AuthEngine {
             realm: RwLock::new(realm::RealmPolicy::new()),
             dummy: OnceLock::new(),
         };
+        if let Some(root) = root {
+            engine.unsealed.set(Some(engine.load(root)?));
+        }
+        Ok(engine)
+    }
+
+    /// Derive the realm's keys from `root` and open what they guard: the
+    /// session checkpoint (restored into the tables the first time), the
+    /// data keys, and the audit chain at the checkpoint's tail.
+    fn load(&self, root: &RootKey) -> Result<Arc<Unsealed>> {
+        let auth_dir = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
+        let file_key = root.derive(FILE_KEY_LABEL);
+        let checkpoint = read_checkpoint(&self.sessions_file, &file_key)?;
+        let keys = datakeys::DataKeys::open(&auth_dir.join(KEYS_FILE), file_key.clone())?;
+        let audit = AuditChain::open(
+            &auth_dir,
+            root.derive(AUDIT_KEY_LABEL),
+            checkpoint.as_ref().map(|c| c.tail),
+        )?;
+        let unsealed = Arc::new(Unsealed {
+            token_key: root.derive(TOKEN_KEY_LABEL),
+            single_use_key: root.derive(SINGLE_USE_KEY_LABEL),
+            session_id_key: root.derive(SESSION_ID_KEY_LABEL),
+            api_key_key: root.derive(API_KEY_LABEL),
+            recovery_key: root.derive(RECOVERY_LABEL),
+            passkey_key: root.derive(PASSKEY_LABEL),
+            identifier_key: root.derive(IDENTIFIER_KEY_LABEL),
+            seal_key: root.derive(SEAL_KEY_LABEL),
+            file_key,
+            keys,
+            audit,
+            #[cfg(feature = "audit-export")]
+            audit_sign: root.derive(AUDIT_SIGN_LABEL),
+        });
+        if self.loaded.swap(true, Ordering::AcqRel) {
+            return Ok(unsealed);
+        }
         if let Some(checkpoint) = checkpoint {
             for (account, epoch) in checkpoint.epochs {
-                engine.epochs.raise(account, epoch);
+                self.epochs.raise(account, epoch);
             }
             for (digest, slot, time) in checkpoint.slots {
                 let (slot, epoch) = match slot {
                     Slot::Live(session) => (
                         Slot::Live(Session {
-                            id: engine.session_id(&digest),
+                            id: session_id_of(&unsealed, &digest),
                             ..session
                         }),
-                        engine.epochs.get(session.account),
+                        self.epochs.get(session.account),
                     ),
                     other => (other, 0),
                 };
-                engine
-                    .sessions
+                self.sessions
                     .restore(digest, slot, time, epoch)
                     .map_err(|_| table_full())?;
             }
-            engine
-                .sessions_through
-                .store(checkpoint.through, Ordering::Release);
-            let mut failures = engine
-                .failures
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            if self.sealing.load(Ordering::Acquire) {
+                // Unsealing an engine opened sealed: it starts at the
+                // store's mark, which the checkpoint (written by the seal)
+                // may be below. Nothing changes a session while sealed, so
+                // the checkpoint holds every session change through it.
+                let _ = self
+                    .sessions_through
+                    .fetch_max(checkpoint.through, Ordering::AcqRel);
+            } else {
+                self.sessions_through
+                    .store(checkpoint.through, Ordering::Release);
+            }
+            let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
             for (key, until) in checkpoint.lockouts {
                 let _ = failures.insert(
                     key,
@@ -614,7 +799,63 @@ impl AuthEngine {
                 );
             }
         }
-        Ok(engine)
+        Ok(unsealed)
+    }
+
+    /// The realm's keys, or [`Error::Sealed`] while the database is sealed.
+    fn unsealed(&self) -> Result<Arc<Unsealed>> {
+        self.unsealed.get().ok_or(Error::Sealed)
+    }
+
+    /// `f` of the realm's keys, without taking a reference to them: for the
+    /// hot paths. `f` must not call back into the engine.
+    fn with_keys<T>(&self, f: impl FnOnce(&Unsealed) -> T) -> Result<T> {
+        self.unsealed.with(f).ok_or(Error::Sealed)
+    }
+
+    /// Start a seal: refuse auth commits from now on.
+    pub(crate) fn seal_begin_flag(&self) {
+        self.sealing.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait for the transactions with an auth part that are under way, after
+    /// [`seal_begin_flag`](Self::seal_begin_flag). Must not be called from
+    /// inside one of them.
+    pub(crate) fn wait_idle(&self) {
+        self.in_flight.wait_idle();
+    }
+
+    /// Serve auth commits again, when the realm holds its keys: after an
+    /// unseal, or a seal that failed before the keys were dropped.
+    pub(crate) fn resume(&self) {
+        if !self.sealed() {
+            self.sealing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Finish a seal, after a checkpoint: drop the realm's keys, data keys,
+    /// and audit chain. A call already holding them ends with them; every
+    /// later one is refused.
+    pub(crate) fn seal_finish(&self) {
+        self.unsealed.set(None);
+    }
+
+    /// True while the realm holds no keys.
+    pub(crate) fn sealed(&self) -> bool {
+        self.unsealed.with(|_| ()).is_none()
+    }
+
+    /// Take the realm's keys from `root` again; auth commits wait for
+    /// [`resume`](Self::resume). The session checkpoint is written at once
+    /// at the store's mark, before the database's sealed mark is removed:
+    /// the log may have been truncated past the checkpoint's own mark while
+    /// sealed.
+    pub(crate) fn unseal(&self, root: &RootKey) -> Result<()> {
+        if self.sealed() {
+            self.unsealed.set(Some(self.load(root)?));
+            self.save_sessions(self.sessions_through.load(Ordering::Acquire))?;
+        }
+        Ok(())
     }
 
     /// Write the session checkpoint through `through`: the audit chain's
@@ -627,7 +868,8 @@ impl AuthEngine {
         let slots = self.sessions.snapshot();
         let mut plain =
             Zeroizing::new(Vec::with_capacity(8 + epochs.len() * 20 + slots.len() * 70));
-        let tail = self.audit.sync()?;
+        let unsealed = self.unsealed()?;
+        let tail = unsealed.audit.sync()?;
         let mut w = Writer::new(&mut plain);
         tail.encode(&mut w);
         w.u32(u32::try_from(epochs.len()).map_err(|_| Error::invalid("epochs", "too many"))?);
@@ -670,7 +912,7 @@ impl AuthEngine {
             w.bytes(key);
             w.u64(*until);
         }
-        let sealed = seal_value(&self.file_key, &sessions_aad(through), &plain)?;
+        let sealed = seal_value(&unsealed.file_key, &sessions_aad(through), &plain)?;
         let mut file = Vec::with_capacity(14 + sealed.len());
         let mut w = Writer::new(&mut file);
         w.u16(SESSIONS_FORMAT);
@@ -686,16 +928,13 @@ impl AuthEngine {
         Arc::clone(&self.policy.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn session_id(&self, digest: &[u8; 32]) -> SessionId {
-        let full = mac::blake3_keyed(&self.session_id_key, digest);
-        let mut id = [0; 16];
-        id.copy_from_slice(&full[..16]);
-        SessionId(id)
+    fn session_id(&self, digest: &[u8; 32]) -> Result<SessionId> {
+        self.with_keys(|keys| session_id_of(keys, digest))
     }
 
     #[cfg(feature = "passkey")]
-    fn passkey_digest(&self, credential_id: &[u8]) -> [u8; 32] {
-        mac::blake3_keyed(&self.passkey_key, credential_id)
+    fn passkey_digest(&self, credential_id: &[u8]) -> Result<[u8; 32]> {
+        self.with_keys(|keys| mac::blake3_keyed(&keys.passkey_key, credential_id))
     }
 
     /// The passkey with credential digest `digest`, if one is stored.
@@ -704,7 +943,7 @@ impl AuthEngine {
         let key = passkey_key(self.collection, digest);
         match self.accounts.get(&key)? {
             Some(value) => Ok(Some(passkey::PasskeyRecord::decode(&open_value(
-                &self.file_key,
+                &self.unsealed()?.file_key,
                 &key,
                 &value,
             )?)?)),
@@ -752,11 +991,11 @@ impl AuthEngine {
         Ok(self.totp_record(account)?.is_some_and(|r| r.confirmed))
     }
 
-    fn recovery_digest(&self, account: AccountId, symbols: &[u8]) -> [u8; 32] {
+    fn recovery_digest(&self, account: AccountId, symbols: &[u8]) -> Result<[u8; 32]> {
         let mut input = Zeroizing::new(Vec::with_capacity(16 + symbols.len()));
         input.extend_from_slice(account.as_bytes());
         input.extend_from_slice(symbols);
-        mac::blake3_keyed(&self.recovery_key, &input)
+        self.with_keys(|keys| mac::blake3_keyed(&keys.recovery_key, &input))
     }
 
     /// The digests of `account`'s unused recovery codes.
@@ -771,19 +1010,19 @@ impl AuthEngine {
         }
     }
 
-    fn api_key_digest(&self, random: &[u8; 32]) -> [u8; 32] {
-        mac::blake3_keyed(&self.api_key_key, random)
+    fn api_key_digest(&self, random: &[u8; 32]) -> Result<[u8; 32]> {
+        self.with_keys(|keys| mac::blake3_keyed(&keys.api_key_key, random))
     }
 
     /// An API key's id: from its digest, and no way back.
-    fn api_key_id(&self, digest: &[u8; 32]) -> keys::ApiKeyId {
+    fn api_key_id(&self, digest: &[u8; 32]) -> Result<keys::ApiKeyId> {
         let mut input = [0; 34];
         input[..32].copy_from_slice(digest);
         input[32..].copy_from_slice(b"id");
-        let full = mac::blake3_keyed(&self.api_key_key, &input);
+        let full = self.with_keys(|keys| mac::blake3_keyed(&keys.api_key_key, &input))?;
         let mut id = [0; 16];
         id.copy_from_slice(&full[..16]);
-        keys::ApiKeyId(id)
+        Ok(keys::ApiKeyId(id))
     }
 
     /// The record of the API key with `digest`.
@@ -791,7 +1030,7 @@ impl AuthEngine {
         let key = api_key_key(self.collection, digest);
         match self.accounts.get(&key)? {
             Some(value) => Ok(Some(keys::KeyRecord::decode(&open_value(
-                &self.file_key,
+                &self.unsealed()?.file_key,
                 &key,
                 &value,
             )?)?)),
@@ -810,16 +1049,16 @@ impl AuthEngine {
         }
     }
 
-    fn single_use_digest(&self, random: &[u8; 32]) -> [u8; 32] {
-        mac::blake3_keyed(&self.single_use_key, random)
+    fn single_use_digest(&self, random: &[u8; 32]) -> Result<[u8; 32]> {
+        self.with_keys(|keys| mac::blake3_keyed(&keys.single_use_key, random))
     }
 
-    fn token_digest(&self, random: &[u8; 32]) -> [u8; 32] {
-        mac::blake3_keyed(&self.token_key, random)
+    fn token_digest(&self, random: &[u8; 32]) -> Result<[u8; 32]> {
+        self.with_keys(|keys| mac::blake3_keyed(&keys.token_key, random))
     }
 
-    fn identifier_digest(&self, normalized: &str) -> [u8; 32] {
-        mac::blake3_keyed(&self.identifier_key, normalized.as_bytes())
+    fn identifier_digest(&self, normalized: &str) -> Result<[u8; 32]> {
+        self.with_keys(|keys| mac::blake3_keyed(&keys.identifier_key, normalized.as_bytes()))
     }
 
     fn account_exists(&self, account: AccountId) -> Result<bool> {
@@ -898,8 +1137,9 @@ impl AuthEngine {
         // API keys have no index by account: every key record is read, which
         // an erasure, a rare call, can afford.
         let start = store_key(self.collection, b'k', b"");
+        let unsealed = self.unsealed()?;
         for (key, value) in self.accounts.scan_prefix(&start)? {
-            let record = keys::KeyRecord::decode(&open_value(&self.file_key, &key, &value)?)?;
+            let record = keys::KeyRecord::decode(&open_value(&unsealed.file_key, &key, &value)?)?;
             if record.account == account {
                 batch.delete(api_key_id_key(self.collection, &record.id));
                 batch.delete(key);
@@ -913,16 +1153,17 @@ impl AuthEngine {
     /// Destroy the keys made before `before_ms` for accounts whose
     /// creating commit never landed and whose creating work is over.
     fn drop_orphan_keys(&self, before_ms: u64) -> Result<()> {
-        for account in self.keys.settle(before_ms) {
+        let unsealed = self.unsealed()?;
+        for account in unsealed.keys.settle(before_ms) {
             if !self.account_exists(account)? {
-                self.keys.destroy(account)?;
+                unsealed.keys.destroy(account)?;
             }
         }
         Ok(())
     }
 
     fn seal_private(&self, account: AccountId, store_key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        let key = self.keys.get_or_make(account, now_ms())?;
+        let key = self.unsealed()?.keys.get_or_make(account, now_ms())?;
         seal_with(&key, DATA_KEY_ID, store_key, plain)
     }
 
@@ -935,9 +1176,10 @@ impl AuthEngine {
         store_key: &[u8],
         value: &[u8],
     ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let unsealed = self.unsealed()?;
         match key_id(value)? {
-            FILE_KEY_ID => open_with(&self.file_key, FILE_KEY_ID, store_key, value).map(Some),
-            _ => match self.keys.get(account)? {
+            FILE_KEY_ID => open_with(&unsealed.file_key, FILE_KEY_ID, store_key, value).map(Some),
+            _ => match unsealed.keys.get(account)? {
                 Some(key) => open_with(&key, DATA_KEY_ID, store_key, value).map(Some),
                 None => Ok(None),
             },
@@ -1013,7 +1255,12 @@ impl AuthEngine {
                     // 0.3 and 0.4 logs: the record is under the file key.
                     None => {
                         let key = account_key(self.collection, *a);
-                        AccountRecord::decode(&open_value(&self.file_key, &key, value)?)?.created_ms
+                        AccountRecord::decode(&open_value(
+                            &self.unsealed()?.file_key,
+                            &key,
+                            value,
+                        )?)?
+                        .created_ms
                     }
                 };
                 (created, "account.created", account(*a))
@@ -1132,7 +1379,9 @@ impl AuthEngine {
                 account(*a),
             ),
         };
-        self.audit.append(seq, n, at_ms, action, &target)
+        self.unsealed()?
+            .audit
+            .append(seq, n, at_ms, action, &target)
     }
 
     /// What the change feed reports for `op`: ids and kinds only. Called
@@ -1274,17 +1523,17 @@ impl AuthEngine {
 
     /// Check a session token: the validation, and whether the token is a
     /// decoy (answered `Unknown`, as any token never issued).
-    fn validate_checked(&self, token: &str) -> (Validation, bool) {
+    fn validate_checked(&self, token: &str) -> Result<(Validation, bool)> {
         let Some(random) = token::parse(token) else {
-            return (Validation::Malformed, false);
+            return Ok((Validation::Malformed, false));
         };
-        let digest = self.token_digest(&random);
+        let digest = self.token_digest(&random)?;
         let now = now_ms();
         // No epoch lookup: signing an account out everywhere turns its
         // sessions into tombstones when the commit applies.
         let validation = match self.sessions.get_seen(&digest) {
             None => Validation::Unknown,
-            Some((Slot::Decoy, ..)) => return (Validation::Unknown, true),
+            Some((Slot::Decoy, ..)) => return Ok((Validation::Unknown, true)),
             Some((Slot::Revoked(reason), ..)) => Validation::Revoked { reason },
             Some((Slot::Live(session), seen, _)) if !in_time(&session, seen, now) => {
                 Validation::Expired
@@ -1294,10 +1543,13 @@ impl AuthEngine {
                 Validation::Valid(session)
             }
         };
-        (validation, false)
+        Ok((validation, false))
     }
 
     fn hash_password(&self, password: &str) -> Result<HashedPassword> {
+        if self.sealed() {
+            return Err(Error::Sealed);
+        }
         check_password(password)?;
         let _slot = self.hashing_slot()?;
         let phc = kdf::argon2_hash(password.as_bytes())
@@ -1311,7 +1563,8 @@ impl AuthEngine {
         check_password(password)?;
         let digest = normalize_identifier(identifier)
             .ok()
-            .map(|normalized| self.identifier_digest(&normalized));
+            .map(|normalized| self.identifier_digest(&normalized))
+            .transpose()?;
         let found = match &digest {
             Some(digest) => match self.account_for(digest)? {
                 Some(account) => self.load_account(account)?.map(|record| (account, record)),
@@ -1325,7 +1578,7 @@ impl AuthEngine {
             (Some((account, _)), _) => *account.as_bytes(),
             (None, Some(digest)) => throttle_key(digest),
             (None, None) => throttle_key(&mac::blake3_keyed(
-                &self.identifier_key,
+                &self.unsealed()?.identifier_key,
                 identifier.as_bytes(),
             )),
         };
@@ -1397,20 +1650,21 @@ impl AuthEngine {
     /// The account `identifier` names, if any.
     fn account_named(&self, identifier: &str) -> Result<Option<AccountId>> {
         match normalize_identifier(identifier) {
-            Ok(normalized) => self.account_for(&self.identifier_digest(&normalized)),
+            Ok(normalized) => self.account_for(&self.identifier_digest(&normalized)?),
             Err(_) => Ok(None),
         }
     }
 
     /// The live sessions of `account`, newest first.
-    fn session_list(&self, account: AccountId) -> Vec<types::SessionInfo> {
+    fn session_list(&self, account: AccountId) -> Result<Vec<types::SessionInfo>> {
         let epoch = self.epochs.get(account);
+        let unsealed = self.unsealed()?;
         let mut out: Vec<types::SessionInfo> = self
             .sessions
             .sessions_of(account, epoch, now_ms())
             .into_iter()
             .map(|(digest, session, seen)| types::SessionInfo {
-                id: self.session_id(&digest),
+                id: session_id_of(&unsealed, &digest),
                 created_ms: session.created_ms,
                 expires_ms: session.expires_ms,
                 last_used_ms: seen.max(session.created_ms),
@@ -1418,7 +1672,7 @@ impl AuthEngine {
             })
             .collect();
         out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
-        out
+        Ok(out)
     }
 
     /// Check an API key's text.
@@ -1426,7 +1680,7 @@ impl AuthEngine {
         let Some(random) = token::parse(text) else {
             return Ok(keys::ApiKeyCheck::Malformed);
         };
-        Ok(match self.api_key_record(&self.api_key_digest(&random))? {
+        Ok(match self.api_key_record(&self.api_key_digest(&random)?)? {
             Some(record) => record.check(now_ms()),
             None => keys::ApiKeyCheck::Unknown,
         })
@@ -1440,8 +1694,9 @@ impl AuthEngine {
     fn api_key_list(&self, account: AccountId) -> Result<Vec<keys::ApiKeyInfo>> {
         let start = store_key(self.collection, b'k', b"");
         let mut out = Vec::new();
+        let unsealed = self.unsealed()?;
         for (key, value) in self.accounts.scan_prefix(&start)? {
-            let record = keys::KeyRecord::decode(&open_value(&self.file_key, &key, &value)?)?;
+            let record = keys::KeyRecord::decode(&open_value(&unsealed.file_key, &key, &value)?)?;
             if record.account == account {
                 out.push(record.info());
             }
@@ -1517,6 +1772,15 @@ impl AuthSlot {
         self.get().collection()
     }
 
+    /// The engine, when it runs in this process.
+    pub(crate) fn local(&self) -> Option<&AuthEngine> {
+        match self {
+            AuthSlot::Local(engine) => Some(engine),
+            #[cfg(feature = "split-auth")]
+            AuthSlot::Remote(_) => None,
+        }
+    }
+
     /// Take `definition` (as the catalog holds it) as the realm's policy.
     pub(crate) fn adopt(&self, definition: &[u8]) -> Result<()> {
         match self {
@@ -1539,7 +1803,7 @@ impl AuthRef<'_> {
     /// The validation, and whether the token was a decoy.
     fn validate(self, token: &str) -> Result<(Validation, bool)> {
         match self {
-            AuthRef::Local(engine) => Ok(engine.validate_checked(token)),
+            AuthRef::Local(engine) => engine.validate_checked(token),
             #[cfg(feature = "split-auth")]
             AuthRef::Remote(remote) => remote.validate(token),
         }
@@ -1615,7 +1879,7 @@ impl AuthRef<'_> {
 
     fn sessions(self, account: AccountId) -> Result<Vec<types::SessionInfo>> {
         match self {
-            AuthRef::Local(engine) => Ok(engine.session_list(account)),
+            AuthRef::Local(engine) => engine.session_list(account),
             #[cfg(feature = "split-auth")]
             AuthRef::Remote(remote) => remote.sessions(account),
         }
@@ -1969,11 +2233,19 @@ impl Engine for AuthEngine {
         if section.collection != self.collection {
             return Err(Error::corrupt("an auth section header", seq));
         }
+        let unsealed = match self.unsealed() {
+            Ok(unsealed) => unsealed,
+            // Sealed: the engine's files hold every commit at or below its
+            // mark (a seal checkpoints first), so replay skips them unread.
+            // A section above it cannot have been committed while sealed.
+            Err(_) if seq <= self.durable_through() => return Ok(()),
+            Err(err) => return Err(err),
+        };
         let plain;
         let body = match (section.format, section.flags) {
             (FORMAT_PLAIN, 0) => section.body,
             (FORMAT, SEALED) => {
-                plain = open(&self.seal_key, seq, section)?;
+                plain = open(&unsealed.seal_key, seq, section)?;
                 unpad(&plain, seq)?
             }
             _ => return Err(Error::corrupt("an auth section header", seq)),
@@ -2106,7 +2378,7 @@ impl Engine for AuthEngine {
             // The records are gone from the store; now the key every other
             // copy of them needs. A replay destroys nothing twice.
             for account in erased {
-                self.keys.destroy(account)?;
+                unsealed.keys.destroy(account)?;
                 let _ = self
                     .failures
                     .lock()
@@ -2140,7 +2412,7 @@ impl Engine for AuthEngine {
                 Op::IssueSession { digest, session } => {
                     let epoch = self.epochs.get(session.account);
                     let session = Session {
-                        id: self.session_id(&digest),
+                        id: self.session_id(&digest)?,
                         ..session
                     };
                     self.sessions
@@ -2199,6 +2471,13 @@ impl Engine for AuthEngine {
         self.accounts.flush()?;
         fs::sync_names(&self.dir)?;
         let _ = self.accounts_durable.fetch_max(mark, Ordering::AcqRel);
+        if self.sealed() {
+            // No session changed since the seal's checkpoint, and none
+            // changes while sealed: that checkpoint holds every session
+            // change through `mark`. The log can then be truncated.
+            let _ = self.sessions_through.fetch_max(mark, Ordering::AcqRel);
+            return Ok(self.durable_through());
+        }
         crash_point!();
         self.drop_orphan_keys(now_ms().saturating_sub(ORPHAN_KEY_MS))?;
         crash_point!();
@@ -2355,14 +2634,20 @@ pub(crate) struct AuthStaged<'e> {
 
 impl Drop for AuthStaged<'_> {
     fn drop(&mut self) {
-        for account in &self.accounts {
-            self.engine.keys.release(*account);
+        // Accounts are held only after their key was made, and a seal waits
+        // for this work to end, so the keys are still there.
+        if let Ok(unsealed) = self.engine.unsealed() {
+            for account in &self.accounts {
+                unsealed.keys.release(*account);
+            }
         }
+        self.engine.in_flight.leave();
     }
 }
 
 impl<'e> AuthStaged<'e> {
     pub(crate) fn new(engine: &'e AuthEngine) -> Self {
+        engine.in_flight.enter();
         AuthStaged {
             engine,
             ops: Vec::new(),
@@ -2472,7 +2757,18 @@ impl Staged for AuthStaged<'_> {
         let mut plain = Zeroizing::new(Vec::with_capacity(PAD_BUCKET));
         plain.extend_from_slice(&[0; 4]);
         write_ops(&self.ops, &mut plain)?;
-        seal(&engine.seal_key, seq, engine.collection, &mut plain, out)
+        // A seal started since this work began: refused, and the seal,
+        // waiting for this work to end, then finds no commit of it.
+        if engine.sealing.load(Ordering::Acquire) {
+            return Err(Error::Sealed);
+        }
+        seal(
+            &engine.unsealed()?.seal_key,
+            seq,
+            engine.collection,
+            &mut plain,
+            out,
+        )
     }
 }
 
@@ -3730,7 +4026,7 @@ impl LocalTx<'_, '_> {
     fn create_account(&mut self, identifier: &str, password: &HashedPassword) -> Result<AccountId> {
         let engine = self.staged.engine;
         let normalized = normalize_identifier(identifier)?;
-        let digest = engine.identifier_digest(&normalized);
+        let digest = engine.identifier_digest(&normalized)?;
         if self.staged.identifiers.contains(&digest) || {
             self.staged.note(identifier_key(engine.collection, &digest));
             engine.account_for(&digest)
@@ -3744,7 +4040,7 @@ impl LocalTx<'_, '_> {
         if self.staged.accounts.insert(account) {
             // Its data key, made below, outlives any checkpoint until this
             // work is dropped (applied or not).
-            engine.keys.hold(account);
+            engine.unsealed()?.keys.hold(account);
         }
         self.staged
             .writes
@@ -3903,7 +4199,7 @@ impl LocalTx<'_, '_> {
         let Some(random) = token::parse(token.as_ref()) else {
             return Ok(None);
         };
-        let digest = engine.single_use_digest(&random);
+        let digest = engine.single_use_digest(&random)?;
         // Two redeems of one token conflict on its key: only one lands.
         self.staged.writes.push(session_key(&digest));
         let account = match self
@@ -3939,7 +4235,7 @@ impl LocalTx<'_, '_> {
             });
         }
         let (token, random) = Token::generate()?;
-        let digest = engine.token_digest(&random);
+        let digest = engine.token_digest(&random)?;
         let _ = self.staged.issued.insert(digest);
         self.staged.writes.push(session_key(&digest));
         self.staged.ops.push(StagedOp::PlantDecoy {
@@ -3957,10 +4253,10 @@ impl LocalTx<'_, '_> {
     fn stage_digest(
         &mut self,
         mut session: Session,
-        digest_of: impl FnOnce(&[u8; 32]) -> [u8; 32],
+        digest_of: impl FnOnce(&[u8; 32]) -> Result<[u8; 32]>,
     ) -> Result<Token> {
         let (token, random) = Token::generate()?;
-        let digest = digest_of(&random);
+        let digest = digest_of(&random)?;
         session.epoch = self.epoch(session.account);
         self.make_room(&session);
         let _ = self.staged.issued.insert(digest);
@@ -4078,6 +4374,7 @@ impl LocalTx<'_, '_> {
         // not validate is never renewed.
         let session = token::parse(token.as_ref())
             .map(|random| engine.token_digest(&random))
+            .transpose()?
             .and_then(|digest| {
                 self.staged.note(session_key(&digest));
                 match engine.sessions.get_seen(&digest) {
@@ -4182,7 +4479,7 @@ impl LocalTx<'_, '_> {
         let body = match (section.format, section.flags) {
             (FORMAT_PLAIN, 0) => section.body,
             (FORMAT, SEALED) => {
-                plain = open(&engine.seal_key, seq, section)?;
+                plain = open(&engine.unsealed()?.seal_key, seq, section)?;
                 unpad(&plain, seq)?
             }
             _ => return Err(Error::corrupt("an auth section header", seq)),
@@ -4332,7 +4629,7 @@ impl LocalTx<'_, '_> {
     fn add_identifier(&mut self, account: AccountId, identifier: &str) -> Result<()> {
         let engine = self.staged.engine;
         let normalized = normalize_identifier(identifier)?;
-        let digest = engine.identifier_digest(&normalized);
+        let digest = engine.identifier_digest(&normalized)?;
         let taken = self.staged.identifiers.contains(&digest)
             || (!self.staged.removed.contains(&digest) && {
                 self.staged.note(identifier_key(engine.collection, &digest));
@@ -4367,7 +4664,7 @@ impl LocalTx<'_, '_> {
         let Ok(normalized) = normalize_identifier(identifier) else {
             return Ok(false);
         };
-        let digest = engine.identifier_digest(&normalized);
+        let digest = engine.identifier_digest(&normalized)?;
         let Some(record) = self.record(account)? else {
             return Err(Error::invalid("account", "no such account"));
         };
@@ -4583,7 +4880,8 @@ impl LocalTx<'_, '_> {
         payload: [u8; 4],
     ) -> Option<AccountId> {
         let engine = self.staged.engine;
-        let digest = engine.single_use_digest(challenge);
+        // Sealed, no challenge redeems; the commit is refused anyway.
+        let digest = engine.single_use_digest(challenge).ok()?;
         self.staged.note(session_key(&digest));
         let account = match engine.sessions.get(&digest) {
             Some(Slot::Live(session))
@@ -4629,7 +4927,7 @@ impl LocalTx<'_, '_> {
         {
             return Err(bad("challenge unknown, used, or expired"));
         }
-        let digest = engine.passkey_digest(credential_id);
+        let digest = engine.passkey_digest(credential_id)?;
         self.staged.note(passkey_conflict(&digest));
         if engine.passkey_record(&digest)?.is_some() {
             return Err(Error::AlreadyExists { what: "passkey" });
@@ -4676,7 +4974,7 @@ impl LocalTx<'_, '_> {
     ) -> Result<()> {
         let engine = self.staged.engine;
         let value = seal_value(
-            &engine.file_key,
+            &engine.unsealed()?.file_key,
             &passkey_key(engine.collection, &digest),
             &record.encode(),
         )?;
@@ -4713,7 +5011,7 @@ impl LocalTx<'_, '_> {
         {
             return Ok(None);
         }
-        let digest = engine.passkey_digest(assertion.credential_id);
+        let digest = engine.passkey_digest(assertion.credential_id)?;
         self.staged.note(passkey_conflict(&digest));
         let Some(mut record) = engine.passkey_record(&digest)? else {
             return Ok(None);
@@ -4764,7 +5062,7 @@ impl LocalTx<'_, '_> {
         let Some(random) = token::parse(challenge) else {
             return Ok(None);
         };
-        let digest = engine.single_use_digest(&random);
+        let digest = engine.single_use_digest(&random)?;
         self.staged.note(session_key(&digest));
         let account = match engine.sessions.get(&digest) {
             Some(Slot::Live(session))
@@ -4797,7 +5095,7 @@ impl LocalTx<'_, '_> {
         let mut digests = Vec::with_capacity(recovery::COUNT);
         for _ in 0..recovery::COUNT {
             let (text, symbols) = recovery::generate()?;
-            digests.push(engine.recovery_digest(account, &symbols[..]));
+            digests.push(engine.recovery_digest(account, &symbols[..])?);
             codes.push(text);
         }
         self.stage_recovery(account, &digests, false)?;
@@ -4809,7 +5107,7 @@ impl LocalTx<'_, '_> {
         let Some(symbols) = recovery::normalize(code) else {
             return Ok(false);
         };
-        let digest = engine.recovery_digest(account, &symbols[..]);
+        let digest = engine.recovery_digest(account, &symbols[..])?;
         // Two uses at once conflict on the account's codes: one lands.
         self.staged.note(recovery_conflict(&account));
         let mut digests = match self.staged.ops.iter().rev().find_map(|op| match op {
@@ -4884,8 +5182,8 @@ impl LocalTx<'_, '_> {
             None => 0,
         };
         let (token, random) = Token::generate()?;
-        let digest = engine.api_key_digest(&random);
-        let id = engine.api_key_id(&digest);
+        let digest = engine.api_key_digest(&random)?;
+        let id = engine.api_key_id(&digest)?;
         let record = keys::KeyRecord {
             account,
             id,
@@ -4918,7 +5216,7 @@ impl LocalTx<'_, '_> {
     fn stage_key(&mut self, digest: [u8; 32], record: &keys::KeyRecord) -> Result<()> {
         let engine = self.staged.engine;
         let value = seal_value(
-            &engine.file_key,
+            &engine.unsealed()?.file_key,
             &api_key_key(engine.collection, &digest),
             &record.encode()?,
         )?;
@@ -4937,12 +5235,13 @@ impl LocalTx<'_, '_> {
     fn revoke_session(&mut self, account: AccountId, id: types::SessionId) -> Result<bool> {
         let engine = self.staged.engine;
         let epoch = self.epoch(account);
+        let unsealed = engine.unsealed()?;
         let found = engine
             .sessions
             .sessions_of(account, epoch, now_ms())
             .into_iter()
             .map(|(digest, ..)| digest)
-            .find(|digest| engine.session_id(digest) == id);
+            .find(|digest| session_id_of(&unsealed, digest) == id);
         let Some(digest) = found else {
             return Ok(false);
         };
@@ -4961,7 +5260,7 @@ impl LocalTx<'_, '_> {
         let Some(random) = token::parse(token.as_ref()) else {
             return Ok(false);
         };
-        let digest = engine.token_digest(&random);
+        let digest = engine.token_digest(&random)?;
         // A decoy is no session: it answers as a token never issued would,
         // and stays planted (only `retire_decoy` removes it).
         let live = matches!(
@@ -4988,7 +5287,7 @@ impl LocalTx<'_, '_> {
         let Some(random) = token::parse(token) else {
             return Ok(false);
         };
-        let digest = engine.token_digest(&random);
+        let digest = engine.token_digest(&random)?;
         self.staged.note(session_key(&digest));
         if !matches!(engine.sessions.get(&digest), Some(Slot::Decoy)) {
             return Ok(false);
@@ -5080,7 +5379,7 @@ impl Auth<'_> {
     #[cfg_attr(docsrs, doc(cfg(feature = "audit-export")))]
     pub fn audit_public_key(&self) -> Result<[u8; 32]> {
         match self.engine() {
-            AuthRef::Local(engine) => export::public_key(&engine.audit_sign),
+            AuthRef::Local(engine) => export::public_key(&engine.unsealed()?.audit_sign),
             #[cfg(feature = "split-auth")]
             AuthRef::Remote(_) => Err(Error::invalid(
                 "audit export",
@@ -5975,7 +6274,8 @@ impl AuthEngine {
         ids: (std::ops::Bound<&u64>, std::ops::Bound<&u64>),
     ) -> Result<export::AuditExport> {
         use std::ops::Bound;
-        let chain = self.audit.verified()?;
+        let unsealed = self.unsealed()?;
+        let chain = unsealed.audit.verified()?;
         let len = chain.len() as u64;
         let first = match ids.0 {
             Bound::Included(&id) => id,
@@ -5989,7 +6289,7 @@ impl AuthEngine {
             Bound::Unbounded => len,
         }
         .clamp(first, len);
-        export::export(self.collection, &chain, first, end, &self.audit_sign)
+        export::export(self.collection, &chain, first, end, &unsealed.audit_sign)
     }
 }
 
@@ -6279,7 +6579,7 @@ mod tests {
         let root = crate::core::keys::load_file(&path).unwrap();
         let engine = AuthEngine::open(
             &dir.join("accounts"),
-            &root,
+            Some(&root),
             1,
             1_000,
             lsm_db::LsmConfig::default(),
@@ -6319,7 +6619,7 @@ mod tests {
         let root = crate::core::keys::load_file(&path).unwrap();
         let engine = AuthEngine::open(
             &dir.join("accounts"),
-            &root,
+            Some(&root),
             1,
             1_000,
             lsm_db::LsmConfig::default(),
@@ -6337,13 +6637,27 @@ mod tests {
         // A checkpoint long after the key was made, the commit not applied.
         engine.drop_orphan_keys(u64::MAX).unwrap();
         assert!(
-            engine.keys.get(account).unwrap().is_some(),
+            engine
+                .unsealed()
+                .unwrap()
+                .keys
+                .get(account)
+                .unwrap()
+                .is_some(),
             "the key of an account being created was destroyed"
         );
         // The work ends without landing: the next checkpoint drops it.
         drop(staged);
         engine.drop_orphan_keys(u64::MAX).unwrap();
-        assert!(engine.keys.get(account).unwrap().is_none());
+        assert!(
+            engine
+                .unsealed()
+                .unwrap()
+                .keys
+                .get(account)
+                .unwrap()
+                .is_none()
+        );
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6365,7 +6679,7 @@ mod tests {
         let root = crate::core::keys::load_file(&path).unwrap();
         let engine = AuthEngine::open(
             &dir.join("accounts"),
-            &root,
+            Some(&root),
             1,
             1_000,
             lsm_db::LsmConfig::default(),
@@ -6383,9 +6697,10 @@ mod tests {
         for op in &staged.ops {
             if let StagedOp::PutKey { digest, value, .. } = op {
                 found += 1;
-                assert_eq!(*digest, engine.api_key_digest(&random));
+                assert_eq!(*digest, engine.api_key_digest(&random).unwrap());
                 let store_key = api_key_key(engine.collection, digest);
-                let plain = open_value(&engine.file_key, &store_key, value).unwrap();
+                let plain =
+                    open_value(&engine.unsealed().unwrap().file_key, &store_key, value).unwrap();
                 for bytes in [&value[..], &plain[..], &digest[..]] {
                     assert!(!bytes.windows(32).any(|w| w == &random[..]));
                     assert!(
@@ -6415,7 +6730,7 @@ mod tests {
         let root = crate::core::keys::load_file(&path).unwrap();
         let engine = AuthEngine::open(
             &dir.join("accounts"),
-            &root,
+            Some(&root),
             1,
             1_000_000,
             lsm_db::LsmConfig::default(),
@@ -6540,14 +6855,14 @@ mod tests {
             // The bytes the log and the store hold: under the data key.
             let sealed = engine.accounts.get(&key).unwrap().unwrap();
             assert_eq!(key_id(&sealed).unwrap(), DATA_KEY_ID);
-            assert!(open_value(&engine.file_key, &key, &sealed).is_err());
+            assert!(open_value(&engine.unsealed().unwrap().file_key, &key, &sealed).is_err());
             assert!(engine.open_private(ann, &key, &sealed).unwrap().is_some());
             // Bound to its account: another account's key does not open it.
             let bo = db.auth().create_account("bo@example.com", &pw).unwrap();
             assert!(engine.open_private(bo, &key, &sealed).is_err());
             db.auth().erase_account(ann).unwrap();
             assert!(engine.open_private(ann, &key, &sealed).unwrap().is_none());
-            assert!(engine.keys.get(ann).unwrap().is_none());
+            assert!(engine.unsealed().unwrap().keys.get(ann).unwrap().is_none());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

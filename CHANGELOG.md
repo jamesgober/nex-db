@@ -6,6 +6,26 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.13] - 2026-12-07
+
+Sealed mode: an operator can take every auth key out of memory until they unseal the database.
+
+### Added
+
+- `Database::seal`, `Database::unseal`, and `Database::is_sealed`. A seal refuses new auth commits, waits for the ones under way, checkpoints, writes the file `auth/sealed`, and drops every realm's keys, data keys, and audit chain, and the root key. Every auth call then returns `Error::Sealed`; content calls and commits go on, checkpoints still truncate the log, and a primary still ships to its replicas. The mark outlives the process: the database opens sealed, after checking its root key, until it is unsealed. An unseal fetches the root key again from its source, checks it, loads every realm, writes each realm's session checkpoint, removes the mark, and serves auth calls again; sessions issued before the seal are valid again until they expire. Both are idempotent. With split auth the auth process seals and unseals, and the application process still never loads the key.
+- `Error::Sealed` (NEX-1011, the code `docs/API.md` had reserved for sealed mode as `AuthHalted`).
+- `SecurityEvent::Sealed` and `SecurityEvent::Unsealed`, counted by `metrics::Recorder` as the kinds `sealed` and `unsealed`.
+- `define_realm` is refused with `Error::Sealed` while sealed. A seal from inside a commit's closure, which would wait for itself, is refused with `Error::Invalid`. `hash_password` is refused while sealed.
+
+### Fixed
+
+- `metrics::Recorder` counted errors up to NEX-1012 only, so `ReadOnlyReplica` (NEX-1013) and `ReplicaBehind` (NEX-1014) were never counted. Every code is counted now.
+
+### Changed
+
+- A restored database that opens sealed applies its revocations again at the unseal, not at the open.
+- Each realm's keys sit in 32 stripes, each on its own cache line, so a session check reads them under its own thread's stripe lock and many threads write no shared line. Measured on Windows with `auth/validate_hit/1` and the new `auth/validate_threads_8`, 0.9.12 and 0.9.13 run in turns, six rounds each: one thread 194.8 to 236.4 ns (median 212.7; 184.1 to 222.2, median 194.1 in 0.9.12), eight threads at once 293.6 to 315.2 ns per check (median 302.6; 240.1 to 311.4, median 284.1). A first version with one lock and a shared reference count took 608 to 744 ns on eight threads.
+
 ## [0.9.12] - 2026-12-07
 
 The stores' block indexes are read through the block cache, so the memory budget bounds them. Requires wal-db 1.4.2.
@@ -497,7 +517,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.12...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.13...HEAD
+[0.9.13]: https://github.com/jamesgober/nex-db/compare/v0.9.12...v0.9.13
 [0.9.12]: https://github.com/jamesgober/nex-db/compare/v0.9.11...v0.9.12
 [0.9.11]: https://github.com/jamesgober/nex-db/compare/v0.9.10...v0.9.11
 [0.9.10]: https://github.com/jamesgober/nex-db/compare/v0.9.9...v0.9.10

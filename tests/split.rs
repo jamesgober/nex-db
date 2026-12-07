@@ -923,6 +923,90 @@ fn test_a_decoy_raises_its_event_in_the_application() {
 
 type Test = (&'static str, fn());
 
+fn test_seal_and_unseal_while_split() {
+    let t = TempDir::new("sealed");
+    let dir = t.at("db");
+    let (token, staff_token) = {
+        let db = split(&dir);
+        db.define_realm("staff", RealmPolicy::new()).unwrap();
+        let _ = sign_up(&db, "ann@example.com");
+        let staff = db.auth_realm("staff").unwrap();
+        let hash = staff.hash_password(PASSWORD).unwrap();
+        let _ = staff.create_account("ann@example.com", &hash).unwrap();
+        let staff_token = token_of(
+            staff
+                .sign_in("ann@example.com", PASSWORD, SessionSpec::web())
+                .unwrap(),
+        );
+        let token = token_of(sign_in(&db, "ann@example.com"));
+        let ann = db.auth().validate(&token).unwrap();
+        let Validation::Valid(ann) = ann else {
+            panic!("valid");
+        };
+        // A seal while an auth commit is under way waits for it; the
+        // commit is refused.
+        let staged = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let committer = s.spawn(|| {
+                db.commit(|tx| {
+                    let _ = tx.auth().revoke_all(ann.account())?;
+                    staged.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(200));
+                    Ok(())
+                })
+            });
+            while !staged.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            db.seal().unwrap();
+            assert!(matches!(committer.join().unwrap(), Err(Error::Sealed)));
+        });
+        assert!(db.is_sealed());
+        assert!(matches!(db.auth().validate(&token), Err(Error::Sealed)));
+        assert!(matches!(staff.validate(&staff_token), Err(Error::Sealed)));
+        assert!(matches!(
+            db.auth().hash_password(PASSWORD),
+            Err(Error::Sealed)
+        ));
+        assert!(matches!(
+            db.auth().sign_up("bo@example.com", PASSWORD),
+            Err(Error::Sealed)
+        ));
+        let _ = db.content().create(Entity::new("page").path("/a")).unwrap();
+        (token, staff_token)
+    };
+    // The auth process opens sealed, in either mode.
+    {
+        let db = embedded(&dir);
+        assert!(db.is_sealed());
+        assert!(matches!(db.auth().validate(&token), Err(Error::Sealed)));
+    }
+    let db = split(&dir);
+    assert!(db.is_sealed());
+    assert!(matches!(db.auth().validate(&token), Err(Error::Sealed)));
+    db.unseal().unwrap();
+    assert!(!db.is_sealed());
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(matches!(
+        db.auth_realm("staff")
+            .unwrap()
+            .validate(&staff_token)
+            .unwrap(),
+        Validation::Valid(_)
+    ));
+    let _ = sign_up(&db, "bo@example.com");
+    drop(db);
+    let db = embedded(&dir);
+    assert!(!db.is_sealed());
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+}
+
 const TESTS: &[Test] = &[
     (
         "sign_up_across_engines_reopens_in_either_mode",
@@ -981,6 +1065,10 @@ const TESTS: &[Test] = &[
     (
         "totp_and_passkey_challenges",
         test_totp_and_passkey_challenges,
+    ),
+    (
+        "seal_and_unseal_while_split",
+        test_seal_and_unseal_while_split,
     ),
 ];
 

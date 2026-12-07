@@ -45,6 +45,15 @@ pub(crate) mod op {
     /// No response.
     pub(crate) const RECLAIM: u16 = 6;
     pub(crate) const BACKUP: u16 = 7;
+    /// The seal's first step, in every realm: refuse auth commits, then
+    /// wait for those under way.
+    pub(crate) const SEAL_BEGIN: u16 = 25;
+    /// The seal's last step: the sealed mark, then every key dropped.
+    pub(crate) const SEAL_FINISH: u16 = 26;
+    /// Fetch the root key again and serve auth calls.
+    pub(crate) const UNSEAL: u16 = 27;
+    /// Whether the auth process opened sealed.
+    pub(crate) const SEALED: u16 = 28;
 
     pub(crate) const VALIDATE: u16 = 10;
     pub(crate) const HASH: u16 = 11;
@@ -139,6 +148,40 @@ impl Drop for HashHandle {
             });
         }
     }
+}
+
+/// One request about the whole auth process, sent as the default realm's.
+fn process_call<T>(
+    channel: &Channel,
+    op: u16,
+    read: impl FnOnce(&mut crate::core::codec::Reader<'_>) -> Result<T>,
+) -> Result<T> {
+    channel
+        .request(op, |w| {
+            w.u32(crate::core::catalog::DEFAULT_REALM.id);
+            Ok(())
+        })?
+        .decode(read)
+}
+
+/// True when the auth process opened its realms sealed.
+pub(crate) fn sealed(channel: &Channel) -> Result<bool> {
+    process_call(channel, op::SEALED, wire::get_bool)
+}
+
+/// Have the auth process start a seal.
+pub(crate) fn seal_begin(channel: &Channel) -> Result<()> {
+    process_call(channel, op::SEAL_BEGIN, |_| Ok(()))
+}
+
+/// Have the auth process finish a seal.
+pub(crate) fn seal_finish(channel: &Channel) -> Result<()> {
+    process_call(channel, op::SEAL_FINISH, |_| Ok(()))
+}
+
+/// Have the auth process unseal, or undo a seal that failed.
+pub(crate) fn unseal(channel: &Channel) -> Result<()> {
+    process_call(channel, op::UNSEAL, |_| Ok(()))
 }
 
 /// Start the auth process for the database in `dir` and open its default

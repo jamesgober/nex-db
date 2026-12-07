@@ -2,7 +2,7 @@
 
 > One milestone at a time, each ending with something that runs. Work only on the current milestone. Requirements (FR, NFR) are in [`PLAN.md`](./PLAN.md).
 
-**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.12 are released (GitHub pre-releases).**
+**Current milestone: the 0.8 exit run (two weeks in production from the 0.8.0 release), then 0.10.0 (beta). 0.1.0 to 0.9.13 are released (GitHub pre-releases).**
 
 ---
 
@@ -154,10 +154,12 @@ What a first production deploy on a shared host needs.
 - [x] 0.9.12: the stores' block indexes, the part that still grew with the data (about 16 bytes per entity), read in partitions of 64 entries through the shared block cache so the budget bounds them; a top level per run stays in memory, about a 64th of the index (lsm-db 1.11, D-153). wal-db 1.4.2 required, for a log whose files end before its head after a power loss (D-154).
   - [x] lsm-db 1.11: `LsmConfig::cache_index`, index partitions through the block cache, with no change to the run file format. Per-partition bloom filters are not needed yet: nex-db builds lsm-db without them.
   - [x] lsm-db 1.6 (in-place block search on a cache miss) and 1.7 (`Lsm::memory`; a compaction drops the removed runs' cached blocks).
+- [x] 0.9.13: sealed mode, the version's defence idea: `Database::seal` drops every auth key from memory and auth calls return `Error::Sealed` until `Database::unseal` fetches the root key again; the mark `auth/sealed` keeps a database sealed across restarts; split auth included (D-155).
 
 ## 0.10.0 Beta
 
-- Moved from 0.8 (`PLAN.md` D-128): sealed mode, per-operation budgets for admin listings, online re-keying, secure deletion at compaction, the preview index (`resolve_draft`), device-bound sessions, the P2 items.
+- [x] Sealed mode, in 0.9.13 (D-155).
+- Moved from 0.8 (`PLAN.md` D-128): per-operation budgets for admin listings, online re-keying, secure deletion at compaction, the preview index (`resolve_draft`), device-bound sessions, the P2 items.
 - [x] lsm-db 1.4 (its data-safety fixes: no run deleted without a manifest, a directory lock, a checked footer, no stale write-ahead log replay), in 0.8.1.
 - Seal the audit chain once crypt-io offers deterministic sealing.
 - Format freeze rehearsal; documentation complete; `docs/STABILITY-1.0.md` drafted.

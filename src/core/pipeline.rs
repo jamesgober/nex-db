@@ -630,6 +630,12 @@ impl Core {
         self.replica.store(true, Ordering::Release);
     }
 
+    /// True for a read replica.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) fn is_replica(&self) -> bool {
+        self.replica.load(Ordering::Acquire)
+    }
+
     /// Commit `records`, shipped from a primary, as this database's next
     /// commits: each through the path a local commit takes after it is
     /// encoded (durable in the log, applied in order from its bytes, then

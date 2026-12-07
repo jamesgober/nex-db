@@ -187,6 +187,17 @@ fn test_sessions_revoke_and_standing() {
             reason: RevokeReason::SignedOutEverywhere
         }
     );
+    // A limit per account crosses to the auth process.
+    let capped = SessionSpec::web().max_per_account(1);
+    let four = db.auth().issue_session(ann, capped).unwrap();
+    let five = db.auth().issue_session(ann, capped).unwrap();
+    assert_eq!(
+        db.auth().validate(&four).unwrap(),
+        Validation::Revoked {
+            reason: RevokeReason::Displaced
+        }
+    );
+    assert!(db.auth().validate(&five).unwrap().session().is_some());
     db.auth()
         .set_standing(ann, Standing::Banned { reason: 7 }, None)
         .unwrap();

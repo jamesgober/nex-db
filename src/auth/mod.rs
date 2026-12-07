@@ -199,6 +199,9 @@ const OP_REVOKE_SESSION: u8 = 3;
 /// Revoke reasons in the log.
 const REASON_REVOKED: u8 = 1;
 const REASON_ROTATED: u8 = 2;
+/// A session a newer one with a limit per account took the place of
+/// (0.9.16), in the log and in checkpoints.
+const REASON_DISPLACED: u8 = 5;
 
 /// Longest identifier (an email address), in bytes.
 const MAX_IDENTIFIER: usize = 320;
@@ -437,7 +440,6 @@ fn policy_key(collection: u32) -> Vec<u8> {
 /// Conflict key of the role policy: two role definitions conflict.
 const POLICY_CONFLICT_KEY: &[u8] = b"P";
 
-/// Conflict-table key for a session digest.
 /// Conflict key of an account's epoch: two sign-outs everywhere of one
 /// account conflict, so each raises the epoch it read.
 fn epoch_key(account: &AccountId) -> Vec<u8> {
@@ -447,6 +449,17 @@ fn epoch_key(account: &AccountId) -> Vec<u8> {
     key
 }
 
+/// Conflict key of an account's sessions under a limit per account: two
+/// issues with a limit for one account conflict, so each counts the
+/// other's session.
+fn per_account_key(account: &AccountId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(17);
+    key.push(b'L');
+    key.extend_from_slice(account.as_bytes());
+    key
+}
+
+/// Conflict-table key for a session digest.
 fn session_key(digest: &[u8; 32]) -> Vec<u8> {
     let mut key = Vec::with_capacity(33);
     key.push(b's');
@@ -1339,7 +1352,8 @@ impl AuthEngine {
                         RevokeReason::Rotated => REASON_ROTATED,
                         RevokeReason::SignedOutEverywhere => REASON_SIGNED_OUT_EVERYWHERE,
                         RevokeReason::Erased => REASON_ERASED,
-                        _ => REASON_REVOKED,
+                        RevokeReason::Displaced => REASON_DISPLACED,
+                        RevokeReason::Revoked => REASON_REVOKED,
                     });
                 }
             }
@@ -1723,6 +1737,7 @@ impl AuthEngine {
             } => {
                 let action = match reason {
                     RevokeReason::Rotated => "session.rotated",
+                    RevokeReason::Displaced => "session.displaced",
                     _ => "session.revoked",
                 };
                 let target = match self.sessions.get(digest) {
@@ -2680,6 +2695,7 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
                 let reason = match r.u8()? {
                     REASON_REVOKED => RevokeReason::Revoked,
                     REASON_ROTATED => RevokeReason::Rotated,
+                    REASON_DISPLACED => RevokeReason::Displaced,
                     _ => return Err(Error::corrupt("an auth revoke reason", seq)),
                 };
                 let at_ms = r.u64()?;
@@ -3383,7 +3399,12 @@ fn write_ops(ops: &[StagedOp], out: &mut Vec<u8>) -> Result<()> {
                 w.bytes(digest);
                 w.u8(match reason {
                     RevokeReason::Rotated => REASON_ROTATED,
-                    _ => REASON_REVOKED,
+                    RevokeReason::Displaced => REASON_DISPLACED,
+                    // Sign-outs everywhere and erasures raise the epoch in
+                    // the log instead.
+                    RevokeReason::Revoked
+                    | RevokeReason::SignedOutEverywhere
+                    | RevokeReason::Erased => REASON_REVOKED,
                 });
                 w.u64(*at_ms);
             }
@@ -3783,6 +3804,7 @@ fn read_checkpoint(path: &Path, enc: &GenKeys) -> Result<Option<Checkpoint>> {
                     REASON_ROTATED => RevokeReason::Rotated,
                     REASON_SIGNED_OUT_EVERYWHERE => RevokeReason::SignedOutEverywhere,
                     REASON_ERASED => RevokeReason::Erased,
+                    REASON_DISPLACED => RevokeReason::Displaced,
                     _ => return Err(corrupt()),
                 })
             }
@@ -4667,6 +4689,9 @@ impl LocalTx<'_, '_> {
             });
         }
         let created_ms = now_ms();
+        if let Some(limit) = spec.per_account() {
+            self.displace(account, limit, created_ms);
+        }
         let (ttl_ms, idle_ms) = engine.realm().limit(spec.ttl_ms(), spec.idle_ms());
         self.stage_session(Session {
             id: SessionId::NONE,
@@ -4832,6 +4857,62 @@ impl LocalTx<'_, '_> {
         Ok(token)
     }
 
+    /// Make room for one more session of `account` under `limit`: revoke
+    /// its oldest live sessions beyond it, and when the sessions this work
+    /// issued are themselves too many, drop the oldest of those.
+    fn displace(&mut self, account: AccountId, limit: u32, now: u64) {
+        let engine = self.staged.engine;
+        let limit = usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .min(MAX_SESSIONS_PER_ACCOUNT);
+        self.staged.writes.push(per_account_key(&account));
+        let epoch = self.epoch(account);
+        let ending = |ops: &[StagedOp], digest: &[u8; 32]| {
+            ops.iter().any(|op| {
+                matches!(op, StagedOp::RevokeSession { digest: d, .. }
+                    | StagedOp::EvictSession { digest: d, .. } if d == digest)
+            })
+        };
+        let mut held: Vec<([u8; 32], u64)> = engine
+            .sessions
+            .sessions_of(account, epoch, now)
+            .into_iter()
+            .filter(|(digest, _, _)| !ending(&self.staged.ops, digest))
+            .map(|(digest, session, _)| (digest, session.created_ms))
+            .collect();
+        let issued = |op: &StagedOp| {
+            matches!(op, StagedOp::IssueSession { session: s, .. }
+                if s.account == account
+                    && s.idle_ms != sessions::SINGLE_USE_IDLE
+                    && s.expires_ms > s.created_ms)
+        };
+        let staged = self.staged.ops.iter().filter(|op| issued(op)).count();
+        let mut over = (held.len() + staged + 1).saturating_sub(limit);
+        if over == 0 {
+            return;
+        }
+        // Stable: sessions made in the same millisecond go in index order.
+        held.sort_by_key(|(_, made)| *made);
+        for (digest, _) in held.into_iter().take(over) {
+            self.staged.writes.push(session_key(&digest));
+            self.staged.ops.push(StagedOp::RevokeSession {
+                digest,
+                reason: RevokeReason::Displaced,
+                at_ms: now,
+            });
+            over -= 1;
+        }
+        // Staged in order: the first are the oldest.
+        self.staged.ops.retain(|op| {
+            if over > 0 && issued(op) {
+                over -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn stage_session(&mut self, session: Session) -> Result<Token> {
         let engine = self.staged.engine;
         self.stage_digest(session, |random| engine.token_digest(random))
@@ -4893,9 +4974,10 @@ impl LocalTx<'_, '_> {
             .into_iter()
             .filter(|(digest, _, kind)| {
                 *kind == single_use
-                    && !self.staged.ops.iter().any(
-                        |op| matches!(op, StagedOp::EvictSession { digest: d, .. } if d == digest),
-                    )
+                    && !self.staged.ops.iter().any(|op| {
+                        matches!(op, StagedOp::EvictSession { digest: d, .. }
+                            | StagedOp::RevokeSession { digest: d, .. } if d == digest)
+                    })
             })
             .map(|(digest, made, _)| (digest, made))
             .collect();

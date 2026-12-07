@@ -6,6 +6,20 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.16] - 2026-12-07
+
+A limit on the sessions one account keeps, enforced in the commit that issues a new one.
+
+### Added
+
+- `SessionSpec::max_per_account(n)` and `SessionSpec::per_account()`. Issuing a session with a limit revokes the account's oldest live sessions beyond `n`, this one included, in the same commit. Sessions issued earlier in the same commit count, and one of them beyond the limit is not issued. Two issues with a limit for one account conflict, so the second runs again and counts the first's session, and the limit holds under concurrent sign-ins. `0` means no limit of its own; the hard limit of 1,000 sessions per account stays. Single-use tokens do not count.
+- `RevokeReason::Displaced`: `validate` answers `Revoked { reason: Displaced }` for a session a newer one took the place of. The audit chain records it as `session.displaced`.
+- Revoke reason 5 (displaced) in log operation 3 and in the session checkpoint.
+
+### Fixed
+
+- The 0.9.15 changelog listed the 0.9.14 heading twice.
+
 ## [0.9.15] - 2026-12-07
 
 Online re-keying: a new root key and new encryption keys while the database serves calls.
@@ -25,7 +39,6 @@ Online re-keying: a new root key and new encryption keys while the database serv
 - A backup copies `auth/keyring`, and a backup and a re-key wait for each other. An incremental backup into a directory taken before a re-key is refused: back up into a new one.
 - `auth/account-keys` format 2 names the generation of the file key its slots are sealed under. Versions before 0.9.15 do not open a re-keyed database.
 
-## [0.9.14] - 2026-12-07
 ## [0.9.14] - 2026-12-07
 
 A per-minute budget for a realm's admin listings, so code that walks every account to copy out its sessions and keys is slowed and seen.
@@ -551,7 +564,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.15...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.16...HEAD
+[0.9.16]: https://github.com/jamesgober/nex-db/compare/v0.9.15...v0.9.16
 [0.9.15]: https://github.com/jamesgober/nex-db/compare/v0.9.14...v0.9.15
 [0.9.14]: https://github.com/jamesgober/nex-db/compare/v0.9.13...v0.9.14
 [0.9.13]: https://github.com/jamesgober/nex-db/compare/v0.9.12...v0.9.13

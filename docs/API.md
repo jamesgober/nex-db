@@ -420,7 +420,7 @@ assert_eq!(db.auth().validate("not a token")?, Validation::Malformed);
 |---|---|
 | `Valid(Session)` | a live session; `Session` is a small `Copy` value |
 | `Expired` | its absolute lifetime, or (0.3) its idle limit, has passed |
-| `Revoked { reason }` | revoked; `RevokeReason` (non-exhaustive): `Revoked`, and from 0.3 `Rotated`, `SignedOutEverywhere`, `Banned`, `Erased` |
+| `Revoked { reason }` | revoked; `RevokeReason` (non-exhaustive): `Revoked`, and from 0.3 `Rotated`, `SignedOutEverywhere`, `Erased`, and from 0.9.16 `Displaced` (a newer session took its place under `max_per_account`) |
 | `Unknown` | well formed, but no such session |
 | `Malformed` | not a token: wrong length, alphabet, or version |
 
@@ -440,6 +440,7 @@ opaque to nex-db.
 |---|---|
 | `SessionSpec::web()` (30 days), `SessionSpec::new(ttl)` (up to 400 days) | 0.1 |
 | `.idle(Duration)`, `.recheck_after(Duration)`, `.payload(bytes) -> Result<SessionSpec>` (at most 256 bytes) | 0.3 |
+| `.max_per_account(n)`, `.per_account() -> Option<u32>` | 0.9.16 |
 | `.device(DeviceId)` | planned, with devices |
 
 | Operation | Since | Grade | Notes |
@@ -576,8 +577,8 @@ every session of the account in the same commit.
 
 Every security write a commit applies (an account created or erased, a
 session issued, rotated, revoked, or evicted, a sign-out everywhere, a
-password, identifier, role, or standing changed, a decoy planted, and from
-0.9.15 a re-key) adds an
+password, identifier, role, or standing changed, a decoy planted, from
+0.9.15 a re-key, and from 0.9.16 a session displaced) adds an
 event to the realm's hash-chained audit log in the same commit. A failed
 sign-in commits nothing, so it is not in the log; failures are counted in
 memory for the lock-out (see `verify_password`). The chain is keyed (BLAKE3

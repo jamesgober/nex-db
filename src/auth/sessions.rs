@@ -89,6 +89,7 @@ fn reason_code(reason: RevokeReason) -> u64 {
         RevokeReason::Rotated => 2,
         RevokeReason::SignedOutEverywhere => 3,
         RevokeReason::Erased => 4,
+        RevokeReason::Displaced => 5,
     }
 }
 
@@ -98,6 +99,7 @@ fn reason_of(code: u64) -> Option<RevokeReason> {
         2 => RevokeReason::Rotated,
         3 => RevokeReason::SignedOutEverywhere,
         4 => RevokeReason::Erased,
+        5 => RevokeReason::Displaced,
         _ => return None,
     })
 }

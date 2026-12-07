@@ -336,10 +336,11 @@ pub(crate) fn get_opt_time(r: &mut Reader<'_>) -> Result<Option<SystemTime>> {
 }
 
 pub(crate) fn put_spec(w: &mut Writer<'_>, spec: &SessionSpec) -> Result<()> {
-    let (idle, recheck) = spec.limits();
+    let (idle, recheck, per_account) = spec.limits();
     put_duration(w, spec.ttl());
     put_opt_duration(w, idle);
     put_opt_duration(w, recheck);
+    w.u32(per_account);
     w.bytes16(spec.payload_bytes())
 }
 
@@ -347,7 +348,8 @@ pub(crate) fn get_spec(r: &mut Reader<'_>) -> Result<SessionSpec> {
     let ttl = get_duration(r)?;
     let idle = get_opt_duration(r)?;
     let recheck = get_opt_duration(r)?;
-    SessionSpec::from_parts(ttl, idle, recheck, r.bytes16()?)
+    let per_account = r.u32()?;
+    SessionSpec::from_parts(ttl, idle, recheck, per_account, r.bytes16()?)
 }
 
 pub(crate) fn put_purpose(w: &mut Writer<'_>, purpose: Purpose) {
@@ -463,6 +465,7 @@ fn put_reason(w: &mut Writer<'_>, reason: RevokeReason) {
         RevokeReason::Rotated => 2,
         RevokeReason::SignedOutEverywhere => 3,
         RevokeReason::Erased => 4,
+        RevokeReason::Displaced => 5,
     });
 }
 
@@ -472,6 +475,7 @@ fn get_reason(r: &mut Reader<'_>) -> Result<RevokeReason> {
         2 => RevokeReason::Rotated,
         3 => RevokeReason::SignedOutEverywhere,
         4 => RevokeReason::Erased,
+        5 => RevokeReason::Displaced,
         _ => return Err(Error::corrupt(REPLY, 0)),
     })
 }
@@ -1295,7 +1299,8 @@ mod tests {
             .unwrap()
             .idle(Duration::from_secs(9))
             .payload(b"p")
-            .unwrap();
+            .unwrap()
+            .max_per_account(3);
         let mut out = Vec::new();
         put_spec(&mut Writer::new(&mut out), &spec).unwrap();
         assert_eq!(get_spec(&mut Reader::new(&out, REPLY, 0)).unwrap(), spec);

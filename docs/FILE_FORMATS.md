@@ -336,7 +336,8 @@ slot count times:         token digest [32], kind u8, then by kind:
                           idle ms u64, recheck ms u64, payload bytes16,
                           last used ms u64
     2 revoked             kept until ms u64, reason u8 (1 revoked, 2 rotated,
-                          3 signed out everywhere)
+                          3 signed out everywhere, 4 erased,
+                          5 displaced (0.9.16))
     3 decoy (0.7)         nothing more
 ```
 

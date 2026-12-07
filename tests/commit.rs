@@ -1074,6 +1074,139 @@ fn test_sessions_list_and_sign_out_one_device() {
     assert_eq!(db.auth().sessions(bob).unwrap().len(), 1);
 }
 
+fn displaced(db: &Database, token: &nex_db::Token) -> bool {
+    db.auth().validate(token).unwrap()
+        == Validation::Revoked {
+            reason: RevokeReason::Displaced,
+        }
+}
+
+fn valid(db: &Database, token: &nex_db::Token) -> bool {
+    matches!(db.auth().validate(token).unwrap(), Validation::Valid(_))
+}
+
+/// A session issued with a limit per account revokes the account's oldest
+/// sessions beyond it, in the same commit; other accounts keep theirs.
+#[test]
+fn test_max_per_account_revokes_the_oldest_sessions() {
+    let dir = TempDir::new("per-account");
+    let open = || {
+        Database::builder(&dir.0)
+            .checkpoint_every(1)
+            .open()
+            .unwrap()
+    };
+    let db = open();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let bo = db.auth().sign_up("bo@example.com", PASSWORD).unwrap();
+    let old: Vec<_> = (0..3)
+        .map(|_| db.auth().issue_session(ann, SessionSpec::web()).unwrap())
+        .collect();
+    let bos = db.auth().issue_session(bo, SessionSpec::web()).unwrap();
+    // One revoked by hand does not count.
+    assert!(db.auth().revoke(&old[2]).unwrap());
+    let capped = SessionSpec::web().max_per_account(2);
+    let new = db.auth().issue_session(ann, capped).unwrap();
+    assert!(displaced(&db, &old[0]));
+    assert!(valid(&db, &old[1]));
+    assert!(valid(&db, &new));
+    assert!(valid(&db, &bos));
+    assert_eq!(db.auth().sessions(ann).unwrap().len(), 2);
+    // Sign-in takes the spec too.
+    let SignIn::Success {
+        token: signed_in, ..
+    } = db
+        .auth()
+        .sign_in("ann@example.com", PASSWORD, capped)
+        .unwrap()
+    else {
+        panic!("sign-in failed");
+    };
+    assert!(displaced(&db, &old[1]));
+    assert!(valid(&db, &new));
+    assert!(valid(&db, &signed_in));
+    // No limit of its own: nothing is revoked.
+    let free = db
+        .auth()
+        .issue_session(ann, SessionSpec::web().max_per_account(0))
+        .unwrap();
+    assert_eq!(db.auth().sessions(ann).unwrap().len(), 3);
+    // Replay of the log and the checkpoint both keep the reason.
+    drop(db);
+    let db = open();
+    assert!(displaced(&db, &old[0]));
+    assert!(displaced(&db, &old[1]));
+    for token in [&new, &signed_in, &free, &bos] {
+        assert!(valid(&db, token));
+    }
+    let only = db
+        .auth()
+        .issue_session(ann, SessionSpec::web().max_per_account(1))
+        .unwrap();
+    for token in [&new, &signed_in, &free] {
+        assert!(displaced(&db, token));
+    }
+    assert!(valid(&db, &only));
+}
+
+/// Sessions issued earlier in the same commit count, and the oldest of
+/// them beyond the limit is never issued.
+#[test]
+fn test_max_per_account_counts_sessions_of_the_same_commit() {
+    let dir = TempDir::new("per-account-tx");
+    let db = Database::open(&dir.0).unwrap();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let held = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+    let capped = SessionSpec::web().max_per_account(2);
+    let tokens = db
+        .commit(|tx| {
+            let a = tx.auth().issue_session(ann, capped)?;
+            let b = tx.auth().issue_session(ann, capped)?;
+            let c = tx.auth().issue_session(ann, capped)?;
+            Ok([a, b, c])
+        })
+        .unwrap();
+    assert!(displaced(&db, &held));
+    assert_eq!(db.auth().validate(&tokens[0]).unwrap(), Validation::Unknown);
+    assert!(valid(&db, &tokens[1]));
+    assert!(valid(&db, &tokens[2]));
+    assert_eq!(db.auth().sessions(ann).unwrap().len(), 2);
+}
+
+/// Sign-ins of one account on many threads at once: the limit holds. Under
+/// this much contention on one account a sign-in can also end in a
+/// conflict, as any commit can.
+#[test]
+fn test_max_per_account_holds_under_concurrent_sign_ins() {
+    let dir = TempDir::new("per-account-race");
+    let db = Arc::new(Database::open(&dir.0).unwrap());
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let capped = SessionSpec::web().max_per_account(3);
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                (0..25)
+                    .filter_map(|_| match db.auth().issue_session(ann, capped) {
+                        Ok(token) => Some(token),
+                        Err(Error::Conflict) => None,
+                        Err(err) => panic!("{err}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let tokens: Vec<_> = threads
+        .into_iter()
+        .flat_map(|t| t.join().unwrap())
+        .collect();
+    assert!(tokens.len() > 3);
+    assert_eq!(db.auth().sessions(ann).unwrap().len(), 3);
+    let live = tokens.iter().filter(|t| valid(&db, t)).count();
+    let ended = tokens.iter().filter(|t| displaced(&db, t)).count();
+    assert_eq!((live, ended), (3, tokens.len() - 3));
+}
+
 #[test]
 fn test_api_keys_check_scope_expire_revoke_and_survive_reopen() {
     use nex_db::ApiKeyCheck;

@@ -186,7 +186,7 @@ The operations:
 |---|---|---|
 | 1 | create account | `account [16]`, `identifier digest [32]`, `created ms u64`, `password hash str16` |
 | 2 | issue session | `token digest [32]`, `account [16]`, `created ms u64`, `expires ms u64` |
-| 3 | revoke session | `token digest [32]`, `reason u8` (1 = revoked, 2 = rotated), `at ms u64` |
+| 3 | revoke session | `token digest [32]`, `reason u8` (1 = revoked, 2 = rotated, 5 = displaced (0.9.16)), `at ms u64` |
 | 4 | create account (sealed record) | `account [16]`, `identifier digest [32]`, `record bytes32` |
 | 5 | issue session at an epoch | `token digest [32]`, `account [16]`, `created ms u64`, `expires ms u64`, `epoch u32`, `idle ms u64` (0: none), `recheck ms u64` (0: none), `payload bytes16` (at most 256) |
 | 6 | raise an account's epoch | `account [16]`, `epoch u32`, `at ms u64` |

@@ -427,6 +427,46 @@ pub(crate) fn lock_auth(auth_dir: &Path) -> Result<fs::DirLock> {
     }
 }
 
+/// What [`Error::Busy`] names when a realm's listing budget is used up.
+pub(crate) const LISTING_BUDGET: &str = "the admin listing budget";
+
+/// The items admin listings returned in one minute (`now_ms / 60,000`).
+#[derive(Debug, Default)]
+struct ListingWindow {
+    minute: u64,
+    used: u64,
+}
+
+impl ListingWindow {
+    /// Start a new count when `minute` is not this window's.
+    fn at(&mut self, minute: u64) {
+        if self.minute != minute {
+            self.minute = minute;
+            self.used = 0;
+        }
+    }
+
+    /// Whether a listing may run in `minute` under `budget` items. The
+    /// listing that crosses the budget runs whole; the next is refused.
+    fn allowed(&mut self, minute: u64, budget: u64) -> bool {
+        self.at(minute);
+        self.used < budget
+    }
+
+    /// Count `items` a listing returned in `minute`; an empty one counts one.
+    /// A listing that started in a minute the window has moved past is not
+    /// counted again in the new one.
+    fn charge(&mut self, minute: u64, items: usize) {
+        if minute < self.minute {
+            return;
+        }
+        self.at(minute);
+        self.used = self
+            .used
+            .saturating_add(u64::try_from(items.max(1)).unwrap_or(u64::MAX));
+    }
+}
+
 /// The file whose presence in the auth directory means the database is
 /// sealed: it opens with no auth key until an operator unseals it.
 const SEALED_FILE: &str = "sealed";
@@ -646,6 +686,9 @@ pub(crate) struct AuthEngine {
     policy: RwLock<Arc<Policy>>,
     /// The realm's policy (its catalog definition).
     realm: RwLock<realm::RealmPolicy>,
+    /// The items the admin listings returned this minute, against the
+    /// realm's listing budget.
+    listed: Mutex<ListingWindow>,
     /// A hash checked for unknown identifiers, so they cost what a wrong
     /// password costs.
     dummy: OnceLock<String>,
@@ -717,6 +760,7 @@ impl AuthEngine {
             max_sessions,
             policy: RwLock::new(Arc::new(policy)),
             realm: RwLock::new(realm::RealmPolicy::new()),
+            listed: Mutex::new(ListingWindow::default()),
             dummy: OnceLock::new(),
         };
         if let Some(root) = root {
@@ -1655,13 +1699,49 @@ impl AuthEngine {
         }
     }
 
+    /// Refuse an admin listing once the minute's listing budget is used up.
+    /// Returns the minute (of `now`, in ms) to count the listing in, or
+    /// `None` when the realm has no limit.
+    fn listing_allowed(&self, now: u64) -> Result<Option<u64>> {
+        let budget = u64::from(
+            self.realm
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .listing_budget,
+        );
+        if budget == 0 {
+            return Ok(None);
+        }
+        let minute = now / 60_000;
+        let mut listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        if listed.allowed(minute, budget) {
+            Ok(Some(minute))
+        } else {
+            Err(Error::Busy {
+                what: LISTING_BUDGET,
+            })
+        }
+    }
+
+    /// Count `items` (at least one) an admin listing returned in `minute`.
+    fn listed(&self, minute: Option<u64>, items: usize) {
+        if let Some(minute) = minute {
+            self.listed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .charge(minute, items);
+        }
+    }
+
     /// The live sessions of `account`, newest first.
     fn session_list(&self, account: AccountId) -> Result<Vec<types::SessionInfo>> {
+        let now = now_ms();
+        let minute = self.listing_allowed(now)?;
         let epoch = self.epochs.get(account);
         let unsealed = self.unsealed()?;
         let mut out: Vec<types::SessionInfo> = self
             .sessions
-            .sessions_of(account, epoch, now_ms())
+            .sessions_of(account, epoch, now)
             .into_iter()
             .map(|(digest, session, seen)| types::SessionInfo {
                 id: session_id_of(&unsealed, &digest),
@@ -1672,6 +1752,7 @@ impl AuthEngine {
             })
             .collect();
         out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
+        self.listed(minute, out.len());
         Ok(out)
     }
 
@@ -1686,12 +1767,12 @@ impl AuthEngine {
         })
     }
 
-    /// The passkeys of `account`, oldest first.
     /// The API keys of `account`, oldest first, revoked ones included.
     /// Keys have no index by account: every key record is read and opened
     /// (an estimated 1 to 2 us per stored key), which a settings page can
     /// afford.
     fn api_key_list(&self, account: AccountId) -> Result<Vec<keys::ApiKeyInfo>> {
+        let minute = self.listing_allowed(now_ms())?;
         let start = store_key(self.collection, b'k', b"");
         let mut out = Vec::new();
         let unsealed = self.unsealed()?;
@@ -1702,11 +1783,14 @@ impl AuthEngine {
             }
         }
         out.sort_by_key(|k| (k.created_ms, k.id));
+        self.listed(minute, out.len());
         Ok(out)
     }
 
+    /// The passkeys of `account`, oldest first.
     #[cfg(feature = "passkey")]
     fn passkey_list(&self, account: AccountId) -> Result<Vec<passkey::PasskeyInfo>> {
+        let minute = self.listing_allowed(now_ms())?;
         let mut out = Vec::new();
         for digest in self.passkeys_of(account)? {
             if let Some(record) = self.passkey_record(&digest)? {
@@ -1718,6 +1802,7 @@ impl AuthEngine {
             }
         }
         out.sort_by_key(|p| (p.created_ms, p.id));
+        self.listed(minute, out.len());
         Ok(out)
     }
 }
@@ -5629,7 +5714,18 @@ impl Auth<'_> {
     /// None embedded; with split auth, [`Error::Storage`] once the auth
     /// process is gone.
     pub fn sessions(&self, account: AccountId) -> Result<Vec<types::SessionInfo>> {
-        self.engine.sessions(account)
+        self.budgeted(self.engine.sessions(account))
+    }
+
+    /// Raise [`SecurityEvent::ListingBudgetExhausted`] when `result` is the
+    /// refusal of an admin listing over its budget.
+    fn budgeted<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(&result, Err(Error::Busy { what }) if *what == LISTING_BUDGET) {
+            self.db
+                .observers()
+                .security(SecurityEvent::ListingBudgetExhausted);
+        }
+        result
     }
 
     /// End one session of `account` in its own commit. See
@@ -5898,7 +5994,7 @@ impl Auth<'_> {
     ///
     /// Only storage errors.
     pub fn api_keys(&self, account: AccountId) -> Result<Vec<keys::ApiKeyInfo>> {
-        self.engine.api_keys(account)
+        self.budgeted(self.engine.api_keys(account))
     }
 
     /// The passkeys of `account`, oldest first.
@@ -5909,7 +6005,7 @@ impl Auth<'_> {
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn passkeys(&self, account: AccountId) -> Result<Vec<passkey::PasskeyInfo>> {
-        self.engine.passkeys(account)
+        self.budgeted(self.engine.passkeys(account))
     }
 
     /// Remove a passkey in its own commit. See [`AuthTx::remove_passkey`].
@@ -6363,6 +6459,33 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_listing_window_refuses_at_its_budget_and_resets_each_minute() {
+        let mut window = ListingWindow::default();
+        assert!(window.allowed(7, 3));
+        window.charge(7, 0);
+        assert!(window.allowed(7, 3));
+        window.charge(7, 5);
+        // Six counted (an empty listing is one): over the budget.
+        assert!(!window.allowed(7, 3));
+        assert!(!window.allowed(7, 6));
+        assert!(window.allowed(7, 7));
+        // The next minute starts from nothing.
+        assert!(window.allowed(8, 3));
+        window.charge(8, 2);
+        assert!(window.allowed(8, 3));
+        window.charge(8, 1);
+        assert!(!window.allowed(8, 3));
+        // A listing that started in minute 7 and ends in minute 8 does not
+        // reset minute 8's count.
+        window.charge(7, 1);
+        assert!(!window.allowed(8, 3));
+        // A clock that goes back starts a new window too.
+        assert!(window.allowed(5, 3));
+        window.charge(5, usize::MAX);
+        assert!(!window.allowed(5, u64::MAX));
+    }
 
     #[test]
     fn test_normalize_identifier_trims_and_lowercases() {

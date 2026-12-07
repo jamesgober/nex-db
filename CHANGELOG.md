@@ -6,6 +6,20 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.14] - 2026-12-07
+
+A per-minute budget for a realm's admin listings, so code that walks every account to copy out its sessions and keys is slowed and seen.
+
+### Added
+
+- `RealmPolicy::listing_budget(items)` and `RealmPolicy::unlimited_listings()`. A realm's admin listings (`Auth::sessions`, `Auth::api_keys`, and `Auth::passkeys`) together return at most the budget's items a minute, 10,000 by default; an empty listing counts one. The listing that crosses the budget is answered whole; after it every admin listing of the realm returns `Error::Busy { what: "the admin listing budget" }` until the next minute. Sign-in, session checks, and `account(id)` are not listings. With split auth the auth process keeps the count.
+- `SecurityEvent::ListingBudgetExhausted`, raised in the application process for each refused listing, counted by `metrics::Recorder` as the kind `listing_budget_exhausted`.
+
+### Changed
+
+- A realm policy with a listing budget other than the default is written as format 2 in the realm's catalog definition. Versions before 0.9.14 do not open a database that holds one. A database whose realms keep the default is written as before.
+- Cost: the check is one read of the realm's policy, one clock read (`sessions` shares its own), and a lock taken twice, about 12 ns per listing. Measured on Windows with the new `auth/list_sessions` bench, a listing of one session, six rounds: 270.0 ns median in a realm with no limit (265.5 to 276.9), 282.1 ns with a budget it never reaches (280.0 to 303.4). Sign-in and session checks do not change.
+
 ## [0.9.13] - 2026-12-07
 
 Sealed mode: an operator can take every auth key out of memory until they unseal the database.
@@ -517,7 +531,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.13...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.14...HEAD
+[0.9.14]: https://github.com/jamesgober/nex-db/compare/v0.9.13...v0.9.14
 [0.9.13]: https://github.com/jamesgober/nex-db/compare/v0.9.12...v0.9.13
 [0.9.12]: https://github.com/jamesgober/nex-db/compare/v0.9.11...v0.9.12
 [0.9.11]: https://github.com/jamesgober/nex-db/compare/v0.9.10...v0.9.11

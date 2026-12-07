@@ -287,3 +287,110 @@ fn test_the_memory_budget_holds_as_collections_are_added() {
     assert!(memory.store_buffer_bytes() <= budget / 2 + budget / 4);
     assert!(memory.budget_held_bytes() <= budget);
 }
+
+/// Wait for a fresh minute when this one is nearly over, so a test of the
+/// per-minute listing budget is not split across two windows.
+fn fresh_minute() {
+    let into = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        % 60_000;
+    if into > 45_000 {
+        std::thread::sleep(Duration::from_millis(60_100 - into as u64));
+    }
+}
+
+fn over_budget<T: std::fmt::Debug>(result: nex_db::Result<T>) -> bool {
+    matches!(result, Err(Error::Busy { what }) if what == "the admin listing budget")
+}
+
+#[derive(Clone, Default)]
+struct Exhausted(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl nex_db::Observer for Exhausted {
+    fn on_security_event(&self, event: &nex_db::SecurityEvent) {
+        if *event == nex_db::SecurityEvent::ListingBudgetExhausted {
+            let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn test_admin_listings_share_a_per_minute_budget_per_realm() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new("listing-budget");
+    let events = Exhausted::default();
+    let ann = {
+        let db = Database::builder(&dir.0)
+            .observer(events.clone())
+            .open()
+            .unwrap();
+        db.set_realm_policy("users", RealmPolicy::new().listing_budget(5))
+            .unwrap();
+        db.define_realm("staff", RealmPolicy::new().listing_budget(1))
+            .unwrap();
+        let password = db.auth().hash_password(PASSWORD).unwrap();
+        let ann = db
+            .auth()
+            .create_account("ann@example.com", &password)
+            .unwrap();
+        for _ in 0..3 {
+            let _ = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        }
+        let staff = db.auth_realm("staff").unwrap();
+        let bob = staff.create_account("bob@example.com", &password).unwrap();
+
+        fresh_minute();
+        // Three sessions count three, no API keys count one: four of five.
+        assert_eq!(db.auth().sessions(ann).unwrap().len(), 3);
+        assert!(db.auth().api_keys(ann).unwrap().is_empty());
+        // Still under the budget: this listing runs whole and crosses it.
+        assert_eq!(db.auth().sessions(ann).unwrap().len(), 3);
+        // Every admin listing of the realm is refused for the rest of the
+        // minute, and each refusal raises an event.
+        assert!(over_budget(db.auth().sessions(ann)));
+        assert!(over_budget(db.auth().api_keys(ann)));
+        #[cfg(feature = "passkey")]
+        assert!(over_budget(db.auth().passkeys(ann)));
+        let refused = if cfg!(feature = "passkey") { 3 } else { 2 };
+        assert_eq!(events.0.load(Ordering::Relaxed), refused);
+        // Sign-in and session checks are not listings.
+        let token = match db
+            .auth()
+            .sign_in("ann@example.com", PASSWORD, SessionSpec::web())
+            .unwrap()
+        {
+            SignIn::Success { token, .. } => token,
+            other => panic!("not signed in: {other:?}"),
+        };
+        assert!(matches!(
+            db.auth().validate(&token).unwrap(),
+            Validation::Valid(_)
+        ));
+        assert!(db.auth().account(ann).unwrap().is_some());
+
+        // Another realm has its own budget.
+        assert!(staff.sessions(bob).unwrap().is_empty());
+        assert!(over_budget(staff.sessions(bob)));
+
+        // A realm without a limit lists freely.
+        db.set_realm_policy("users", RealmPolicy::new().unlimited_listings())
+            .unwrap();
+        for _ in 0..20 {
+            assert_eq!(db.auth().sessions(ann).unwrap().len(), 4);
+        }
+        assert_eq!(events.0.load(Ordering::Relaxed), refused + 1);
+        db.set_realm_policy("users", RealmPolicy::new().listing_budget(2))
+            .unwrap();
+        ann
+    };
+    // The budget is kept in the realm's definition.
+    let db = Database::builder(&dir.0)
+        .observer(events.clone())
+        .open()
+        .unwrap();
+    fresh_minute();
+    assert_eq!(db.auth().sessions(ann).unwrap().len(), 4);
+    assert!(over_budget(db.auth().sessions(ann)));
+}

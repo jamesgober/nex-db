@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.13" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.14" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.13", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.14", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -262,14 +262,27 @@ A `RealmPolicy` sets a realm's lockout threshold and window
 (`.lockout(failures, window, duration)`, default 10 within 15 minutes, for 15
 minutes), absolute and idle session limits (`.max_session(d)`, at most and by
 default 400 days; `.max_idle(d)`, none by default; a longer session asked for
-is cut to them), and whether new accounts start as `PendingVerification`
-(`.pending_verification()`). A changed policy applies to sign-ins and
-sessions from then on. A `SpaceSpec` sets a space's default locale and
+is cut to them), whether new accounts start as `PendingVerification`
+(`.pending_verification()`), and, since 0.9.14, the realm's listing budget
+(see below). A changed policy applies to sign-ins and sessions from then on. A `SpaceSpec` sets a space's default locale and
 fallback chains (the settings it starts with; `set_space` changes them).
 Each realm has its own accounts, sessions, and keys: a token or identifier of
 one realm means nothing in another. One commit may span realms and spaces.
 A database holds up to 15 realms and 15 spaces besides the defaults; names
 are 1 to 64 ASCII letters, digits, `-`, or `_`.
+
+The listing budget bounds the admin listings of a realm: `sessions`,
+`api_keys`, and `passkeys` together may return `.listing_budget(items)`
+items a minute (default 10,000; an empty listing counts one). The listing
+that crosses the budget is answered whole; after it, every admin listing of
+the realm returns `Error::Busy { what: "the admin listing budget" }` until
+the next minute, and each refusal raises
+`SecurityEvent::ListingBudgetExhausted`. `.unlimited_listings()` removes the
+limit. Sign-in, session checks, and `account(id)` are not listings and are
+never refused by it. The count is kept in memory by the process that hosts
+the realm (the auth process with split auth), so it starts again at a
+restart. The budget slows code in the process that walks every account to
+copy out its sessions and keys; it does not stop it.
 
 A collection never changes engine. Dropping one (`db.drop_collection(name)`,
 planned, P2) will mark it and reclaim it in the background.
@@ -1113,7 +1126,9 @@ identifier no account has), `LockedOut { account }`, `SignInBlocked`,
 `RevokedSessionPresented`, `CanaryRequested` (a canary path was resolved; the
 path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
-redeemed), and since 0.9.13 `Sealed` and `Unsealed`. Observers run on the calling thread, so they hand
+redeemed), since 0.9.13 `Sealed` and `Unsealed`, and since 0.9.14
+`ListingBudgetExhausted` (an admin listing was refused by its realm's
+listing budget). Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 
@@ -1222,7 +1237,7 @@ ever contains a token, password, hash, or key.
 |---|---|---|---|---|
 | `AlreadyExists { what }` | NEX-1001 | 0.1 | a unique value is taken (`identifier`, `path`, `collection`) | choose another; for a sign-up, answer as if it succeeded |
 | `Conflict` | NEX-1002 | 0.1 | retries ran out under contention | retry later |
-| `Busy { what }` | NEX-1003 | 0.1 | a bounded resource is full: hashing slots, the session table; from 0.3 the commit queue | back off |
+| `Busy { what }` | NEX-1003 | 0.1 | a bounded resource is full: hashing slots, the session table; from 0.3 the commit queue; from 0.9.14 a realm's listing budget | back off |
 | `Invalid { field, reason }` | NEX-1004 | 0.1 | a value breaks its rule | fix the input |
 | `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read | restore the key or its source |
 | `Locked` | NEX-1006 | 0.1 | another owner holds the directory | stop it, or use another directory |

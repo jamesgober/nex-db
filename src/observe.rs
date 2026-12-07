@@ -356,6 +356,10 @@ pub enum SecurityEvent {
     Sealed,
     /// The database was unsealed ([`Database::unseal`](crate::Database::unseal)).
     Unsealed,
+    /// An admin listing was refused because its realm's listing budget
+    /// for the minute is used up ([`RealmPolicy::listing_budget`](crate::RealmPolicy::listing_budget)):
+    /// something may be listing every account.
+    ListingBudgetExhausted,
 }
 
 /// Receives commits, errors, and security events. Every method has an

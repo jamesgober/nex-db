@@ -514,3 +514,94 @@ fn test_an_intruder_after_a_seal_gets_no_auth_key_back() {
         Validation::Valid(_)
     ));
 }
+
+/// Counts refused admin listings.
+struct Exhausted(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl nex_db::Observer for Exhausted {
+    fn on_security_event(&self, event: &nex_db::SecurityEvent) {
+        if *event == nex_db::SecurityEvent::ListingBudgetExhausted {
+            let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// A compromised application walks every account and lists its sessions
+/// and API keys, to copy them out through ordinary typed calls. The realm's
+/// listing budget stops the walk within the minute, every refusal raises an
+/// event, and sign-in and session checks keep working for everyone else.
+#[test]
+fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let dir = TempDir::new("listing-walk");
+    let hits = Arc::new(AtomicU32::new(0));
+    let db = Database::builder(&dir.0)
+        .observer(Exhausted(Arc::clone(&hits)))
+        .open()
+        .unwrap();
+    db.set_realm_policy("users", nex_db::RealmPolicy::new().listing_budget(20))
+        .unwrap();
+    let password = db.auth().hash_password("a long password").unwrap();
+    let mut accounts = Vec::new();
+    for n in 0..100 {
+        let account = db
+            .auth()
+            .create_account(&format!("user{n}@example.com"), &password)
+            .unwrap();
+        let _ = db
+            .auth()
+            .issue_session(account, SessionSpec::web())
+            .unwrap();
+        accounts.push(account);
+    }
+    let token = db
+        .auth()
+        .issue_session(accounts[0], SessionSpec::web())
+        .unwrap();
+
+    let into = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        % 60_000;
+    if into > 45_000 {
+        std::thread::sleep(Duration::from_millis(60_100 - into as u64));
+    }
+    let mut listed = 0;
+    let mut answered = 0;
+    let mut refused = 0;
+    for &account in &accounts {
+        for result in [
+            db.auth().sessions(account).map(|s| s.len()),
+            db.auth().api_keys(account).map(|k| k.len()),
+        ] {
+            match result {
+                Ok(items) => {
+                    listed += items.max(1);
+                    answered += 1;
+                }
+                Err(Error::Busy { .. }) => refused += 1,
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
+    // The walk got the budget, at most one listing over it, and then
+    // nothing: 19 of the 100 accounts (the first has two sessions).
+    assert!((20..=21).contains(&listed), "listed {listed}");
+    assert_eq!(answered, 19);
+    assert_eq!(refused, 200 - answered);
+    assert_eq!(hits.load(Ordering::Relaxed), refused);
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(matches!(
+        db.auth()
+            .sign_in("user7@example.com", "a long password", SessionSpec::web())
+            .unwrap(),
+        SignIn::Success { .. }
+    ));
+}

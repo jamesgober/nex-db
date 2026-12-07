@@ -56,9 +56,13 @@ A further realm's keys derive from the root key with the label `nex-db 2026
 realm root` and its collection id (big-endian `u32`). A realm's catalog
 definition is its policy, empty for the defaults, else: `format u8 (1)`,
 `lockout failures u32`, `lockout window ms u64`, `lockout ms u64`, `max
-session ms u64`, `max idle ms u64` (0 for none), `pending verification u8`. A
-space's definition is the settings it starts with, encoded as the `'m'`
-record below, or empty.
+session ms u64`, `max idle ms u64` (0 for none), `pending verification u8`.
+Since 0.9.14 a policy whose listing budget is not the default (10,000 items a
+minute) is written as format 2: the same fields, then `listing budget u32`
+(0 for no limit). Versions before 0.9.14 do not open a database with a
+format 2 policy: they report the realm definition corrupt. A space's
+definition is the settings it starts with, encoded as the `'m'` record
+below, or empty.
 
 Later versions add `auth/hot/` (session checkpoints), `content/routes/` and
 `content/search/` (rebuildable indexes). A restored database (0.5) may hold

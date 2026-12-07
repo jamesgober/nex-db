@@ -921,6 +921,45 @@ fn test_a_decoy_raises_its_event_in_the_application() {
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 }
 
+fn test_the_auth_process_holds_the_listing_budget() {
+    use std::sync::{Arc, atomic::AtomicU32};
+    struct Count(Arc<AtomicU32>);
+    impl nex_db::Observer for Count {
+        fn on_security_event(&self, event: &nex_db::SecurityEvent) {
+            if *event == nex_db::SecurityEvent::ListingBudgetExhausted {
+                let _ = self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let dir = TempDir::new("listing-budget");
+    let hits = Arc::new(AtomicU32::new(0));
+    let db = Database::builder(&dir.0)
+        .auth(AuthMode::separate_process())
+        .observer(Count(Arc::clone(&hits)))
+        .open()
+        .unwrap();
+    db.set_realm_policy("users", RealmPolicy::new().listing_budget(2))
+        .unwrap();
+    let ann = sign_up(&db, "ann@example.com");
+    let into = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        % 60_000;
+    if into > 45_000 {
+        std::thread::sleep(Duration::from_millis(60_100 - into as u64));
+    }
+    assert!(db.auth().sessions(ann).unwrap().is_empty());
+    assert!(db.auth().api_keys(ann).unwrap().is_empty());
+    // The refusal comes from the auth process; the event is raised in the
+    // application.
+    assert!(matches!(
+        db.auth().sessions(ann),
+        Err(Error::Busy { what }) if what == "the admin listing budget"
+    ));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+}
+
 type Test = (&'static str, fn());
 
 fn test_seal_and_unseal_while_split() {
@@ -1069,6 +1108,10 @@ const TESTS: &[Test] = &[
     (
         "seal_and_unseal_while_split",
         test_seal_and_unseal_while_split,
+    ),
+    (
+        "the_auth_process_holds_the_listing_budget",
+        test_the_auth_process_holds_the_listing_budget,
     ),
 ];
 

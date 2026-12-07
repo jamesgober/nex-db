@@ -13,7 +13,7 @@ use std::{
 };
 
 use criterion::{BatchSize, Criterion, criterion_group};
-use nex_db::{Database, Entity, SessionSpec};
+use nex_db::{Database, Entity, HashedPassword, RealmPolicy, SessionSpec};
 
 struct TempDb {
     db: Option<Database>,
@@ -145,6 +145,27 @@ fn auth(c: &mut Criterion) {
                 .unwrap()
         });
     });
+    group.finish();
+    list_sessions(c, db, &password);
+}
+
+/// `auth/list_sessions`: an admin listing of an account with one session,
+/// in a realm with no listing limit and in one with a budget it never
+/// reaches. The difference is the cost of the budget check.
+fn list_sessions(c: &mut Criterion, db: &Database, password: &HashedPassword) {
+    let mut group = c.benchmark_group("auth/list_sessions");
+    for (name, policy) in [
+        ("unlimited", RealmPolicy::new().unlimited_listings()),
+        ("budgeted", RealmPolicy::new().listing_budget(u32::MAX)),
+    ] {
+        db.define_realm(name, policy).unwrap();
+        let realm = db.auth_realm(name).unwrap();
+        let account = realm.create_account("list@example.com", password).unwrap();
+        let _ = realm.issue_session(account, SessionSpec::web()).unwrap();
+        let _ = group.bench_function(name, |b| {
+            b.iter(|| realm.sessions(black_box(account)).unwrap());
+        });
+    }
     group.finish();
 }
 

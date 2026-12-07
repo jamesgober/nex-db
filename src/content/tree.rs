@@ -6,7 +6,7 @@
 //! that sorts like the signed number), and the child. The children of one
 //! parent are one range of keys, so `children` never scans entities.
 
-use lsm_db::{Batch, Lsm};
+use super::store::{Batch, Store};
 
 use super::entity::Head;
 use crate::{
@@ -77,7 +77,7 @@ pub(crate) fn put(batch: &mut Batch, collection: u32, head: &Head) {
 }
 
 /// The children of `parent`, lowest order first, ties by record id.
-pub(crate) fn children(store: &Lsm, collection: u32, parent: EntityId) -> Result<Vec<EntityId>> {
+pub(crate) fn children(store: &Store, collection: u32, parent: EntityId) -> Result<Vec<EntityId>> {
     let start = parent_prefix(collection, parent);
     store
         .scan_prefix(&start)?
@@ -112,7 +112,7 @@ mod tests {
             std::process::id(),
             crate::core::now_ms()
         ));
-        let store = Lsm::open(&dir).unwrap();
+        let store = Store::open(lsm_db::Lsm::open(&dir).unwrap(), 1, None).unwrap();
         let apply = |old: Option<&Head>, new: Option<&Head>| {
             let mut batch = Batch::new();
             let _ = change(&mut batch, 1, old, new);

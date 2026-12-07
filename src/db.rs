@@ -83,6 +83,11 @@ struct Engines {
     /// re-key changes it.
     #[cfg(feature = "auth")]
     keys: RwLock<Keys>,
+    /// The content root key, which every space's keys come from: kept
+    /// while sealed (it derives no auth key). `None` with split auth, where
+    /// content is stored in plaintext.
+    #[cfg(feature = "content")]
+    content_root: std::sync::RwLock<Option<crate::content::seal::ContentRoot>>,
     /// True while the database is sealed.
     #[cfg(feature = "auth")]
     sealed: AtomicBool,
@@ -300,6 +305,20 @@ impl Engines {
             return crate::auth::split::rekey(channel, keys);
         }
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each space's keys go into the ring with the realms', and the
+        // spaces take their new keys once it is written.
+        #[cfg(feature = "content")]
+        let spaces = {
+            let mut spaces = Vec::new();
+            self.local_spaces(&mut |engine| {
+                if let Some(keys) = engine.space_keys() {
+                    spaces.push((engine.collection(), keys.to_retire()));
+                }
+            });
+            spaces
+        };
+        #[cfg(not(feature = "content"))]
+        let spaces = Vec::new();
         crate::auth::rekey::rekey(
             &self.dir.join("auth"),
             &self.root,
@@ -307,7 +326,54 @@ impl Engines {
             keys,
             &|f| self.local_realms(f),
             crate::replica::KEY_LABEL,
-        )
+            spaces,
+        )?;
+        #[cfg(feature = "content")]
+        self.content_rekeyed(false);
+        Ok(())
+    }
+
+    /// Every space whose engine is in this process, the default first.
+    #[cfg(feature = "content")]
+    fn local_spaces(&self, f: &mut dyn FnMut(&ContentEngine)) {
+        f(&self.content);
+        for engine in self.spaces.iter().filter_map(std::sync::OnceLock::get) {
+            f(engine);
+        }
+    }
+
+    /// After the key ring changed: the content root again from the root
+    /// key and ring, and every space's keys from it. `retired` when the
+    /// previous generation's keys left the ring.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn content_rekeyed(&self, retired: bool) {
+        if self
+            .content_root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let next = {
+            let root = self.root.read().unwrap_or_else(PoisonError::into_inner);
+            let Some(root) = root.as_ref() else {
+                return;
+            };
+            crate::content::seal::ContentRoot::of(root)
+        };
+        crash_point!();
+        self.local_spaces(&mut |engine| {
+            if retired {
+                engine.retire();
+            } else {
+                engine.rekey_switch(next.space(engine.collection()));
+            }
+        });
+        *self
+            .content_root
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(next);
     }
 
     /// After a re-key: seal the stores again under the new keys (the auth
@@ -318,7 +384,22 @@ impl Engines {
         if self.channel.is_some() {
             return Ok(());
         }
-        crate::auth::rekey::reseal(&|f| self.local_realms(f))
+        crate::auth::rekey::reseal(&|f| self.local_realms(f))?;
+        #[cfg(feature = "content")]
+        self.seal_content()?;
+        Ok(())
+    }
+
+    /// Seal every space's values under its current keys now.
+    #[cfg(feature = "content")]
+    fn seal_content(&self) -> Result<()> {
+        let mut result = Ok(());
+        self.local_spaces(&mut |engine| {
+            if result.is_ok() {
+                result = engine.seal_all();
+            }
+        });
+        result
     }
 
     /// Undo a seal that failed before its mark was written: the root key
@@ -496,9 +577,16 @@ impl Registry for Engines {
                 let dir = dir.join(collection.id.to_string());
                 fs::create_dir(&dir)?;
                 let shares = self.next_shares(true);
+                let keys = self
+                    .content_root
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|c| c.space(collection.id));
                 let engine = ContentEngine::open(
                     &dir.join("store"),
                     collection.id,
+                    keys,
                     Arc::clone(&self.wake),
                     self.budget.store_config(shares),
                     shares,
@@ -546,9 +634,28 @@ impl Registry for Engines {
         if let Some(channel) = &self.channel {
             return crate::auth::split::retire(channel, floor);
         }
-        crate::auth::rekey::retire(&self.dir.join("auth"), &self.root, floor, replica, &|f| {
-            self.local_realms(f)
-        })
+        #[cfg(feature = "content")]
+        let spaces_ready = {
+            let mut ready = true;
+            self.local_spaces(&mut |engine| ready &= engine.ready_to_retire(floor, replica));
+            ready
+        };
+        #[cfg(not(feature = "content"))]
+        let spaces_ready = true;
+        let retired = crate::auth::rekey::retire(
+            &self.dir.join("auth"),
+            &self.root,
+            floor,
+            replica,
+            &|f| self.local_realms(f),
+            spaces_ready,
+        )?;
+        #[cfg(feature = "content")]
+        if retired {
+            self.content_rekeyed(true);
+        }
+        let _ = retired;
+        Ok(())
     }
 }
 
@@ -857,6 +964,8 @@ impl Database {
             Some(()) => false,
             None => crate::auth::is_sealed(&auth_dir),
         };
+        #[cfg(feature = "content")]
+        let content_root = root.as_ref().map(crate::content::seal::ContentRoot::of);
         #[cfg(feature = "auth")]
         let root = if sealed { None } else { root };
         #[cfg(feature = "auth")]
@@ -911,12 +1020,15 @@ impl Database {
             content: ContentEngine::open(
                 &dir.join("content").join("store"),
                 DEFAULT_SPACE.id,
+                content_root.as_ref().map(|c| c.space(DEFAULT_SPACE.id)),
                 Arc::clone(&wake),
                 budget.store_config(shares),
                 shares,
             )?,
             #[cfg(feature = "content")]
             spaces: [const { std::sync::OnceLock::new() }; MAX_EXTRA],
+            #[cfg(feature = "content")]
+            content_root: std::sync::RwLock::new(content_root),
             #[cfg(feature = "content")]
             wake,
             hosting: Mutex::new(()),
@@ -1394,9 +1506,23 @@ impl Database {
                 .filter(|c| c.engine == EngineId::AUTH)
                 .map(|c| c.id)
                 .collect();
+            #[cfg(feature = "content")]
+            let spaces: Vec<u32> = self
+                .inner
+                .core
+                .catalog()
+                .collections()
+                .into_iter()
+                .filter(|c| c.engine == EngineId::CONTENT)
+                .map(|c| c.id)
+                .collect();
             self.commit(|tx| {
                 for &realm in &realms {
                     tx.auth_of(realm).mark_rekeyed()?;
+                }
+                #[cfg(feature = "content")]
+                for &space in &spaces {
+                    tx.content_of(space).mark_rekeyed();
                 }
                 Ok(())
             })?;
@@ -1405,6 +1531,54 @@ impl Database {
         engines.reseal()?;
         self.inner.core.checkpoint(engines, true)?;
         self.inner.observers.security(crate::SecurityEvent::Rekeyed);
+        Ok(())
+    }
+
+    /// Seal all content now: every space's store values still in
+    /// plaintext (content written before 0.9.18) or under the previous
+    /// keys after a re-key, then a checkpoint, which drops the log records
+    /// written in plaintext and records that the stores hold no plaintext.
+    /// Readers and writers go on meanwhile; the pass takes each space's
+    /// write lock for at most 256 values at a time. Without this call
+    /// checkpoints do the same work a few thousand values at a time;
+    /// [`key_status`](Self::key_status) says when it is done.
+    ///
+    /// What stays readable: store keys (paths, unique values, listing and
+    /// schedule rows), the sizes of values and log records, and the
+    /// catalog. Old plaintext copies stay in the stores' older files until
+    /// compaction rewrites them, and in backups taken before.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] from inside a commit's closure, and with split
+    ///   auth (the application process holds no key, and content stays in
+    ///   plaintext).
+    /// - [`Error::Storage`] when a store or the log cannot be written; the
+    ///   pass goes on where it stopped at the next call or checkpoint.
+    #[cfg(feature = "content")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "content")))]
+    pub fn encrypt_content(&self) -> Result<()> {
+        let engines = &self.inner.engines;
+        #[cfg(feature = "auth")]
+        if COMMITTING.with(Cell::get) > 0 {
+            return Err(Error::invalid(
+                "encrypt_content",
+                "called from inside a commit",
+            ));
+        }
+        if engines
+            .content_root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return Err(Error::invalid(
+                "encrypt_content",
+                "with split auth the application holds no key: content stays in plaintext",
+            ));
+        }
+        engines.seal_content()?;
+        self.inner.core.checkpoint(engines, true)?;
         Ok(())
     }
 
@@ -1422,7 +1596,14 @@ impl Database {
             generation: 0,
             finishing: false,
             resealed: 0,
+            content_sealing: false,
+            content_resealed: 0,
         };
+        #[cfg(feature = "content")]
+        engines.local_spaces(&mut |engine| {
+            status.content_sealing |= engine.sealing();
+            status.content_resealed += engine.resealed_values();
+        });
         let mut held = true;
         let _ = engines.local_realms(&mut |engine| {
             match engine.key_generation() {

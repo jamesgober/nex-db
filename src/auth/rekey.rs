@@ -19,7 +19,7 @@ use crate::{
     auth::{AuthEngine, lasting_keys, retiring_keys},
     core::{
         fs,
-        keys::{self, KeyRing, Keys, Root},
+        keys::{self, KeyRing, Keys, Retiring, Root},
         record::Seq,
     },
     db::realm_keys,
@@ -34,6 +34,8 @@ pub struct KeyStatus {
     pub(crate) generation: u32,
     pub(crate) finishing: bool,
     pub(crate) resealed: u64,
+    pub(crate) content_sealing: bool,
+    pub(crate) content_resealed: u64,
 }
 
 impl KeyStatus {
@@ -60,6 +62,26 @@ impl KeyStatus {
     pub fn resealed(&self) -> u64 {
         self.resealed
     }
+
+    /// True while content is still being sealed under the current keys:
+    /// the conversion of content stored in plaintext before 0.9.18, or
+    /// the content part of a re-key. Checkpoints go on with it a few
+    /// thousand values at a time;
+    /// [`Database::encrypt_content`](crate::Database::encrypt_content)
+    /// finishes it at once. False with split auth, where content is stored
+    /// in plaintext, and in a build without the content engine.
+    #[must_use]
+    pub fn content_sealing(&self) -> bool {
+        self.content_sealing
+    }
+
+    /// The content-store values sealed (from plaintext, or again after a
+    /// re-key) in this process, over every space. A pass after a restart
+    /// counts again from 0 and skips what an earlier one sealed.
+    #[must_use]
+    pub fn content_resealed(&self) -> u64 {
+        self.content_resealed
+    }
 }
 
 /// Generations a database can go through: the id of a key holds its
@@ -85,6 +107,7 @@ pub(crate) fn rekey(
     new: &Keys,
     each: EachRealm<'_>,
     ship_label: &[u8],
+    spaces: Vec<(u32, Retiring)>,
 ) -> Result<()> {
     let current = keys.read().unwrap_or_else(PoisonError::into_inner).clone();
     if new.in_dir() && current.in_dir() {
@@ -119,6 +142,7 @@ pub(crate) fn rekey(
             retiring.push((engine.collection(), retiring_keys(&realm)));
             Ok(())
         })?;
+        retiring.extend(spaces);
         let ring = KeyRing {
             generation,
             ship: old.ship_key(ship_label),
@@ -178,24 +202,27 @@ pub(crate) fn reseal(each: EachRealm<'_>) -> Result<()> {
 }
 
 /// After a checkpoint whose lowest mark is `floor`: when every realm holds
-/// nothing under the retiring keys, write the key ring without them, then
-/// drop them. See [`AuthEngine::ready_to_retire`] for `replica`.
+/// nothing under the retiring keys, and `spaces_ready` says the same of
+/// every content space, write the key ring without them, then drop them.
+/// See [`AuthEngine::ready_to_retire`] for `replica`. True when the keys
+/// were dropped.
 pub(crate) fn retire(
     auth_dir: &Path,
     root: &RwLock<Option<Root>>,
     floor: Seq,
     replica: bool,
     each: EachRealm<'_>,
-) -> Result<()> {
+    spaces_ready: bool,
+) -> Result<bool> {
     let mut slot = root.write().unwrap_or_else(PoisonError::into_inner);
     let Some(current) = slot.as_mut() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(ring) = current.ring.as_mut() else {
-        return Ok(());
+        return Ok(false);
     };
-    if ring.retiring.is_empty() {
-        return Ok(());
+    if ring.retiring.is_empty() || !spaces_ready {
+        return Ok(false);
     }
     let mut ready = true;
     each(&mut |engine| {
@@ -203,12 +230,13 @@ pub(crate) fn retire(
         Ok(())
     })?;
     if !ready {
-        return Ok(());
+        return Ok(false);
     }
     let mut next = ring.clone();
     next.retiring.clear();
     keys::write_ring(auth_dir, &current.key, &next)?;
     crash_point!();
     *ring = next;
-    each(&mut |engine| engine.retire())
+    each(&mut |engine| engine.retire())?;
+    Ok(true)
 }

@@ -326,6 +326,34 @@ pub(crate) struct Retiring {
     pub(crate) file: Zeroizing<[u8; 32]>,
 }
 
+/// The id of a key of kind `kind` (the low byte) in key generation
+/// `generation`: generation 0 keeps the ids from before re-keying.
+pub(crate) fn generation_id(kind: u32, generation: u32) -> u32 {
+    (generation << 8) | kind
+}
+
+/// The key `id` names among `current` (of `generation`) and `retiring`.
+/// [`Error::KeyUnavailable`] for a generation this process does not hold.
+pub(crate) fn key_of<'k>(
+    id: u32,
+    kind: u32,
+    generation: u32,
+    current: &'k [u8; 32],
+    retiring: Option<(u32, &'k [u8; 32])>,
+) -> Result<&'k [u8; 32]> {
+    if id & 0xff != kind {
+        return Err(Error::corrupt("a key id", 0));
+    }
+    let wanted = id >> 8;
+    if wanted == generation {
+        return Ok(current);
+    }
+    match retiring {
+        Some((g, key)) if g == wanted => Ok(key),
+        _ => Err(Error::KeyUnavailable),
+    }
+}
+
 /// A database's key ring: what the current root key does not give.
 #[derive(Clone)]
 pub(crate) struct KeyRing {
@@ -602,6 +630,12 @@ impl RootKey {
 
     /// A root of its own for one realm (or other part) named by `label`.
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// A root key of `bytes`, for tests.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> RootKey {
+        RootKey(Zeroizing::new(bytes))
+    }
+
     pub(crate) fn sub(&self, label: &[u8]) -> RootKey {
         RootKey(self.derive(label))
     }

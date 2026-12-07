@@ -191,6 +191,8 @@ fn child_work(dir: &Path, step: &str) {
         }
         #[cfg(outage)]
         "sweep" => sweep::child(dir),
+        #[cfg(outage)]
+        "convert" => sweep::convert_child(dir),
         other => panic!("unknown step {other}"),
     }
 }
@@ -345,7 +347,9 @@ mod sweep {
     use nex_db::Database;
     use outage::failpoint::{self, Action, When};
 
-    use super::{CRASHED, TempDir, check, page_in, realm, run_child, session_in, space};
+    use super::{
+        Ack, CRASHED, TempDir, check, page_in, realm, run_child, session_in, space,
+    };
 
     /// What the swept child does: two runs that end with a clean close
     /// (the second starts with recovery truncating the log, then defines
@@ -389,6 +393,104 @@ mod sweep {
         let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
         workload(dir);
         std::process::exit(0);
+    }
+
+    /// Copy the database 0.9.17 wrote (`tests/fixtures/content-0.9.17`),
+    /// its content in plaintext, to `to`.
+    fn fixture(to: &Path) {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let path = entry.unwrap().path();
+                let target = to.join(path.file_name().unwrap());
+                if path.is_dir() {
+                    copy(&path, &target);
+                } else {
+                    let _ = std::fs::copy(&path, &target).unwrap();
+                }
+            }
+        }
+        copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content-0.9.17"),
+            to,
+        );
+    }
+
+    /// What the conversion sweep's child does, on a copy of the fixture: the
+    /// conversion through checkpoints after every commit, a seal of what is
+    /// left at once, and a re-key that seals it all again.
+    fn convert(dir: &Path) {
+        let db = Database::builder(dir).checkpoint_every(1).open().unwrap();
+        page_in(&db, "site", "/c0");
+        page_in(&db, "docs", "/c1");
+        db.encrypt_content().unwrap();
+        page_in(&db, "site", "/c2");
+        db.rekey(super::next_key(dir)).unwrap();
+        page_in(&db, "docs", "/c3");
+    }
+
+    pub(super) fn convert_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
+        convert(dir);
+        std::process::exit(0);
+    }
+
+    /// Pages the fixture holds: in its stores, and in its log only.
+    fn fixture_pages() -> Vec<Ack> {
+        let page = |space: &str, path: &str| Ack::Page(space.to_owned(), path.to_owned());
+        vec![
+            page("site", "/p-0"),
+            page("site", "/p-299"),
+            page("site", "/p-319"),
+            page("docs", "/d-39"),
+        ]
+    }
+
+    #[test]
+    fn test_every_crash_point_of_a_conversion_leaves_a_database_that_opens() {
+        let _serial = super::serial();
+        let mut at = 1;
+        loop {
+            let dir = TempDir::new(&format!("convert-{at}"));
+            fixture(&dir.0);
+            let run = run_child(&dir.0, "convert", &[("NEX_CRASH_AT", at.to_string())]);
+            assert!(
+                run.code == Some(0) || run.code == Some(CRASHED),
+                "crash point {at}: the conversion failed: {:?} ({:?})",
+                run.failure,
+                run.code
+            );
+            let finished = run.code == Some(0);
+            let mut acks = fixture_pages();
+            acks.extend(run.acks);
+            let touch = run_child(&dir.0, "touch", &[]);
+            assert_eq!(
+                touch.code,
+                Some(0),
+                "crash point {at}: the database did not reopen: {:?}",
+                touch.failure
+            );
+            acks.extend(touch.acks);
+            check(&dir.0, &acks).unwrap_or_else(|e| panic!("crash point {at}: {e}"));
+            // Whatever the crash interrupted finishes: the conversion, and
+            // a re-key down to retiring its previous keys.
+            let db = super::open_db(&dir.0).unwrap();
+            db.encrypt_content().unwrap();
+            let status = db.key_status().unwrap();
+            assert!(
+                !status.content_sealing() && !status.finishing(),
+                "crash point {at}: not finished: {status:?}"
+            );
+            drop(db);
+            if finished {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 20, "only {at} crash points");
+        println!("{at} crash points of a conversion checked");
     }
 
     #[test]

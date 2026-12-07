@@ -4,6 +4,10 @@
 # `rustfmt.toml` pins `newline_style = "Unix"`.
 * text=auto eol=lf
 
+# A database written by an earlier version, for upgrade tests: bytes as
+# they are.
+/tests/fixtures/** binary
+
 # Keep development-only paths out of `git archive` source tarballs.
 /.dev             export-ignore
 /.github          export-ignore

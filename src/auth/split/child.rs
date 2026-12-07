@@ -226,6 +226,7 @@ impl Host {
             keys,
             &|f| self.each(f),
             crate::replica::KEY_LABEL,
+            Vec::new(),
         )?;
         crash_point!();
         crate::auth::rekey::reseal(&|f| self.each(f))
@@ -234,9 +235,15 @@ impl Host {
     /// Retire the previous key generation when nothing is under it.
     fn retire(&self, floor: crate::core::record::Seq) -> Result<()> {
         // Split auth has no replicas.
-        crate::auth::rekey::retire(&self.dir.join("auth"), &self.root, floor, false, &|f| {
-            self.each(f)
-        })
+        crate::auth::rekey::retire(
+            &self.dir.join("auth"),
+            &self.root,
+            floor,
+            false,
+            &|f| self.each(f),
+            true,
+        )
+        .map(|_| ())
     }
 
     /// Unseal (the root key fetched again), or undo a seal that failed

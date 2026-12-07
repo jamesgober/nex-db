@@ -59,7 +59,7 @@ use crate::{
         codec::{Reader, Writer},
         conflict::ConflictTable,
         fs,
-        keys::{LASTING, Lasting, RealmKeys, Retiring},
+        keys::{LASTING, Lasting, RealmKeys, Retiring, generation_id, key_of},
         now_ms,
         pipeline::SnapshotGuard,
         record::{SEALED, Section, Seq},
@@ -294,34 +294,6 @@ pub(crate) fn lasting_keys(keys: &RealmKeys) -> Lasting {
     keys.lasting
         .clone()
         .unwrap_or_else(|| Lasting(std::array::from_fn(|i| keys.root.derive(LASTING_LABELS[i]))))
-}
-
-/// The id of a key of kind `kind` (the low byte) in key generation
-/// `generation`: generation 0 keeps the ids from before re-keying.
-fn generation_id(kind: u32, generation: u32) -> u32 {
-    (generation << 8) | kind
-}
-
-/// The key `id` names among `current` (of `generation`) and `retiring`.
-/// [`Error::KeyUnavailable`] for a generation this process does not hold.
-fn key_of<'k>(
-    id: u32,
-    kind: u32,
-    generation: u32,
-    current: &'k [u8; 32],
-    retiring: Option<(u32, &'k [u8; 32])>,
-) -> Result<&'k [u8; 32]> {
-    if id & 0xff != kind {
-        return Err(Error::corrupt("a key id", 0));
-    }
-    let wanted = id >> 8;
-    if wanted == generation {
-        return Ok(current);
-    }
-    match retiring {
-        Some((g, key)) if g == wanted => Ok(key),
-        _ => Err(Error::KeyUnavailable),
-    }
 }
 
 /// First byte of a sealed account-store value. Plain values from 0.1 and 0.2

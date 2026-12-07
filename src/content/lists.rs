@@ -18,7 +18,7 @@
 
 use std::{collections::HashMap, fmt, ops::Bound};
 
-use lsm_db::{Batch, Lsm};
+use super::store::{Batch, Store};
 
 use super::{entity::Head, locale::Locale};
 use crate::{
@@ -433,7 +433,7 @@ pub(crate) type Place = (u64, [u8; 16]);
 /// one when more may follow: one scan of `limit + 1` rows, more only when a
 /// sticky-first listing skips the ordinary rows of sticky entities.
 pub(crate) fn page(
-    store: &Lsm,
+    store: &Store,
     collection: u32,
     listing: &Listing,
     after: Option<Place>,
@@ -520,7 +520,7 @@ mod tests {
     /// changes as the engine does.
     struct Store {
         dir: std::path::PathBuf,
-        lsm: Option<Lsm>,
+        lsm: Option<crate::content::store::Store>,
         heads: HashMap<EntityId, Head>,
     }
 
@@ -529,7 +529,10 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("nex-db-lists-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            let lsm = Some(Lsm::open(&dir).unwrap());
+            let lsm = Some(
+                crate::content::store::Store::open(lsm_db::Lsm::open(&dir).unwrap(), 1, None)
+                    .unwrap(),
+            );
             Store {
                 dir,
                 lsm,
@@ -537,7 +540,7 @@ mod tests {
             }
         }
 
-        fn lsm(&self) -> &Lsm {
+        fn lsm(&self) -> &crate::content::store::Store {
             self.lsm.as_ref().unwrap()
         }
 

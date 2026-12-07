@@ -190,7 +190,8 @@ realm count times:        collection u32, then the realm's nine lasting keys
                           export signing seed
 retiring count u16        0 once the previous keys are retired
 retiring count times:     collection u32, generation u32, log seal key [32],
-                          file key [32]
+                          file key [32] (a realm's, or from 0.9.18 a
+                          space's: see Content keys)
 ```
 
 A realm's lasting keys are those its first root key derived; a realm
@@ -371,10 +372,60 @@ sessions.
 | `collection, 'r', site, 0, path` | a route |
 | `collection, 'b', target rid [16], source rid [16]` | empty: `source` refers to `target` (a draft or published field); `referenced_by` reads the target's prefix |
 | `collection, 'm'` | the space's settings: `format u8 (1)`, `default locale`, `chain count u8`, then per chain `locale`, `count u8`, and that many `locale` |
-
 | `collection, 't'` | the space's types: `format u8 (3)`, `type count u16`, then per type `name str16`, `singleton u8`, `field count u16`, per field `name str16`, `kind u8` (1 text, 2 int, 3 bool, 4 account, 5 entity, 6 list, 7 terms), `flags u8` (bit 0 unique; bits 1 and 2 the reference rule of an entity or terms field: 0 none, 1 restrict, 2 detach, 3 cascade), then `taxonomy count u16` and per terms field `name str16`, `taxonomy str16`, then `searchable count u16` and per searchable field `name str16`, `weight u8` (1 to 10). Format 1 has no taxonomies; formats 1 and 2 have no searchable fields |
 
 A locale is stored as `length u8` and its ASCII tag (at most 15 bytes).
+
+From 0.9.18 the values of the `e`, `v`, `r`, `m`, and `t` rows are sealed
+(content keys, below):
+
+```text
+0xE0 u8                   no plaintext value starts with it (they start
+                          with their format byte, 1 to 6)
+key id u32                generation << 8 | 2
+nonce [24]
+ciphertext                the value as above, encrypted
+tag [16]
+```
+
+XChaCha20-Poly1305 under the space's file key, with the row's store key as
+associated data, so a value moved to another key fails to open. A sealed
+value is 45 bytes longer than its plaintext. The other rows (listing, page
+tree, schedule, unique value, and reference rows) hold ids or flags in
+their values and are not sealed. Every key stays readable: a route's site
+and path, a unique field's type, field name, and value, a listing row's
+site, type, locale, author, and times, a schedule row's time and locale,
+and a page tree row's order. So do the sizes of values and log sections,
+and the catalog (collection names and space settings).
+
+| Key | Value |
+|---|---|
+| `\0meta/sealed` | sealed under the file key as above, its key as associated data: `u64`, the sequence number from which every content section is sealed. Written by the checkpoint after a pass finds no plaintext value left and the store's mark is past every plaintext section; from then on a plaintext value in a sealed row, or a plaintext section after that sequence number, is damage |
+
+A store written before 0.9.18 holds plaintext values until a pass seals
+them: checkpoints run it 16 batches of 256 values at a time, and
+`Database::encrypt_content` runs it to the end. The pass reads a batch
+again under the store's write lock before it writes, so no commit applies in
+between. Old plaintext copies stay in the store's older files until
+compaction rewrites them, and plaintext log sections in the log's current
+segment file until the log moves past it.
+
+### Content keys (0.9.18)
+
+```text
+content root   = keyed BLAKE3(root key of generation g, "nex-db 2026 content root")
+space root     = keyed BLAKE3(content root, "nex-db 2026 content space " || collection u32 big-endian)
+log seal key   = keyed BLAKE3(space root, "nex-db 2026 content log seal")   key id g << 8 | 1
+file key       = keyed BLAKE3(space root, "nex-db 2026 content file")       key id g << 8 | 2
+```
+
+The content root derives no auth key, so a sealed database keeps it in
+memory: spaces go on, and can be defined, while sealed. A re-key writes each
+space's previous log seal key and file key into `auth/keyring`'s retiring
+list under the space's collection id, as for realms, and drops them once
+every space's values are sealed again under the new keys and the log holds
+no section under the old ones. With split auth the application process
+holds no root key, and content is stored in plaintext.
 
 Routes are read from the route records; memory holds a bounded cache of
 them, empty at open. Format 1 entity records have no route record: one is

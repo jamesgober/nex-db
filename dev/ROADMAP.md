@@ -166,8 +166,9 @@ What a first production deploy on a shared host needs.
 - [x] Online re-keying, in 0.9.15 (D-157).
 - [x] A limit on sessions per account, in 0.9.16 (D-158).
 - [x] 0.9.17: `Keys::secret`, a root key supplied by the caller and held only in memory; backups taken after moving off the in-directory key hold no key material (D-159).
-- [ ] 0.9.18: content encryption at rest under the root key and the key ring: content values and log sections sealed under per-generation keys, an online re-key covering content, and an online, crash-safe, resumable in-place conversion of a plaintext store with progress in `key_status`. Store keys (paths, index entries) stay readable in this step, documented exactly.
-- [ ] Secure deletion at compaction (moved ahead of the other items below; it also drops the plaintext versions a conversion leaves in older store files).
+- [x] 0.9.18: content encryption at rest under the root key and the key ring: content values and log sections sealed under per-generation keys, an online re-key covering content, and an online, crash-safe, resumable in-place conversion of a plaintext store with progress in `key_status` (D-160). Store keys (paths, index entries) stay readable in this step, documented in `docs/API.md`.
+- [ ] Secure deletion at compaction (moved ahead of the other items below). It also drops the plaintext a conversion leaves behind: older store files (with a compaction the application can force) and the log's current segment, which the log keeps until it moves past it.
+- [ ] Key protection for store keys (keyed digests or deterministic encryption), with its range-scan cost and how ordered indexes keep working, after secure deletion.
 - [ ] Key protection: store keys as keyed digests or deterministic encryption, with what each costs for range scans and how ordered indexes keep working.
 - Moved from 0.8 (`PLAN.md` D-128): secure deletion at compaction, the preview index (`resolve_draft`), device-bound sessions, the P2 items.
 - [x] lsm-db 1.4 (its data-safety fixes: no run deleted without a manifest, a directory lock, a checked footer, no stale write-ahead log replay), in 0.8.1.

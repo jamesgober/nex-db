@@ -236,7 +236,10 @@ fn test_content_from_0_9_17_converts_in_place_while_in_use() {
     // Heads, revisions, and routes of 340 pages, and each space's settings.
     assert!(status.content_resealed() >= 3 * 340);
     for n in [0, 177, 299, 300, 319] {
-        assert_eq!(body(&db, &format!("/p-{n}")).unwrap(), format!("{BODY} {n}"));
+        assert_eq!(
+            body(&db, &format!("/p-{n}")).unwrap(),
+            format!("{BODY} {n}")
+        );
     }
     assert_eq!(docs_body(&db, "/d-39").unwrap(), format!("{BODY} 39"));
     assert!(body(&db, &format!("/during-{}", written - 1)).is_some());

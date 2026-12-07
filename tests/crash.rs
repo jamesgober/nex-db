@@ -347,9 +347,7 @@ mod sweep {
     use nex_db::Database;
     use outage::failpoint::{self, Action, When};
 
-    use super::{
-        Ack, CRASHED, TempDir, check, page_in, realm, run_child, session_in, space,
-    };
+    use super::{Ack, CRASHED, TempDir, check, page_in, realm, run_child, session_in, space};
 
     /// What the swept child does: two runs that end with a clean close
     /// (the second starts with recovery truncating the log, then defines

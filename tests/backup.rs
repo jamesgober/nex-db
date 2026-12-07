@@ -246,3 +246,100 @@ fn test_revocations_after_the_restore_point_stay() {
         assert!(db.auth().account(ann).unwrap().is_some());
     }
 }
+
+/// Whether any file under `dir` holds `key`'s bytes.
+fn holds(dir: &Path, key: &[u8; 32]) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            holds(&path, key)
+        } else {
+            std::fs::read(&path).unwrap().windows(32).any(|w| w == key)
+        }
+    })
+}
+
+fn signs_in(db: &Database, who: &str) -> bool {
+    matches!(
+        db.auth()
+            .sign_in(who, PASSWORD, SessionSpec::web())
+            .unwrap(),
+        nex_db::SignIn::Success { .. }
+    )
+}
+
+/// A key the application derived; never written by nex-db.
+const SECRET: [u8; 32] = [
+    0x3a, 0x91, 0x0c, 0x5e, 0xd2, 0x47, 0x88, 0x1f, 0x6b, 0xe0, 0x24, 0x7d, 0xb3, 0x59, 0x0a, 0xc6,
+    0x12, 0x9f, 0x4e, 0x73, 0xa8, 0x2d, 0xf1, 0x66, 0x05, 0xbc, 0x38, 0xd9, 0x7a, 0x41, 0xe5, 0x93,
+];
+
+fn secret() -> nex_db::Keys {
+    nex_db::Keys::secret(&mut SECRET.clone())
+}
+
+#[test]
+fn test_a_database_under_a_secret_key_keeps_no_key_on_disk_or_in_backups() {
+    let t = TempDir::new("secret");
+    let db = Database::builder(t.at("db")).keys(secret()).open().unwrap();
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = page(&db, "/a");
+    let _ = db.backup(t.at("backup")).unwrap();
+    drop(db);
+    assert!(!t.at("db").join("auth").join("keys").exists());
+    assert!(!holds(&t.at("db"), &SECRET));
+    assert!(!holds(&t.at("backup"), &SECRET));
+
+    let _ = nex_db::restore(t.at("backup"), t.at("restored"), RestorePoint::Latest).unwrap();
+    // Only the same bytes open it.
+    for keys in [
+        nex_db::Keys::in_directory(),
+        nex_db::Keys::secret(&mut [9; 32]),
+        nex_db::Keys::secret(&mut [0; 32]),
+    ] {
+        assert!(matches!(
+            Database::builder(t.at("restored")).keys(keys).open(),
+            Err(Error::KeyUnavailable)
+        ));
+    }
+    let db = Database::builder(t.at("restored"))
+        .keys(secret())
+        .open()
+        .unwrap();
+    assert!(signs_in(&db, "ann@example.com"));
+    assert!(resolves(&db, "/a"));
+}
+
+#[test]
+fn test_moving_to_a_secret_key_leaves_later_backups_without_key_material() {
+    let t = TempDir::new("to-secret");
+    let db = open(&t.at("db"));
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = page(&db, "/a");
+    let file = std::fs::read(t.at("db").join("auth").join("keys")).unwrap();
+    let mut old = [0u8; 32];
+    old.copy_from_slice(&file[2..34]);
+    // A backup with the key in the directory holds it.
+    let _ = db.backup(t.at("before")).unwrap();
+    assert!(holds(&t.at("before"), &old));
+
+    db.rekey(secret()).unwrap();
+    assert!(!t.at("db").join("auth").join("keys").exists());
+    let _ = db.backup(t.at("after")).unwrap();
+    drop(db);
+    for dir in ["db", "after"] {
+        assert!(!holds(&t.at(dir), &old));
+        assert!(!holds(&t.at(dir), &SECRET));
+    }
+    let _ = nex_db::restore(t.at("after"), t.at("restored"), RestorePoint::Latest).unwrap();
+    assert!(matches!(
+        Database::builder(t.at("restored")).open(),
+        Err(Error::KeyUnavailable)
+    ));
+    let db = Database::builder(t.at("restored"))
+        .keys(secret())
+        .open()
+        .unwrap();
+    assert!(signs_in(&db, "ann@example.com"));
+    assert!(resolves(&db, "/a"));
+}

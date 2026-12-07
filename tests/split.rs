@@ -738,6 +738,12 @@ fn test_split_auth_refuses_a_key_from_the_environment() {
         .auth(AuthMode::separate_process())
         .open();
     assert!(matches!(opened, Err(Error::Invalid { field: "keys", .. })));
+    // Key bytes the application holds, likewise (0.9.17).
+    let opened = Database::builder(t.at("db"))
+        .keys(Keys::secret(&mut [7; 32]))
+        .auth(AuthMode::separate_process())
+        .open();
+    assert!(matches!(opened, Err(Error::Invalid { field: "keys", .. })));
 }
 
 fn test_threads_share_the_channel() {
@@ -1083,6 +1089,7 @@ fn test_rekey_while_split() {
     // The auth process reads the key; an environment variable is refused
     // as for any key with split auth.
     assert!(db.rekey(Keys::env("NEX_DB_SPLIT_REKEY_UNSET")).is_err());
+    assert!(db.rekey(Keys::secret(&mut [7; 32])).is_err());
     db.rekey(key("b")).unwrap();
     assert!(matches!(
         db.auth().validate(&token).unwrap(),

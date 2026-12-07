@@ -202,6 +202,7 @@ From 0.3 the builder configures what `open` takes by default:
 |---|---|---|
 | `Database::builder(dir)` | 0.3 | |
 | `.keys(Keys::file(path))`, `Keys::env(var)`, `Keys::in_directory()` | 0.3 | `Keys::in_directory()` |
+| `.keys(Keys::secret(&mut [u8; 32]))`: key bytes the application holds; nex-db keeps its own copy and zeroes the buffer | 0.9.17 | |
 | `.keys(Keys::vault(name))`: the OS keychain | planned | |
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
 | `.max_snapshot_age(Duration)` | planned (fixed at the default until then) | 60 s |
@@ -232,8 +233,24 @@ budget bounds them; only each run's top level stays in memory
 entities). The search index (with searchable fields) grows with the data.
 An auth engine in a separate process keeps lsm-db's own defaults.
 
-Keys are named, never given in configuration. A key the database needs and
-cannot get keeps it closed (`Error::KeyUnavailable`).
+Keys are named, or (0.9.17) given as bytes by the application, never
+written in configuration. A key the database needs and cannot get keeps it
+closed (`Error::KeyUnavailable`).
+
+`Keys::secret` is for a key the application derives from a secret of its own
+or fetches from a key service. nex-db never writes it to disk, so the same
+bytes must be given at every open, and nothing else opens the database. A
+key of 32 zero bytes is refused as a buffer that was never filled.
+
+What a backup holds of the key depends on its source: `Keys::in_directory`
+keeps the key file in the directory, and a backup copies it; with
+`Keys::file` outside the directory, `Keys::env`, or `Keys::secret`, neither
+the directory nor a backup holds key material. To move an existing
+database off the key in its directory, re-key it (`db.rekey(Keys::secret(&mut
+key))`): the key file is overwritten and deleted, and backups taken from
+then on hold no key. Backups taken before still hold the old key; destroy
+them. A restored backup opens with the key the database had when the
+backup was taken, from any source that gives the same bytes.
 
 Commits never wait for a timer: a commit is written and synced as soon as no
 other batch is being written, and commits that arrive meanwhile share the next
@@ -669,7 +686,7 @@ valid), and the shipment key of read replicas.
 The steps, each one safe to crash after:
 
 1. The new key is read from `keys`. A `Keys::file` that does not exist yet
-   is created with a new random key.
+   is created with a new random key; `Keys::secret` is never written.
 2. The key ring `auth/keyring` is written, sealed under the new key. It
    holds what the new key does not give: the keys that do not change and,
    for now, the previous encryption keys. From here only the new key opens
@@ -764,7 +781,8 @@ commit across auth and content is still one record of one log, so it stays
 atomic. Split auth takes the key from a file (`Keys::file`, or
 `Keys::in_directory`); since 0.8 it refuses `Keys::env`, because the auth
 process inherits its environment from the application, which would then hold
-the key in its environment for its whole life.
+the key in its environment for its whole life, and since 0.9.17
+`Keys::secret`, whose bytes the application holds.
 
 What the split defends against: a bug in the application that discloses its
 memory (a buffer over-read, a leaked core dump) shows no auth key, no

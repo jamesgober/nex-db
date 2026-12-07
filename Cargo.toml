@@ -209,6 +209,10 @@ name = "rekey"
 required-features = ["auth", "content"]
 
 [[test]]
+name = "content_encryption"
+required-features = ["auth", "content"]
+
+[[test]]
 name = "erasure"
 required-features = ["auth"]
 

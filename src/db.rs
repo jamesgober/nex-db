@@ -1323,7 +1323,8 @@ impl Database {
     /// 3. Every realm seals new log sections, account-store values, and the
     ///    session checkpoint under its new keys. A key file inside the
     ///    directory ([`Keys::in_directory`]) that is no longer the source
-    ///    is deleted.
+    ///    is overwritten with zeros and deleted. On SSDs, copy-on-write
+    ///    file systems, or disks with snapshots, copies of it may remain.
     /// 4. The account store's values sealed under the previous file key,
     ///    and the data key file, are sealed again under the new one; then a
     ///    checkpoint.
@@ -1339,6 +1340,10 @@ impl Database {
     /// of the values sealed again stay in the account store's older files
     /// until compaction rewrites them, and a backup taken before the re-key
     /// still opens with the old key.
+    ///
+    /// After a key may have leaked, a re-key protects what is written from
+    /// then on, not copies taken before it: destroy backups taken under the
+    /// old key, or restore each into a new directory and re-key it.
     ///
     /// A read replica of a re-keyed primary stops receiving with
     /// [`Error::KeyUnavailable`] at the first auth change under the new

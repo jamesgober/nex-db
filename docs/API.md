@@ -713,6 +713,15 @@ What it does not do:
 - A backup taken before a re-key still opens with the previous key, and an
   incremental backup into its directory is refused: back up into a new one.
 - The digest keys, audit keys, and shipment key stay as they were.
+- Overwriting the old key file with zeros does not reliably erase it on
+  SSDs (wear levelling), copy-on-write filesystems, or disks with
+  snapshots, and backups of the machine may hold copies of it.
+
+After a key may have leaked, a re-key protects what is written from then
+on: once it finishes, nothing the database reads is under the old key. It
+does not protect copies taken before it. Destroy backups taken under the
+old key, or restore each into a new directory and re-key it, and treat any
+snapshot or machine backup that holds the old key file as holding the key.
 
 The cost on the hot paths: an auth commit reads one more atomic value, and a
 replica reads one key id per auth part of a shipped commit. The re-key

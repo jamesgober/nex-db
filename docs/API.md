@@ -53,9 +53,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.14" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.15" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.14", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.15", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -576,7 +576,8 @@ every session of the account in the same commit.
 
 Every security write a commit applies (an account created or erased, a
 session issued, rotated, revoked, or evicted, a sign-out everywhere, a
-password, identifier, role, or standing changed, a decoy planted) adds an
+password, identifier, role, or standing changed, a decoy planted, and from
+0.9.15 a re-key) adds an
 event to the realm's hash-chained audit log in the same commit. A failed
 sign-in commits nothing, so it is not in the log; failures are counted in
 memory for the lock-out (see `verify_password`). The chain is keyed (BLAKE3
@@ -643,6 +644,94 @@ for running snapshots, which are sealed values. The cost: a session check
 reads the keys under a read lock of its thread's own stripe (32 stripes per
 realm, each on its own cache line), about 18 ns more per check on one
 thread and within the machine's spread on eight.
+
+### Re-keying (0.9.15)
+
+`db.rekey(keys)` moves the database to a new root key while it serves
+calls. From the call on it opens only with the new key; give the same
+source to `Builder::keys` at the next open.
+
+| Call | Since | Grade |
+|---|---|---|
+| `db.rekey(keys: Keys) -> Result<()>` | 0.9.15 | defence |
+| `replica.rekey(keys: Keys) -> Result<()>` | 0.9.15 | defence |
+| `db.key_status() -> Option<KeyStatus>`, `replica.key_status()`: `generation()` (the number of re-keys), `finishing()` (the previous keys are still held), `resealed()` (values the re-key under way has sealed again in this process); `None` while sealed and with split auth | 0.9.15 | defence |
+
+What changes: every realm's encryption keys, which seal the auth parts of
+the log, the account store's values, the session checkpoint, and the
+accounts' data keys. What does not: the keyed digests of tokens, API keys,
+recovery codes, passkey credential ids, and identifiers (nex-db keeps only
+the digests, so it cannot compute them again under a new key), the audit
+chain's keys and the audit export signing key (an auditor's public key stays
+valid), and the shipment key of read replicas.
+
+The steps, each one safe to crash after:
+
+1. The new key is read from `keys`. A `Keys::file` that does not exist yet
+   is created with a new random key.
+2. The key ring `auth/keyring` is written, sealed under the new key. It
+   holds what the new key does not give: the keys that do not change and,
+   for now, the previous encryption keys. From here only the new key opens
+   the database.
+3. Every realm takes its new keys. A key file inside the directory
+   (`Keys::in_directory`) that is no longer the source is overwritten with
+   zeros, synced, and deleted.
+4. One commit adds a `keys.rekeyed` event to every realm's audit chain.
+5. The account store's values are sealed again under the new keys, a
+   page of 256 at a time, and the data key file is written again whole
+   beside the old one and renamed over it; then a checkpoint.
+6. Once nothing the database may read again is under the previous keys
+   (usually at that checkpoint), the ring is written without them.
+
+`rekey` returns when step 5 is done; another thread can follow it with
+`key_status`. After a crash or a restart the database opens with the new
+key and finishes at its next checkpoint: the pass skips what is already
+under the new keys. The keys a re-key retires are dropped from memory
+(they are zeroed when dropped) and from the ring.
+
+Work staged before a re-key and committed after it runs its closure again
+(a conflict), so the log never holds a commit under the previous keys after
+one under the new keys.
+
+Refusals: `Error::Invalid` for the current key again, for
+`Keys::in_directory` when that is already the source, while the previous
+re-key is still finishing (retry after a checkpoint), and from inside a
+commit's closure; `Error::Sealed` while sealed; `Error::KeyUnavailable` when
+the new key cannot be read. With split auth the auth process reads the new
+key, so `Keys::env` is refused as at open. Raises `SecurityEvent::Rekeyed`.
+
+A read replica refuses the first commit under keys it does not hold with
+`Error::KeyUnavailable`, after committing the ones before it; re-key it with
+the primary's new key and receive again. A replica re-keyed before its
+primary keeps following too. Both need the same keys in the same order.
+
+What it does not do:
+
+- Old versions of the values sealed again stay in the account store's older
+  files until compaction rewrites them, and freed file blocks keep what they
+  held until the disk reuses them.
+- A backup taken before a re-key still opens with the previous key, and an
+  incremental backup into its directory is refused: back up into a new one.
+- The digest keys, audit keys, and shipment key stay as they were.
+- Overwriting the old key file with zeros does not reliably erase it on
+  SSDs (wear levelling), copy-on-write filesystems, or disks with
+  snapshots, and backups of the machine may hold copies of it.
+
+After a key may have leaked, a re-key protects what is written from then
+on: once it finishes, nothing the database reads is under the old key. It
+does not protect copies taken before it. Destroy backups taken under the
+old key, or restore each into a new directory and re-key it, and treat any
+snapshot or machine backup that holds the old key file as holding the key.
+
+The cost on the hot paths: an auth commit reads one more atomic value, and a
+replica reads one key id per auth part of a shipped commit. The re-key
+itself runs beside other calls: its pass holds the lock that applies
+account changes for at most 256 values at a time, and the data key file's
+lock only to seal again the slots written while it was copied and to swap
+the file. On a store of 1,000,000 accounts, measured on Windows with a
+release build, a re-key took 6.6 s. During it, the p99 of an account read
+rose from 22.5 µs to 59.4 µs and of a session check from 288 ns to 400 ns;
+a commit's did not change.
 
 ### Transactions
 
@@ -1126,9 +1215,9 @@ identifier no account has), `LockedOut { account }`, `SignInBlocked`,
 `RevokedSessionPresented`, `CanaryRequested` (a canary path was resolved; the
 path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
-redeemed), since 0.9.13 `Sealed` and `Unsealed`, and since 0.9.14
+redeemed), since 0.9.13 `Sealed` and `Unsealed`, since 0.9.14
 `ListingBudgetExhausted` (an admin listing was refused by its realm's
-listing budget). Observers run on the calling thread, so they hand
+listing budget), and since 0.9.15 `Rekeyed` (the database was re-keyed). Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 
@@ -1148,7 +1237,9 @@ to the last. If a checkpoint has dropped log records the backup lacks, the
 call fails and a new directory is needed: back up more often than the log
 fills `checkpoint_every`. Auth data stays sealed as the database stores it;
 content is copied as stored. The root key is in the backup only for a
-database whose key lives in its own directory (`BackupInfo::holds_key()`).
+database whose key lives in its own directory (`BackupInfo::holds_key()`);
+the key ring of a re-keyed database is copied, and a backup and a re-key
+wait for each other.
 `BackupInfo` also gives `position()`, `base()`, and `incremental()`.
 
 `restore` builds a new database in an empty directory, opened with the same
@@ -1199,6 +1290,7 @@ assert!(replica.content().get(id)?.is_some());
 | `nex_db::open_replica(dir) -> Result<Replica>`, `Builder::open_replica()` | 0.8 | P1 |
 | `replica.receive(from: &mut impl Read) -> Result<Position>` | 0.8 | P1 |
 | `replica.position()`, `auth()`, `content()`, `read(..)`, `feed(after)`, `health()`, `path()` | 0.8 | P1 |
+| `replica.rekey(keys)`: see [Re-keying](#re-keying-0915) | 0.9.15 | defence |
 
 - **Sealed end to end.** Every frame of a shipment is encrypted and
   authenticated (XChaCha20-Poly1305) under a key both databases derive from
@@ -1239,7 +1331,7 @@ ever contains a token, password, hash, or key.
 | `Conflict` | NEX-1002 | 0.1 | retries ran out under contention | retry later |
 | `Busy { what }` | NEX-1003 | 0.1 | a bounded resource is full: hashing slots, the session table; from 0.3 the commit queue; from 0.9.14 a realm's listing budget | back off |
 | `Invalid { field, reason }` | NEX-1004 | 0.1 | a value breaks its rule | fix the input |
-| `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read | restore the key or its source |
+| `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read, or is not the database's; from 0.9.15 also a replica received a commit under keys of a re-key it has not had | restore the key or its source; re-key the replica |
 | `Locked` | NEX-1006 | 0.1 | another owner holds the directory | stop it, or use another directory |
 | `Corrupt { what, at }` | NEX-1007 | 0.1 | stored data failed a check | restore from a backup |
 | `Storage { what, source }` | NEX-1008 | 0.1 | the operating system refused, or a write could not be made durable | check the disk; restart |

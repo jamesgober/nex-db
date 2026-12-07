@@ -179,6 +179,20 @@ impl Versions {
         Ok(Some(prior))
     }
 
+    /// True when any kept version's value satisfies `f`.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) fn any(&self, f: impl Fn(&[u8]) -> bool) -> bool {
+        if self.tracked.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .flatten()
+            .any(|(_, value)| value.as_deref().is_some_and(&f))
+    }
+
     /// True when any key is tracked; false lets a caller skip building a
     /// key to ask with.
     #[cfg_attr(not(feature = "content"), allow(dead_code))]

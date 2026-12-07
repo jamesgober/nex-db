@@ -75,19 +75,23 @@ const MAX_EXTRA: usize = 15;
 struct Engines {
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     dir: PathBuf,
-    /// The root key; `None` with split auth, where only the auth process
-    /// holds it, and while the database is sealed.
+    /// The root key and the key ring; `None` with split auth, where only
+    /// the auth process holds them, and while the database is sealed.
     #[cfg(feature = "auth")]
-    root: RwLock<Option<keys::RootKey>>,
-    /// Where the root key comes from, to fetch it again at an unseal.
+    root: RwLock<Option<keys::Root>>,
+    /// Where the root key comes from, to fetch it again at an unseal; a
+    /// re-key changes it.
     #[cfg(feature = "auth")]
-    keys: Keys,
+    keys: RwLock<Keys>,
     /// True while the database is sealed.
     #[cfg(feature = "auth")]
     sealed: AtomicBool,
     /// One seal or unseal at a time.
     #[cfg(feature = "auth")]
     sealing: Mutex<()>,
+    /// Held by a re-key (written) and a backup (read), so a backup copies
+    /// the key files of one generation.
+    rekeying: std::sync::RwLock<()>,
     #[cfg(feature = "auth")]
     max_sessions: usize,
     /// The channel to the auth process, with split auth.
@@ -174,20 +178,20 @@ impl Engines {
             .find(|e| e.collection() == collection)
     }
 
-    /// The root key of named realm `collection`: `None` while sealed.
+    /// The keys of named realm `collection`: `None` while sealed.
     ///
     /// # Errors
     ///
     /// [`Error::KeyUnavailable`] when this process holds no root key and
     /// the database is not sealed (split auth).
     #[cfg(feature = "auth")]
-    fn realm_root(&self, collection: u32) -> Result<Option<keys::RootKey>> {
+    fn realm_keys(&self, collection: u32) -> Result<Option<keys::RealmKeys>> {
         if self.sealed.load(Ordering::Acquire) {
             return Ok(None);
         }
         let root = self.root.read().unwrap_or_else(PoisonError::into_inner);
         match root.as_ref() {
-            Some(root) => Ok(Some(realm_root(root, collection))),
+            Some(root) => Ok(Some(realm_keys(root, collection))),
             None => Err(Error::KeyUnavailable),
         }
     }
@@ -257,15 +261,9 @@ impl Engines {
     /// The sealed mark is removed once every realm holds its keys and has
     /// written its session checkpoint.
     #[cfg(feature = "auth")]
-    fn unseal_with(&self, root: keys::RootKey) -> Result<()> {
+    fn unseal_with(&self, root: keys::Root) -> Result<()> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
-        self.local_realms(&mut |engine| {
-            if engine.collection() == DEFAULT_REALM.id {
-                engine.unseal(&root)
-            } else {
-                engine.unseal(&realm_root(&root, engine.collection()))
-            }
-        })?;
+        self.local_realms(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))?;
         crash_point!();
         crate::auth::clear_sealed(&self.dir.join("auth"))?;
         *self.root.write().unwrap_or_else(PoisonError::into_inner) = Some(root);
@@ -285,7 +283,42 @@ impl Engines {
             self.sealed.store(false, Ordering::Release);
             return Ok(());
         }
-        self.unseal_with(keys::root_key(&self.keys, &self.dir.join("auth"), false)?)
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.unseal_with(keys::root_key(&keys, &self.dir.join("auth"), false)?)
+    }
+
+    /// Re-key: a new root key from `keys`, and new encryption keys for
+    /// every realm.
+    #[cfg(feature = "auth")]
+    fn rekey(&self, keys: &Keys) -> Result<()> {
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            return crate::auth::split::rekey(channel, keys);
+        }
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::auth::rekey::rekey(
+            &self.dir.join("auth"),
+            &self.root,
+            &self.keys,
+            keys,
+            &|f| self.local_realms(f),
+            crate::replica::KEY_LABEL,
+        )
+    }
+
+    /// After a re-key: seal the stores again under the new keys (the auth
+    /// process did, with split auth).
+    #[cfg(feature = "auth")]
+    fn reseal(&self) -> Result<()> {
+        #[cfg(feature = "split-auth")]
+        if self.channel.is_some() {
+            return Ok(());
+        }
+        crate::auth::rekey::reseal(&|f| self.local_realms(f))
     }
 
     /// Undo a seal that failed before its mark was written: the root key
@@ -326,7 +359,7 @@ impl Engines {
 #[cfg(feature = "auth")]
 fn open_default_realm(
     auth_dir: &Path,
-    root: Option<&keys::RootKey>,
+    root: Option<&keys::RealmKeys>,
     sealed: bool,
     #[cfg(feature = "split-auth")] channel: Option<&Arc<crate::auth::split::Channel>>,
     max_sessions: usize,
@@ -352,12 +385,16 @@ fn open_default_realm(
     )?))
 }
 
-/// The root key of named realm `collection`, from the database's.
+/// The keys of realm `collection`: the default realm's root key is the
+/// database's, a named realm's is derived from it.
 #[cfg(feature = "auth")]
-fn realm_root(root: &keys::RootKey, collection: u32) -> keys::RootKey {
+pub(crate) fn realm_keys(root: &keys::Root, collection: u32) -> keys::RealmKeys {
+    if collection == DEFAULT_REALM.id {
+        return root.realm(collection, None);
+    }
     let mut label = b"nex-db 2026 realm root ".to_vec();
     label.extend_from_slice(&collection.to_be_bytes());
-    root.sub(&label)
+    root.realm(collection, Some(&label))
 }
 
 thread_local! {
@@ -430,7 +467,7 @@ impl Registry for Engines {
                 }
                 // Sealed, the realm opens without its keys, as every other
                 // realm did.
-                let root = self.realm_root(collection.id)?;
+                let root = self.realm_keys(collection.id)?;
                 crash_point!();
                 let dir = self.dir.join("auth").join("realms");
                 fs::create_dir(&dir)?;
@@ -501,6 +538,17 @@ impl Registry for Engines {
     #[cfg(feature = "split-auth")]
     fn copies_root_key(&self) -> bool {
         self.channel.is_none()
+    }
+
+    #[cfg(feature = "auth")]
+    fn checkpointed(&self, floor: crate::core::record::Seq, replica: bool) -> Result<()> {
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            return crate::auth::split::retire(channel, floor);
+        }
+        crate::auth::rekey::retire(&self.dir.join("auth"), &self.root, floor, replica, &|f| {
+            self.local_realms(f)
+        })
     }
 }
 
@@ -797,7 +845,7 @@ impl Database {
         };
         let ship_key = root
             .as_ref()
-            .map(|root| root.derive(crate::replica::KEY_LABEL));
+            .map(|root| root.ship_key(crate::replica::KEY_LABEL));
         // A sealed database checks its key, as above, and then opens its
         // realms without it. With split auth the auth process does the same
         // and says so.
@@ -826,7 +874,9 @@ impl Database {
         #[cfg(feature = "auth")]
         let auth = open_default_realm(
             &auth_dir,
-            root.as_ref(),
+            root.as_ref()
+                .map(|root| realm_keys(root, DEFAULT_REALM.id))
+                .as_ref(),
             sealed,
             #[cfg(feature = "split-auth")]
             channel.as_ref(),
@@ -845,11 +895,12 @@ impl Database {
             #[cfg(feature = "auth")]
             root: RwLock::new(root),
             #[cfg(feature = "auth")]
-            keys: builder.keys.clone(),
+            keys: RwLock::new(builder.keys.clone()),
             #[cfg(feature = "auth")]
             sealed: AtomicBool::new(sealed),
             #[cfg(feature = "auth")]
             sealing: Mutex::new(()),
+            rekeying: std::sync::RwLock::new(()),
             #[cfg(feature = "split-auth")]
             channel,
             #[cfg(feature = "auth")]
@@ -964,6 +1015,12 @@ impl Database {
     ///   checkpoint dropped commits it lacks): back up into a new directory.
     /// - [`Error::Storage`] when a file cannot be read or written.
     pub fn backup(&self, to: impl AsRef<Path>) -> Result<crate::BackupInfo> {
+        let _keys = self
+            .inner
+            .engines
+            .rekeying
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         crate::backup::backup(
             &self.inner.core,
             &self.inner.engines,
@@ -1250,6 +1307,135 @@ impl Database {
         }
         self.inner.observers.security(crate::SecurityEvent::Sealed);
         Ok(())
+    }
+
+    /// Re-key the database while it serves calls: from now on it opens with
+    /// the root key from `keys` (give the same source to [`Builder::keys`]
+    /// at the next open), and every realm's encryption keys are new.
+    ///
+    /// The steps, each one safe to crash after:
+    ///
+    /// 1. The new key is read from `keys`; a [`Keys::file`] that does not
+    ///    exist yet is created with a new random key.
+    /// 2. The key ring `auth/keyring` is written, sealed under the new key.
+    ///    It keeps what does not change and the previous encryption keys.
+    ///    From here only the new key opens the database.
+    /// 3. Every realm seals new log sections, account-store values, and the
+    ///    session checkpoint under its new keys. A key file inside the
+    ///    directory ([`Keys::in_directory`]) that is no longer the source
+    ///    is overwritten with zeros and deleted. On SSDs, copy-on-write
+    ///    file systems, or disks with snapshots, copies of it may remain.
+    /// 4. The account store's values sealed under the previous file key,
+    ///    and the data key file, are sealed again under the new one; then a
+    ///    checkpoint.
+    /// 5. Once nothing the database may read again is under the previous
+    ///    keys (usually at that checkpoint), the ring is written without
+    ///    them.
+    ///
+    /// What does not change: the keyed digests of tokens, API keys,
+    /// recovery codes, passkey credential ids, and identifiers (nex-db never
+    /// keeps what they digest, so it cannot digest them again under a new
+    /// key), the audit chain's keys and the audit export signing key, and
+    /// the shipment key of read replicas. The ring keeps them. Old versions
+    /// of the values sealed again stay in the account store's older files
+    /// until compaction rewrites them, and a backup taken before the re-key
+    /// still opens with the old key.
+    ///
+    /// After a key may have leaked, a re-key protects what is written from
+    /// then on, not copies taken before it: destroy backups taken under the
+    /// old key, or restore each into a new directory and re-key it.
+    ///
+    /// A read replica of a re-keyed primary stops receiving with
+    /// [`Error::KeyUnavailable`] at the first auth change under the new
+    /// keys; re-key it with the same key and receive again. Raises
+    /// [`SecurityEvent::Rekeyed`](crate::SecurityEvent::Rekeyed).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Sealed`] while sealed.
+    /// - [`Error::Invalid`] when `keys` gives the current key, when both the
+    ///   current and the new source are [`Keys::in_directory`], when the
+    ///   previous re-key has not finished yet (retry after a checkpoint),
+    ///   or when called from inside a commit's closure.
+    /// - [`Error::KeyUnavailable`] when the new key cannot be read.
+    /// - [`Error::Storage`] when a file cannot be written. After step 2
+    ///   the re-key went through: open with the new key; the rest of it
+    ///   finishes at the next checkpoints.
+    #[cfg(feature = "auth")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
+    pub fn rekey(&self, keys: Keys) -> Result<()> {
+        let engines = &self.inner.engines;
+        if COMMITTING.with(Cell::get) > 0 {
+            return Err(Error::invalid("rekey", "called from inside a commit"));
+        }
+        let _one = engines
+            .sealing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if engines.sealed.load(Ordering::Acquire) {
+            return Err(Error::Sealed);
+        }
+        let _keys = engines
+            .rekeying
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        engines.rekey(&keys)?;
+        crash_point!();
+        // One section under the new keys in every realm: a replica drops
+        // the previous keys only after it, and the audit chain records the
+        // re-key. A replica writes nothing of its own.
+        if !self.inner.core.is_replica() {
+            let realms: Vec<u32> = self
+                .inner
+                .core
+                .catalog()
+                .collections()
+                .into_iter()
+                .filter(|c| c.engine == EngineId::AUTH)
+                .map(|c| c.id)
+                .collect();
+            self.commit(|tx| {
+                for &realm in &realms {
+                    tx.auth_of(realm).mark_rekeyed()?;
+                }
+                Ok(())
+            })?;
+        }
+        crash_point!();
+        engines.reseal()?;
+        self.inner.core.checkpoint(engines, true)?;
+        self.inner.observers.security(crate::SecurityEvent::Rekeyed);
+        Ok(())
+    }
+
+    /// Where the database's keys stand: the number of re-keys, whether the
+    /// last one is still finishing, and how many values it has sealed
+    /// again. `None` while sealed, and with split auth (the auth process
+    /// holds the keys). Cheap: a few atomic reads per realm, for a metrics
+    /// loop or to follow a re-key from another thread.
+    #[cfg(feature = "auth")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
+    #[must_use]
+    pub fn key_status(&self) -> Option<crate::KeyStatus> {
+        let engines = &self.inner.engines;
+        let mut status = crate::KeyStatus {
+            generation: 0,
+            finishing: false,
+            resealed: 0,
+        };
+        let mut held = true;
+        let _ = engines.local_realms(&mut |engine| {
+            match engine.key_generation() {
+                Ok((generation, finishing)) => {
+                    status.generation = status.generation.max(generation);
+                    status.finishing |= finishing;
+                    status.resealed += engine.resealed_values();
+                }
+                Err(_) => held = false,
+            }
+            Ok(())
+        });
+        (held && engines.auth.local().is_some()).then_some(status)
     }
 
     /// Unseal a sealed database: fetch the root key again from its source

@@ -370,6 +370,7 @@ pub(crate) fn backup(
             };
             sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
             sink.file(&key_check)?;
+            sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
             let key = root.join("auth").join(crate::core::keys::KEY_FILE);
             let holds_key = key.exists();
             if engines.copies_root_key() {
@@ -413,7 +414,7 @@ pub(crate) fn backup(
             if theirs != ours {
                 return Err(Error::invalid(
                     "backup directory",
-                    "a backup of another database",
+                    "a backup of another database, or from before a re-key: back up into a new directory",
                 ));
             }
             let archive = CommitLog::open(&to.join(ARCHIVE))?;

@@ -40,6 +40,7 @@ length, then the bytes).
 │   ├─ LOCK              ownership of the auth files (0.5)
 │   ├─ keys              the root key (default key source only)
 │   ├─ key.check         a check of the root key
+│   ├─ keyring           the key ring of a re-keyed database (0.9.15)
 │   ├─ sessions.ckpt     sessions and epochs, as of the last checkpoint
 │   ├─ account-keys      each account's data key (0.5)
 │   ├─ audit.chain       the audit chain
@@ -70,7 +71,8 @@ Later versions add `auth/hot/` (session checkpoints), `content/routes/` and
 can be rebuilt from the log is rebuilt when it is missing or fails its check;
 every other file that fails its check keeps the database closed.
 
-Every file nex-db writes whole (`catalog.ckpt`, `keys`) is written to a
+Every file nex-db writes whole (`catalog.ckpt`, `keys`, `keyring`,
+`account-keys` when sealed again) is written to a
 temporary file, synced, and renamed over the old one, so a crash leaves the
 old file or the new one, never a mix.
 
@@ -136,7 +138,8 @@ checksum [32]    BLAKE3 of format and key
 Created once, with the database. A database whose key file is missing or
 damaged stays closed (`Error::KeyUnavailable`): a new key would make every
 stored digest and sealed record useless. On Unix the file is readable by its
-owner only.
+owner only. A re-key (0.9.15) from `Keys::in_directory()` to another source
+deletes this file once the key ring is written.
 
 ## auth/key.check
 
@@ -154,6 +157,50 @@ Derived keys are `keyed BLAKE3(root key, label)`:
 | `nex-db 2026 auth identifier digest` | identifier digests |
 | `nex-db 2026 auth log seal` | sealed auth sections in the log (0.3) |
 | `nex-db 2026 auth file` | sealed account records (0.3) |
+
+Every key in the table except the log seal key and the file key is a
+*lasting* key: a re-key keeps it (see [auth/keyring](#authkeyring)).
+
+## auth/keyring
+
+Written by the first re-key (0.9.15, `Database::rekey`) and rewritten by
+each later one; a database never re-keyed has none. It holds what the
+current root key does not give.
+
+```text
+magic "NXDBRING" [8]
+format u16                1
+generation u32            the number of re-keys
+nonce [24]
+ciphertext
+tag [16]
+```
+
+XChaCha20-Poly1305 under `keyed BLAKE3(root key, "nex-db 2026 key ring")`,
+the first 14 bytes as associated data. The plaintext:
+
+```text
+shipment key [32]         as derived from the first root key
+realm count u16           at most 64
+realm count times:        collection u32, then the realm's nine lasting keys
+                          [32] each, in this order: token digest,
+                          single-use token digest, session id, API key
+                          digest, recovery code digest, passkey credential
+                          digest, identifier digest, audit chain, audit
+                          export signing seed
+retiring count u16        0 once the previous keys are retired
+retiring count times:     collection u32, generation u32, log seal key [32],
+                          file key [32]
+```
+
+A realm's lasting keys are those its first root key derived; a realm
+defined after a re-key derives them from the root key of that time and is
+added at the next re-key. When the ring is present, opening it is the key
+check: a root key that does not open it fails with `Error::KeyUnavailable`,
+and `auth/key.check` is rewritten after it. Generation `g`'s log seal key and
+file key derive from the root key of generation `g` as in the table above;
+their key id is `g << 8 | 1` (1 for generation 0). Data keys (key id 2) are
+random per account and do not belong to a generation.
 
 ## The engine stores
 
@@ -196,6 +243,7 @@ A sealed account record (written from 0.3) is
 ```text
 marker u8                 2
 key id u32                1: XChaCha20-Poly1305 under the file key
+                          (from 0.9.15, generation << 8 | 1)
 nonce [24]
 ciphertext
 tag [16]
@@ -246,7 +294,8 @@ Sessions are not stored here; see [auth/sessions.ckpt](#authsessionsckpt).
 Each account's data key (0.5), in fixed slots that are overwritten in place:
 
 ```text
-header    "NXDBKEYS" [8], format u16 (1), slot size u16 (96), [4] zero
+header    "NXDBKEYS" [8], format u16 (1 or 2), slot size u16 (96),
+          generation u32 (format 2; zero in format 1)
 slot      account [16], created ms u64, nonce [24], key [32], tag [16]
 ```
 
@@ -256,7 +305,9 @@ data. A key is written and synced while the commit that first uses it is
 staged, before that commit reaches the log; it never travels in the log.
 Erasing an account overwrites its slot with zeros and syncs. A key whose
 account was never created (its commit did not land) is dropped at a
-checkpoint a minute or more later.
+checkpoint a minute or more later. Format 2 (0.9.15) is written when a
+re-key seals every slot again, whole, under the file key of the generation
+its header names; format 1 is under generation 0.
 
 ## auth/sessions.ckpt
 
@@ -443,7 +494,10 @@ path that is empty, absolute, or holds `.` or `..` parts fails the check.
 A store dump is a wal-db log whose records are `key bytes32`, `value
 bytes32`. The base holds `core/catalog.ckpt`, `auth/key.check`, `auth/keys`
 (only for a database whose key lives in its directory), and per realm
-`sessions.ckpt`, `audit.chain`, and `account-keys`.
+`sessions.ckpt`, `audit.chain`, and `account-keys`, and from 0.9.15
+`auth/keyring` when there is one. A later backup into the same directory
+is refused once the database has been re-keyed (its `auth/key.check`
+differs).
 
 A restore writes the archived records up to its point as the new log, and
 the records after it of the priority class into `core/reapply/` (a wal-db

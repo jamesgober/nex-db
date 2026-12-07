@@ -1,0 +1,493 @@
+//! Online re-keying: a new root key and new encryption keys while the
+//! database serves calls.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use nex_db::{
+    ApiKeyCheck, Database, Entity, Error, Keys, Observer, RestorePoint, SecurityEvent, SessionSpec,
+    SignIn, Validation,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "nex-db-rekey-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(dir.at("keys")).unwrap();
+        dir
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// A key file outside the database directory.
+    fn key(&self, name: &str) -> Keys {
+        Keys::file(self.at("keys").join(name))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const PASSWORD: &str = "correct horse battery staple";
+
+/// The number of re-keys and whether the last is finishing.
+fn generation(db: &Database) -> Option<(u32, bool)> {
+    db.key_status().map(|s| (s.generation(), s.finishing()))
+}
+
+fn sign_in(db: &Database, identifier: &str) -> Option<String> {
+    match db
+        .auth()
+        .sign_in(identifier, PASSWORD, SessionSpec::web())
+        .unwrap()
+    {
+        SignIn::Success { token, .. } => Some(token.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+fn valid(db: &Database, token: &str) -> bool {
+    matches!(db.auth().validate(token).unwrap(), Validation::Valid(_))
+}
+
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<SecurityEvent>>>);
+
+impl Observer for Events {
+    fn on_security_event(&self, event: &SecurityEvent) {
+        self.0.lock().unwrap().push(*event);
+    }
+}
+
+#[test]
+fn test_a_rekey_keeps_everything_readable_under_the_new_key_only() {
+    let t = TempDir::new("readable");
+    let db_dir = t.at("db");
+    let events = Events::default();
+    let db = Database::builder(&db_dir)
+        .keys(t.key("a"))
+        .observer(events.clone())
+        .open()
+        .unwrap();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let bo = db.auth().sign_up("bo@example.com", PASSWORD).unwrap();
+    let token = sign_in(&db, "ann@example.com").unwrap();
+    let api_key = db
+        .auth()
+        .create_api_key(ann, &["posts:read"], None)
+        .unwrap();
+    let codes = db.auth().new_recovery_codes(ann).unwrap();
+    let codes: Vec<String> = codes.codes().map(str::to_owned).collect();
+    let page = db.content().create(Entity::new("page").path("/a")).unwrap();
+    #[cfg(feature = "audit-export")]
+    let audit_key = db.auth().audit_public_key().unwrap();
+    assert_eq!(generation(&db), Some((0, false)));
+
+    db.rekey(t.key("b")).unwrap();
+    // The pass and the checkpoint ran: the previous keys are gone.
+    assert_eq!(generation(&db), Some((1, false)));
+    assert!(events.0.lock().unwrap().contains(&SecurityEvent::Rekeyed));
+
+    let check = |db: &Database| {
+        assert!(valid(db, &token));
+        assert!(sign_in(db, "ann@example.com").is_some());
+        assert!(matches!(
+            db.auth().validate_api_key(api_key.as_str()).unwrap(),
+            ApiKeyCheck::Valid { account, .. } if account == ann
+        ));
+        assert!(db.auth().account(bo).unwrap().is_some());
+        assert!(db.content().draft(page).unwrap().is_some());
+        #[cfg(feature = "audit-export")]
+        assert_eq!(db.auth().audit_public_key().unwrap(), audit_key);
+    };
+    check(&db);
+    assert!(db.auth().use_recovery_code(ann, &codes[0]).unwrap());
+    // New work under the new keys.
+    let cy = db.auth().sign_up("cy@example.com", PASSWORD).unwrap();
+    assert!(sign_in(&db, "cy@example.com").is_some());
+    // The audit chain goes on and records the re-key.
+    #[cfg(feature = "audit-export")]
+    {
+        let export = db.auth().audit_export(..).unwrap();
+        let checked = nex_db::AuditExport::from_bytes(&export.to_bytes(), &audit_key).unwrap();
+        let rekeyed: Vec<_> = checked
+            .events()
+            .iter()
+            .filter(|e| e.action() == "keys.rekeyed")
+            .collect();
+        assert_eq!(rekeyed.len(), 1);
+        assert_eq!(rekeyed[0].target(), "generation 1");
+    }
+    drop(db);
+
+    // Only the new key opens it.
+    assert!(matches!(
+        Database::builder(&db_dir).keys(t.key("a")).open(),
+        Err(Error::KeyUnavailable)
+    ));
+    let db = Database::builder(&db_dir).keys(t.key("b")).open().unwrap();
+    assert_eq!(generation(&db), Some((1, false)));
+    check(&db);
+    assert!(!db.auth().use_recovery_code(ann, &codes[0]).unwrap());
+    assert!(db.auth().use_recovery_code(ann, &codes[1]).unwrap());
+    assert!(db.auth().account(cy).unwrap().is_some());
+    // Erasure works on accounts sealed before and after.
+    db.auth().erase_account(bo).unwrap();
+    db.auth().erase_account(cy).unwrap();
+    assert!(sign_in(&db, "bo@example.com").is_none());
+    assert!(sign_in(&db, "cy@example.com").is_none());
+}
+
+#[test]
+fn test_rekeys_follow_one_another() {
+    let t = TempDir::new("again");
+    let db_dir = t.at("db");
+    let db = Database::builder(&db_dir).keys(t.key("a")).open().unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let token = sign_in(&db, "ann@example.com").unwrap();
+    db.rekey(t.key("b")).unwrap();
+    let _ = db.auth().sign_up("bo@example.com", PASSWORD).unwrap();
+    db.rekey(t.key("c")).unwrap();
+    assert_eq!(generation(&db), Some((2, false)));
+    assert!(valid(&db, &token));
+    drop(db);
+    for old in ["a", "b"] {
+        assert!(Database::builder(&db_dir).keys(t.key(old)).open().is_err());
+    }
+    let db = Database::builder(&db_dir).keys(t.key("c")).open().unwrap();
+    assert!(valid(&db, &token));
+    assert!(sign_in(&db, "ann@example.com").is_some());
+    assert!(sign_in(&db, "bo@example.com").is_some());
+}
+
+#[test]
+fn test_a_rekey_under_steady_writes_finishes_at_its_checkpoint() {
+    // Sessions change nothing in the account store: a commit staged under
+    // the previous keys and applied after the switch must still let the
+    // previous keys go at the checkpoint the call ends with.
+    let t = TempDir::new("writes");
+    let db = Arc::new(
+        Database::builder(t.at("db"))
+            .keys(t.key("a"))
+            .open()
+            .unwrap(),
+    );
+    let account = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let issued = Arc::new(AtomicUsize::new(0));
+    let writer = {
+        let (db, stop, issued) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&issued));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let token = db
+                    .auth()
+                    .issue_session(account, SessionSpec::web())
+                    .unwrap();
+                assert!(db.auth().revoke(token.as_str()).unwrap());
+                let _ = issued.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    for (n, key) in ["b", "c", "d"].into_iter().enumerate() {
+        let before = issued.load(Ordering::Relaxed);
+        while issued.load(Ordering::Relaxed) < before + 3 {
+            std::thread::yield_now();
+        }
+        db.rekey(t.key(key)).unwrap();
+        assert_eq!(generation(&db), Some((n as u32 + 1, false)));
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+}
+
+#[test]
+fn test_moving_off_the_directory_key_deletes_it() {
+    let t = TempDir::new("move");
+    let db_dir = t.at("db");
+    let db = Database::open(&db_dir).unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    assert!(db_dir.join("auth").join("keys").exists());
+    // The new key needs a source of its own.
+    assert!(matches!(
+        db.rekey(Keys::in_directory()),
+        Err(Error::Invalid { .. })
+    ));
+    db.rekey(t.key("b")).unwrap();
+    assert!(!db_dir.join("auth").join("keys").exists());
+    assert!(sign_in(&db, "ann@example.com").is_some());
+    drop(db);
+    // Opening with the directory key now finds none: it stays closed and
+    // does not make a new one.
+    assert!(Database::open(&db_dir).is_err());
+    assert!(!db_dir.join("auth").join("keys").exists());
+    let db = Database::builder(&db_dir).keys(t.key("b")).open().unwrap();
+    assert!(sign_in(&db, "ann@example.com").is_some());
+}
+
+#[test]
+fn test_a_rekey_is_refused_with_the_same_key_or_while_sealed() {
+    let t = TempDir::new("refused");
+    let db = Database::builder(t.at("db"))
+        .keys(t.key("a"))
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    assert!(matches!(db.rekey(t.key("a")), Err(Error::Invalid { .. })));
+    // A key file that cannot be read.
+    std::fs::write(t.at("keys").join("short"), [1u8; 7]).unwrap();
+    assert!(db.rekey(t.key("short")).is_err());
+    db.seal().unwrap();
+    assert!(matches!(db.rekey(t.key("b")), Err(Error::Sealed)));
+    db.unseal().unwrap();
+    assert_eq!(generation(&db), Some((0, false)));
+    assert!(sign_in(&db, "ann@example.com").is_some());
+    // Inside a commit's closure.
+    let inside = db.commit(|_| Ok(db.rekey(t.key("b"))));
+    assert!(matches!(inside, Ok(Err(Error::Invalid { .. }))));
+    db.rekey(t.key("b")).unwrap();
+}
+
+#[test]
+fn test_work_begun_before_a_rekey_runs_again_after_it() {
+    let t = TempDir::new("straddle");
+    let db = Database::builder(t.at("db"))
+        .keys(t.key("a"))
+        .open()
+        .unwrap();
+    let hashed = db.auth().hash_password(PASSWORD).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let ann = db
+        .commit(|tx| {
+            let account = tx.auth().create_account("ann@example.com", &hashed)?;
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::scope(|s| {
+                    s.spawn(|| db.rekey(t.key("b")).unwrap()).join().unwrap();
+                });
+            }
+            Ok(account)
+        })
+        .unwrap();
+    // The first attempt was staged under the previous keys and committed
+    // after the re-key: it ran again under the new ones.
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(db.auth().account(ann).unwrap().is_some());
+    assert!(sign_in(&db, "ann@example.com").is_some());
+    let dir = db.path().to_owned();
+    drop(db);
+    let db = Database::builder(dir).keys(t.key("b")).open().unwrap();
+    assert!(sign_in(&db, "ann@example.com").is_some());
+}
+
+/// A primary under key `a` and a replica of it.
+fn primary_and_replica(t: &TempDir) -> (Database, nex_db::Replica) {
+    let primary = Database::builder(t.at("primary"))
+        .keys(t.key("a"))
+        .open()
+        .unwrap();
+    let _ = primary.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let _ = primary.backup(t.at("backup")).unwrap();
+    let _ = nex_db::restore(t.at("backup"), t.at("replica"), RestorePoint::Latest).unwrap();
+    let replica = Database::builder(t.at("replica"))
+        .keys(t.key("a"))
+        .open_replica()
+        .unwrap();
+    // The primary keeps what it commits from the first shipment on; ship
+    // one such commit, so the replica's position stays in that buffer
+    // past the primary's checkpoints.
+    let _ = ship(&primary, &replica).unwrap();
+    let _ = sign_in(&primary, "ann@example.com").unwrap();
+    let _ = ship(&primary, &replica).unwrap();
+    (primary, replica)
+}
+
+fn ship(primary: &Database, replica: &nex_db::Replica) -> nex_db::Result<nex_db::Position> {
+    let mut shipment = Vec::new();
+    let _ = primary.ship(replica.position(), &mut shipment).unwrap();
+    replica.receive(&mut shipment.as_slice())
+}
+
+fn valid_on(replica: &nex_db::Replica, token: &str) -> bool {
+    matches!(
+        replica.auth().validate(token).unwrap(),
+        Validation::Valid(_)
+    )
+}
+
+#[test]
+fn test_a_replica_refuses_new_keys_until_it_is_rekeyed() {
+    let t = TempDir::new("replica");
+    let (primary, replica) = primary_and_replica(&t);
+    let old = sign_in(&primary, "ann@example.com").unwrap();
+    let page = primary
+        .content()
+        .create(Entity::new("page").path("/a"))
+        .unwrap();
+    primary.rekey(t.key("b")).unwrap();
+    let new = sign_in(&primary, "ann@example.com").unwrap();
+    // The commits before the re-key arrive; the first under the new keys
+    // is refused before anything of it is written.
+    assert!(matches!(
+        ship(&primary, &replica),
+        Err(Error::KeyUnavailable)
+    ));
+    assert!(replica.position() < primary.position());
+    assert!(valid_on(&replica, &old));
+    assert!(replica.content().draft(page).unwrap().is_some());
+    assert!(!valid_on(&replica, &new));
+    assert!(matches!(
+        ship(&primary, &replica),
+        Err(Error::KeyUnavailable)
+    ));
+    // Re-keyed with the primary's new key, it follows again.
+    replica.rekey(t.key("b")).unwrap();
+    assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
+    assert!(valid_on(&replica, &old));
+    assert!(valid_on(&replica, &new));
+    let _ = primary.auth().revoke(&old).unwrap();
+    let _ = ship(&primary, &replica).unwrap();
+    assert!(!valid_on(&replica, &old));
+    drop(replica);
+    assert!(
+        Database::builder(t.at("replica"))
+            .keys(t.key("a"))
+            .open_replica()
+            .is_err()
+    );
+    let replica = Database::builder(t.at("replica"))
+        .keys(t.key("b"))
+        .open_replica()
+        .unwrap();
+    assert!(valid_on(&replica, &new));
+    assert!(!valid_on(&replica, &old));
+}
+
+#[test]
+fn test_a_replica_rekeyed_first_keeps_following() {
+    let t = TempDir::new("replica-first");
+    let (primary, replica) = primary_and_replica(&t);
+    replica.rekey(t.key("b")).unwrap();
+    // It keeps the previous keys: the primary has not been re-keyed yet.
+    let status = replica.key_status().unwrap();
+    assert_eq!(status.generation(), 1);
+    assert!(status.finishing());
+    // The primary still commits under its previous keys, through several
+    // of the replica's checkpoints and a restart.
+    let mut tokens = Vec::new();
+    for _ in 0..20 {
+        tokens.push(sign_in(&primary, "ann@example.com").unwrap());
+        let _ = ship(&primary, &replica).unwrap();
+    }
+    drop(replica);
+    let replica = Database::builder(t.at("replica"))
+        .keys(t.key("b"))
+        .open_replica()
+        .unwrap();
+    tokens.push(sign_in(&primary, "ann@example.com").unwrap());
+    let _ = ship(&primary, &replica).unwrap();
+    primary.rekey(t.key("b")).unwrap();
+    tokens.push(sign_in(&primary, "ann@example.com").unwrap());
+    assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
+    for token in &tokens {
+        assert!(valid_on(&replica, token));
+    }
+    assert_eq!(replica.key_status().unwrap().generation(), 1);
+}
+
+#[test]
+fn test_a_backup_holds_the_key_ring() {
+    let t = TempDir::new("backup");
+    let db = Database::builder(t.at("db"))
+        .keys(t.key("a"))
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let _ = db.backup(t.at("before")).unwrap();
+    db.rekey(t.key("b")).unwrap();
+    let _ = db.auth().sign_up("bo@example.com", PASSWORD).unwrap();
+    // The backup from before goes on only in a new directory.
+    assert!(matches!(
+        db.backup(t.at("before")),
+        Err(Error::Invalid { .. })
+    ));
+    let _ = db.backup(t.at("after")).unwrap();
+    let _ = nex_db::restore(t.at("after"), t.at("restored"), RestorePoint::Latest).unwrap();
+    assert!(
+        Database::builder(t.at("restored"))
+            .keys(t.key("a"))
+            .open()
+            .is_err()
+    );
+    let restored = Database::builder(t.at("restored"))
+        .keys(t.key("b"))
+        .open()
+        .unwrap();
+    assert!(sign_in(&restored, "ann@example.com").is_some());
+    assert!(sign_in(&restored, "bo@example.com").is_some());
+    drop(restored);
+    // The backup from before still opens with the key it was taken under.
+    let _ = nex_db::restore(t.at("before"), t.at("old"), RestorePoint::Latest).unwrap();
+    let old = Database::builder(t.at("old"))
+        .keys(t.key("a"))
+        .open()
+        .unwrap();
+    assert!(sign_in(&old, "ann@example.com").is_some());
+}
+
+/// Copy the files of `from` into `to`.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if entry.file_name() != "LOCK" {
+            let _ = std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_a_stolen_previous_key_opens_nothing_after_a_rekey() {
+    let t = TempDir::new("stolen");
+    let db = Database::builder(t.at("db"))
+        .keys(t.key("a"))
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    db.rekey(t.key("b")).unwrap();
+    let _ = db.auth().sign_up("bo@example.com", PASSWORD).unwrap();
+    drop(db);
+    // An attacker with a copy of the directory and the previous key: with
+    // the ring and the key check as they are, and with both removed so the
+    // directory looks never re-keyed.
+    copy_dir(&t.at("db"), &t.at("copy"));
+    assert!(matches!(
+        Database::builder(t.at("copy")).keys(t.key("a")).open(),
+        Err(Error::KeyUnavailable)
+    ));
+    std::fs::remove_file(t.at("copy").join("auth").join("keyring")).unwrap();
+    std::fs::remove_file(t.at("copy").join("auth").join("key.check")).unwrap();
+    assert!(matches!(
+        Database::builder(t.at("copy")).keys(t.key("a")).open(),
+        Err(Error::KeyUnavailable)
+    ));
+}

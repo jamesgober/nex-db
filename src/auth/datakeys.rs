@@ -11,16 +11,19 @@
 //! The file is a header and 96-byte slots:
 //!
 //! ```text
-//! header   "NXDBKEYS" [8], format u16 (1), slot size u16 (96), [4] zero
+//! header   "NXDBKEYS" [8], format u16 (1 or 2), slot size u16 (96),
+//!          format 1: [4] zero; format 2: key generation u32
 //! slot     account [16], created ms u64, nonce [24], key [32], tag [16]
 //! ```
 //!
 //! An all-zero slot is free. The key is sealed with XChaCha20-Poly1305
 //! under the auth file key, with the account id as associated data, so a
-//! slot copied to another account fails to open.
+//! slot copied to another account fails to open. Every slot is sealed under
+//! the file key of the header's generation (0 for format 1); a re-key
+//! writes the whole file again under the new one.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -37,6 +40,8 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"NXDBKEYS";
 const FORMAT: u16 = 1;
+/// The header names the key generation (0.9.15).
+const FORMAT_GENERATION: u16 = 2;
 const HEADER: usize = 16;
 const SLOT: usize = 96;
 /// The sealed key in a slot: nonce, key, and tag.
@@ -44,11 +49,34 @@ const SEALED: usize = 72;
 /// Unsealed keys kept in memory; the cache is emptied when it fills.
 const CACHE: usize = 65_536;
 
+/// The file keys the slots may be sealed under: the current generation's,
+/// and the previous one's during a re-key.
+#[derive(Clone)]
+pub(crate) struct SlotKeys {
+    pub(crate) generation: u32,
+    pub(crate) current: Zeroizing<[u8; 32]>,
+    pub(crate) retiring: Option<(u32, Zeroizing<[u8; 32]>)>,
+}
+
+impl SlotKeys {
+    fn of(&self, generation: u32) -> Result<&[u8; 32]> {
+        if generation == self.generation {
+            return Ok(&self.current);
+        }
+        match &self.retiring {
+            Some((g, key)) if *g == generation => Ok(key),
+            _ => Err(Error::KeyUnavailable),
+        }
+    }
+}
+
 /// The data key file of one realm.
 pub(crate) struct DataKeys {
     path: PathBuf,
-    file_key: Zeroizing<[u8; 32]>,
+    keys: std::sync::RwLock<SlotKeys>,
     inner: Mutex<Inner>,
+    /// One pass that seals the file again at a time.
+    resealing: Mutex<()>,
 }
 
 impl std::fmt::Debug for DataKeys {
@@ -61,6 +89,8 @@ impl std::fmt::Debug for DataKeys {
 
 struct Inner {
     file: File,
+    /// The generation of the file key the slots are sealed under.
+    generation: u32,
     /// Each account's slot and the time its key was made.
     slots: HashMap<AccountId, (u32, u64)>,
     /// Free slots, below `count`.
@@ -74,15 +104,58 @@ struct Inner {
     /// Accounts whose creating work is still staged or committing, with
     /// how many such works: their keys are never settled meanwhile.
     holds: HashMap<AccountId, u32>,
+    /// While the file is sealed again: the slots written since its bytes
+    /// were read, sealed again under the lock before the new file replaces
+    /// it.
+    changed: Option<HashSet<u32>>,
 }
 
 fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::storage(what, e)
 }
 
+/// `slot` sealed under `old` again under `new`; a free slot stays zeros.
+fn reseal_slot(slot: &[u8], old: &[u8; 32], new: &[u8; 32]) -> Result<[u8; SLOT]> {
+    let mut out = [0u8; SLOT];
+    if slot.iter().all(|b| *b == 0) {
+        return Ok(out);
+    }
+    let corrupt = || Error::corrupt("a data key", 0);
+    let account = &slot[..16];
+    let plain = Zeroizing::new(
+        Crypt::xchacha20_poly1305()
+            .decrypt_with_aad(&old[..], &slot[24..24 + SEALED], account)
+            .map_err(|_| corrupt())?,
+    );
+    let sealed = Crypt::xchacha20_poly1305()
+        .encrypt_with_aad(&new[..], &plain, account)
+        .map_err(|e| Error::storage("sealing a data key", e))?;
+    if sealed.len() != SEALED {
+        return Err(corrupt());
+    }
+    out[..24].copy_from_slice(&slot[..24]);
+    out[24..].copy_from_slice(&sealed);
+    Ok(out)
+}
+
+/// The file header for slots sealed under the file key of `generation`.
+fn header(generation: u32) -> [u8; HEADER] {
+    let mut header = [0u8; HEADER];
+    header[..8].copy_from_slice(MAGIC);
+    let format = if generation == 0 {
+        FORMAT
+    } else {
+        FORMAT_GENERATION
+    };
+    header[8..10].copy_from_slice(&format.to_le_bytes());
+    header[10..12].copy_from_slice(&(SLOT as u16).to_le_bytes());
+    header[12..].copy_from_slice(&generation.to_le_bytes());
+    header
+}
+
 impl DataKeys {
     /// Open the file at `path`, creating it when there is none.
-    pub(crate) fn open(path: &Path, file_key: Zeroizing<[u8; 32]>) -> Result<DataKeys> {
+    pub(crate) fn open(path: &Path, keys: SlotKeys) -> Result<DataKeys> {
         let fresh = !path.exists();
         let mut file = OpenOptions::new()
             .read(true)
@@ -92,11 +165,7 @@ impl DataKeys {
             .open(path)
             .map_err(io("opening the data key file"))?;
         if fresh {
-            let mut header = [0u8; HEADER];
-            header[..8].copy_from_slice(MAGIC);
-            header[8..10].copy_from_slice(&FORMAT.to_le_bytes());
-            header[10..12].copy_from_slice(&(SLOT as u16).to_le_bytes());
-            file.write_all(&header)
+            file.write_all(&header(keys.generation))
                 .and_then(|()| file.sync_all())
                 .map_err(io("writing the data key file"))?;
             if let Some(dir) = path.parent() {
@@ -110,12 +179,16 @@ impl DataKeys {
             .map_err(io("reading the data key file"))?;
         let corrupt = || Error::corrupt("the data key file", 0);
         let header = bytes.get(..HEADER).ok_or_else(corrupt)?;
-        if &header[..8] != MAGIC
-            || header[8..10] != FORMAT.to_le_bytes()
-            || header[10..12] != (SLOT as u16).to_le_bytes()
-        {
+        if &header[..8] != MAGIC || header[10..12] != (SLOT as u16).to_le_bytes() {
             return Err(corrupt());
         }
+        let generation = match u16::from_le_bytes([header[8], header[9]]) {
+            FORMAT => 0,
+            FORMAT_GENERATION => {
+                u32::from_le_bytes(header[12..16].try_into().map_err(|_| corrupt())?)
+            }
+            _ => return Err(corrupt()),
+        };
         // A slot cut short by a crash while the file grew never held a key
         // a commit used: the sync came first.
         let body = &bytes[HEADER..];
@@ -137,21 +210,128 @@ impl DataKeys {
         free.reverse();
         Ok(DataKeys {
             path: path.to_path_buf(),
-            file_key,
+            keys: std::sync::RwLock::new(keys),
             inner: Mutex::new(Inner {
                 file,
+                generation,
                 slots,
                 free,
                 count,
                 cache: HashMap::new(),
                 pending: HashMap::new(),
                 holds: HashMap::new(),
+                changed: None,
             }),
+            resealing: Mutex::new(()),
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keys(&self) -> std::sync::RwLockReadGuard<'_, SlotKeys> {
+        self.keys.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the file keys of a re-key (or of the end of one).
+    pub(crate) fn set_keys(&self, keys: SlotKeys) {
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
+    }
+
+    /// The generation of the file key the slots are sealed under.
+    pub(crate) fn generation(&self) -> u32 {
+        self.lock().generation
+    }
+
+    /// Write the file again with every slot sealed under the current file
+    /// key, when it is under another: to a new file, synced, then renamed
+    /// over this one, so a crash leaves one or the other whole. The slots
+    /// are sealed again without the lock, so keys are read and made
+    /// meanwhile; the lock is taken again only to seal the slots written
+    /// since, and to replace the file.
+    pub(crate) fn reseal(&self) -> Result<()> {
+        let _one = self
+            .resealing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let keys = self.keys().clone();
+        let (bytes, from) = {
+            let mut inner = self.lock();
+            if inner.generation == keys.generation {
+                return Ok(());
+            }
+            let mut bytes = Vec::new();
+            let _ = inner
+                .file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| inner.file.read_to_end(&mut bytes))
+                .map_err(io("reading the data key file"))?;
+            inner.changed = Some(HashSet::new());
+            (Zeroizing::new(bytes), inner.generation)
+        };
+        let next = self.path.with_extension("next");
+        let done = self.reseal_into(&keys, from, &bytes, &next);
+        if done.is_err() {
+            self.lock().changed = None;
+            let _ = std::fs::remove_file(&next);
+        }
+        done
+    }
+
+    fn reseal_into(&self, keys: &SlotKeys, from: u32, bytes: &[u8], next: &Path) -> Result<()> {
+        let old = keys.of(from)?;
+        let body = bytes
+            .get(HEADER..)
+            .ok_or_else(|| Error::corrupt("the data key file", 0))?;
+        let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
+        out.extend_from_slice(&header(keys.generation));
+        for slot in body.chunks_exact(SLOT) {
+            out.extend_from_slice(&reseal_slot(slot, old, &keys.current)?);
+        }
+        let write = |file: &mut File, at: u64, data: &[u8]| {
+            file.seek(SeekFrom::Start(at))
+                .and_then(|_| file.write_all(data))
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(next)
+            .map_err(io("writing the data key file"))?;
+        write(&mut file, 0, &out)
+            .and_then(|()| file.sync_all())
+            .map_err(io("writing the data key file"))?;
+        drop(out);
+        crash_point!();
+        let mut inner = self.lock();
+        let changed = inner.changed.take().unwrap_or_default();
+        for n in changed {
+            let at = (HEADER + n as usize * SLOT) as u64;
+            let mut slot = [0u8; SLOT];
+            inner
+                .file
+                .seek(SeekFrom::Start(at))
+                .and_then(|_| inner.file.read_exact(&mut slot))
+                .map_err(io("reading the data key file"))?;
+            write(&mut file, at, &reseal_slot(&slot, old, &keys.current)?)
+                .map_err(io("writing the data key file"))?;
+        }
+        file.sync_all().map_err(io("writing the data key file"))?;
+        drop(file);
+        std::fs::rename(next, &self.path).map_err(io("replacing the data key file"))?;
+        if let Some(dir) = self.path.parent() {
+            fs::sync_names(dir)?;
+        }
+        crash_point!();
+        inner.file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(io("opening the data key file"))?;
+        inner.generation = keys.generation;
+        Ok(())
     }
 
     /// The key of `account`, or `None` when it has none (an account from
@@ -177,7 +357,7 @@ impl DataKeys {
         }
         let plain = Crypt::xchacha20_poly1305()
             .decrypt_with_aad(
-                &self.file_key[..],
+                &self.keys().of(inner.generation)?[..],
                 &slot[24..24 + SEALED],
                 account.as_bytes(),
             )
@@ -209,8 +389,13 @@ impl DataKeys {
                 .try_into()
                 .map_err(|_| Error::invalid("data key", "not 32 bytes"))?,
         );
+        let mut inner = self.lock();
         let sealed = Crypt::xchacha20_poly1305()
-            .encrypt_with_aad(&self.file_key[..], &key[..], account.as_bytes())
+            .encrypt_with_aad(
+                &self.keys().of(inner.generation)?[..],
+                &key[..],
+                account.as_bytes(),
+            )
             .map_err(|e| Error::storage("sealing a data key", e))?;
         if sealed.len() != SEALED {
             return Err(Error::corrupt("a sealed data key", 0));
@@ -219,7 +404,6 @@ impl DataKeys {
         slot[..16].copy_from_slice(account.as_bytes());
         slot[16..24].copy_from_slice(&now_ms.to_le_bytes());
         slot[24..24 + SEALED].copy_from_slice(&sealed);
-        let mut inner = self.lock();
         // Made meanwhile by another commit of the same account.
         if inner.slots.contains_key(&account) {
             drop(inner);
@@ -252,6 +436,9 @@ impl DataKeys {
         if grows {
             inner.count += 1;
         }
+        if let Some(changed) = inner.changed.as_mut() {
+            let _ = changed.insert(n);
+        }
         let _ = inner.slots.insert(account, (n, now_ms));
         let _ = inner.pending.insert(account, now_ms);
         if inner.cache.len() >= CACHE {
@@ -276,6 +463,9 @@ impl DataKeys {
             .and_then(|_| inner.file.write_all(&[0u8; SLOT]))
             .and_then(|()| inner.file.sync_data())
             .map_err(io("destroying a data key"))?;
+        if let Some(changed) = inner.changed.as_mut() {
+            let _ = changed.insert(n);
+        }
         let _ = inner.slots.remove(&account);
         inner.free.push(n);
         Ok(())
@@ -329,6 +519,14 @@ impl DataKeys {
 mod tests {
     use super::*;
 
+    fn slot_keys(byte: u8) -> SlotKeys {
+        SlotKeys {
+            generation: 0,
+            current: Zeroizing::new([byte; 32]),
+            retiring: None,
+        }
+    }
+
     #[test]
     fn test_keys_are_made_once_survive_a_reopen_and_are_destroyed() {
         let dir = std::env::temp_dir().join(format!(
@@ -338,13 +536,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("account-keys");
-        let file_key = Zeroizing::new([3u8; 32]);
         let (a, b) = (
             AccountId::from_bytes([1; 16]),
             AccountId::from_bytes([2; 16]),
         );
         let key_a = {
-            let keys = DataKeys::open(&path, file_key.clone()).unwrap();
+            let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
             assert!(keys.get(a).unwrap().is_none());
             let key_a = keys.get_or_make(a, 5).unwrap();
             assert_eq!(*keys.get_or_make(a, 6).unwrap(), *key_a);
@@ -353,12 +550,12 @@ mod tests {
             assert!(keys.settle(6).is_empty());
             key_a
         };
-        let keys = DataKeys::open(&path, file_key.clone()).unwrap();
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
         assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
         keys.destroy(a).unwrap();
         assert!(keys.get(a).unwrap().is_none());
         drop(keys);
-        let keys = DataKeys::open(&path, file_key).unwrap();
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
         assert!(keys.get(a).unwrap().is_none());
         assert!(keys.get(b).unwrap().is_some());
         // The freed slot is used again, and the file does not grow.
@@ -367,8 +564,124 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
         // Under another file key nothing opens.
         drop(keys);
-        let keys = DataKeys::open(&path, Zeroizing::new([4u8; 32])).unwrap();
+        let keys = DataKeys::open(&path, slot_keys(4)).unwrap();
         assert!(keys.get(b).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_reseal_moves_every_slot_to_the_new_file_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-datakeys-reseal-{}-{}",
+            std::process::id(),
+            crate::core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account-keys");
+        let (a, b) = (
+            AccountId::from_bytes([1; 16]),
+            AccountId::from_bytes([2; 16]),
+        );
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        let key_a = keys.get_or_make(a, 5).unwrap();
+        let _ = keys.get_or_make(b, 5).unwrap();
+        keys.destroy(b).unwrap();
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: Some((0, Zeroizing::new([3; 32]))),
+        };
+        keys.set_keys(next.clone());
+        // Still under generation 0, read with the retiring key.
+        assert_eq!(keys.generation(), 0);
+        let c = AccountId::from_bytes([3; 16]);
+        let key_c = keys.get_or_make(c, 6).unwrap();
+        keys.reseal().unwrap();
+        assert_eq!(keys.generation(), 1);
+        drop(keys);
+        // Only the new key opens it now.
+        let only_new = SlotKeys {
+            retiring: None,
+            ..next
+        };
+        let keys = DataKeys::open(&path, only_new).unwrap();
+        assert_eq!(keys.generation(), 1);
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
+        assert_eq!(*keys.get(c).unwrap().unwrap(), *key_c);
+        assert!(keys.get(b).unwrap().is_none());
+        drop(keys);
+        let old = SlotKeys {
+            generation: 0,
+            current: Zeroizing::new([3; 32]),
+            retiring: None,
+        };
+        let keys = DataKeys::open(&path, old).unwrap();
+        assert!(matches!(keys.get(a), Err(Error::KeyUnavailable)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_keys_made_and_destroyed_during_a_reseal_are_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-datakeys-reseal-busy-{}-{}",
+            std::process::id(),
+            crate::core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account-keys");
+        let account = |i: u32| {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&(i + 1).to_le_bytes());
+            AccountId::from_bytes(bytes)
+        };
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        let mut made: Vec<_> = (0..500)
+            .map(|i| (account(i), keys.get_or_make(account(i), 5).unwrap()))
+            .collect();
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: Some((0, Zeroizing::new([3; 32]))),
+        };
+        keys.set_keys(next.clone());
+        // Keys made and destroyed while the file is sealed again.
+        let during = std::thread::scope(|s| {
+            let maker = s.spawn(|| {
+                let mut during = Vec::new();
+                for i in 500..700 {
+                    during.push((account(i), keys.get_or_make(account(i), 6).unwrap()));
+                    if i % 4 == 0 {
+                        keys.destroy(account(i - 500)).unwrap();
+                    }
+                }
+                during
+            });
+            keys.reseal().unwrap();
+            maker.join().unwrap()
+        });
+        // Whatever the maker did after the reseal is already under the new
+        // key: the generation changed under the lock.
+        assert_eq!(keys.generation(), 1);
+        made.extend(during);
+        drop(keys);
+        let keys = DataKeys::open(
+            &path,
+            SlotKeys {
+                retiring: None,
+                ..next
+            },
+        )
+        .unwrap();
+        for (i, (who, key)) in made.iter().enumerate() {
+            let destroyed = i < 200 && i % 4 == 0;
+            match keys.get(*who).unwrap() {
+                Some(read) => {
+                    assert!(!destroyed, "{i}");
+                    assert_eq!(*read, **key, "{i}");
+                }
+                None => assert!(destroyed, "{i}"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

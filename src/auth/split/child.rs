@@ -37,9 +37,10 @@ use crate::{
         catalog::DEFAULT_REALM,
         codec::{Reader, Writer},
         fs::{self, DirLock},
-        keys::{self, Keys, RootKey},
+        keys::{self, Keys, Root},
         record::{SEALED, Section},
     },
+    db::realm_keys,
     engine::{BackupSink, Engine, EngineId, Staged},
     error::{Error, Result},
 };
@@ -56,10 +57,11 @@ const MAX_TXS: usize = 65_536;
 /// The engines the auth process hosts.
 struct Host {
     dir: PathBuf,
-    /// `None` while the database is sealed.
-    root: RwLock<Option<RootKey>>,
-    /// Where the root key comes from, to fetch it again at an unseal.
-    keys: Keys,
+    /// The root key and key ring: `None` while the database is sealed.
+    root: RwLock<Option<Root>>,
+    /// Where the root key comes from, to fetch it again at an unseal; a
+    /// re-key changes it.
+    keys: RwLock<Keys>,
     /// True from the start of a seal to the end of an unseal.
     sealed: AtomicBool,
     max_sessions: usize,
@@ -92,7 +94,9 @@ impl Host {
         let root = (!sealed).then_some(root);
         let auth = AuthEngine::open(
             &auth_dir.join("accounts"),
-            root.as_ref(),
+            root.as_ref()
+                .map(|root| realm_keys(root, DEFAULT_REALM.id))
+                .as_ref(),
             DEFAULT_REALM.id,
             max_sessions,
             lsm_db::LsmConfig::default(),
@@ -100,7 +104,7 @@ impl Host {
         Ok(Host {
             dir,
             root: RwLock::new(root),
-            keys,
+            keys: RwLock::new(keys),
             sealed: AtomicBool::new(sealed),
             max_sessions,
             auth,
@@ -137,7 +141,7 @@ impl Host {
             None
         } else {
             let root = self.root.read().unwrap_or_else(PoisonError::into_inner);
-            Some(realm_root(
+            Some(realm_keys(
                 root.as_ref().ok_or(Error::KeyUnavailable)?,
                 collection,
             ))
@@ -209,6 +213,32 @@ impl Host {
         Ok(())
     }
 
+    /// Re-key every realm under the root key from `keys`.
+    fn rekey(&self, keys: &Keys) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(Error::Sealed);
+        }
+        crate::auth::rekey::rekey(
+            &self.dir.join("auth"),
+            &self.root,
+            &self.keys,
+            keys,
+            &|f| self.each(f),
+            crate::replica::KEY_LABEL,
+        )?;
+        crash_point!();
+        crate::auth::rekey::reseal(&|f| self.each(f))
+    }
+
+    /// Retire the previous key generation when nothing is under it.
+    fn retire(&self, floor: crate::core::record::Seq) -> Result<()> {
+        // Split auth has no replicas.
+        crate::auth::rekey::retire(&self.dir.join("auth"), &self.root, floor, false, &|f| {
+            self.each(f)
+        })
+    }
+
     /// Unseal (the root key fetched again), or undo a seal that failed
     /// before its keys were dropped (the root key still held).
     fn unseal(&self) -> Result<()> {
@@ -222,16 +252,17 @@ impl Host {
         let was_held = held.is_some();
         let root = match held {
             Some(root) => root,
-            None => keys::root_key(&self.keys, &auth_dir, false)?,
+            None => {
+                let keys = self
+                    .keys
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                keys::root_key(&keys, &auth_dir, false)?
+            }
         };
         let done = self
-            .each(&mut |engine| {
-                if engine.collection() == DEFAULT_REALM.id {
-                    engine.unseal(&root)
-                } else {
-                    engine.unseal(&realm_root(&root, engine.collection()))
-                }
-            })
+            .each(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))
             .and_then(|()| crate::auth::clear_sealed(&auth_dir));
         // A failed unseal keeps no key it fetched; a failed undo keeps the
         // one it held.
@@ -245,13 +276,6 @@ impl Host {
             Ok(())
         })
     }
-}
-
-/// The root key of named realm `collection`, from the database's.
-fn realm_root(root: &RootKey, collection: u32) -> RootKey {
-    let mut label = b"nex-db 2026 realm root ".to_vec();
-    label.extend_from_slice(&collection.to_be_bytes());
-    root.sub(&label)
 }
 
 /// A password hash held for the application.
@@ -355,6 +379,18 @@ impl<'h> State<'h> {
             op::SEAL_BEGIN => return self.host.seal_begin(),
             op::SEAL_FINISH => return self.host.seal_finish(),
             op::UNSEAL => return self.host.unseal(),
+            op::REKEY => {
+                let kind = r.u8()?;
+                let name = if kind == 1 { None } else { Some(get_str(r)?) };
+                let keys = Keys::from_wire(kind, name)?;
+                r.finish()?;
+                return self.host.rekey(&keys);
+            }
+            op::RETIRE => {
+                let floor = r.u64()?;
+                r.finish()?;
+                return self.host.retire(floor);
+            }
             _ => {}
         }
         let engine = self.host.engine(collection)?;
@@ -613,6 +649,7 @@ impl<'h> State<'h> {
                 wire::put_token(w, &tx.issue_session(account, spec)?)?;
             }
             op::PLANT_DECOY => wire::put_token(w, &tx.plant_decoy()?)?,
+            op::MARK_REKEYED => tx.mark_rekeyed()?,
             op::SINGLE_USE_TOKEN | op::STAGE_SINGLE_USE => {
                 let purpose = wire::get_purpose(r)?;
                 let account = wire::get_account(r)?;

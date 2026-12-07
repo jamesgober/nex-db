@@ -20,7 +20,8 @@ use std::{
 };
 
 use nex_db::{
-    DEFAULT_SITE, Database, Entity, Error, Locale, RealmPolicy, SessionSpec, SpaceSpec, Validation,
+    DEFAULT_SITE, Database, Entity, Error, Keys, Locale, RealmPolicy, SessionSpec, SpaceSpec,
+    Validation,
 };
 
 const PASSWORD: &str = "crash test password";
@@ -144,6 +145,17 @@ fn space(db: &Database, name: &str) {
     say(&Ack::Space(name.to_owned()));
 }
 
+/// The key the sweep's workload re-keys to.
+fn next_key(dir: &Path) -> Keys {
+    Keys::file(dir.join("next.key"))
+}
+
+/// Open `dir` with its key: the one in the directory, or after a re-key
+/// went through, the next one.
+fn open_db(dir: &Path) -> nex_db::Result<Database> {
+    Database::open(dir).or_else(|_| Database::builder(dir).keys(next_key(dir)).open())
+}
+
 /// The work a child does, by name. Every step ends without closing the
 /// database.
 fn child_work(dir: &Path, step: &str) {
@@ -173,7 +185,7 @@ fn child_work(dir: &Path, step: &str) {
         }
         // After a crash: reopen, commit, and a kill.
         "touch" => {
-            let db = Database::open(dir).unwrap();
+            let db = open_db(dir).unwrap();
             page_in(&db, "site", "/touched");
             std::process::exit(0);
         }
@@ -257,7 +269,7 @@ fn run_child(dir: &Path, step: &str, envs: &[(&str, String)]) -> Ended {
 
 /// Open `dir` and check every acknowledgement in `acks`.
 fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
-    let db = Database::open(dir).map_err(|e| format!("open: {e}"))?;
+    let db = open_db(dir).map_err(|e| format!("open: {e}"))?;
     // A crash during a seal or an unseal may leave the database sealed.
     db.unseal().map_err(|e| format!("unseal: {e}"))?;
     for ack in acks {
@@ -363,6 +375,10 @@ mod sweep {
         page_in(&db, "wiki", "/w1");
         db.unseal().unwrap();
         session_in(&db, "ops", "o1@example.com");
+        // A re-key off the directory's key, and commits under the new one.
+        db.rekey(super::next_key(dir)).unwrap();
+        session_in(&db, "ops", "o2@example.com");
+        session_in(&db, "users", "u2@example.com");
     }
 
     /// The child: stop at crash point `NEX_CRASH_AT` (counted from 1), or

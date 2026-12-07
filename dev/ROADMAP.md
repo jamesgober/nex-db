@@ -156,12 +156,14 @@ What a first production deploy on a shared host needs.
   - [x] lsm-db 1.6 (in-place block search on a cache miss) and 1.7 (`Lsm::memory`; a compaction drops the removed runs' cached blocks).
 - [x] 0.9.13: sealed mode, the version's defence idea: `Database::seal` drops every auth key from memory and auth calls return `Error::Sealed` until `Database::unseal` fetches the root key again; the mark `auth/sealed` keeps a database sealed across restarts; split auth included (D-155).
 - [x] 0.9.14: per-operation budgets for admin listings, the version's defence idea: `RealmPolicy::listing_budget` bounds the items a realm's `sessions`, `api_keys`, and `passkeys` return a minute (10,000 by default), refusals raise `SecurityEvent::ListingBudgetExhausted` (D-156).
+- [x] 0.9.15: online re-keying, the version's defence idea: `Database::rekey` and `Replica::rekey` move to a new root key while the database serves calls; the key ring `auth/keyring` keeps the keys that cannot change (digest and audit keys) and the previous encryption keys until nothing is under them; a replica refuses commits under keys it does not hold before writing them (D-157).
 
 ## 0.10.0 Beta
 
 - [x] Sealed mode, in 0.9.13 (D-155).
 - [x] Per-operation budgets for admin listings, in 0.9.14 (D-156).
-- Moved from 0.8 (`PLAN.md` D-128): online re-keying, secure deletion at compaction, the preview index (`resolve_draft`), device-bound sessions, the P2 items.
+- [x] Online re-keying, in 0.9.15 (D-157).
+- Moved from 0.8 (`PLAN.md` D-128): secure deletion at compaction, the preview index (`resolve_draft`), device-bound sessions, the P2 items.
 - [x] lsm-db 1.4 (its data-safety fixes: no run deleted without a manifest, a directory lock, a checked footer, no stale write-ahead log replay), in 0.8.1.
 - Seal the audit chain once crypt-io offers deterministic sealing.
 - Format freeze rehearsal; documentation complete; `docs/STABILITY-1.0.md` drafted.

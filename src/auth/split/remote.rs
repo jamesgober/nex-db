@@ -468,6 +468,10 @@ impl<'db> RemoteStaged<'db> {
         )
     }
 
+    pub(crate) fn mark_rekeyed(&mut self) -> Result<()> {
+        self.tx(op::MARK_REKEYED, |_| Ok(()), |_| Ok(()))
+    }
+
     pub(crate) fn plant_decoy(&mut self) -> Result<Token> {
         self.tx(op::PLANT_DECOY, |_| Ok(()), wire::get_token)
     }

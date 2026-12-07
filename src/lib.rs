@@ -173,6 +173,7 @@ pub use crate::auth::{
     mode::AuthMode,
     realm::RealmPolicy,
     recovery::RecoveryCodes,
+    rekey::KeyStatus,
     roles::{Account, Role, RoleId},
     token::Token,
     types::{

@@ -1563,8 +1563,10 @@ impl Database {
 
     /// Seal all content now: every space's store values still in
     /// plaintext (content written before 0.9.18) or under the previous
-    /// keys after a re-key, then a checkpoint, which records that the
-    /// stores hold no plaintext once the log holds none it still needs.
+    /// keys after a re-key, then an empty log record and a checkpoint, which
+    /// records that the stores hold no plaintext and drops every log record
+    /// written before, overwriting it (in the segment the log is still
+    /// writing too).
     /// Readers and writers go on meanwhile; the pass takes each space's
     /// write lock for at most 256 values at a time. Without this call
     /// checkpoints do the same work a few thousand values at a time;
@@ -1574,8 +1576,8 @@ impl Database {
     /// What stays readable: store keys (paths, unique values, listing and
     /// schedule rows), the sizes of values and log records, and the
     /// catalog. Old plaintext copies stay in the stores' older files until
-    /// compaction rewrites them, in the log's current segment file until
-    /// the log moves past it, and in backups taken before.
+    /// compaction rewrites them, and in backups taken before; call
+    /// [`compact`](Self::compact) after this to overwrite the store files.
     ///
     /// # Errors
     ///
@@ -1605,8 +1607,61 @@ impl Database {
             ));
         }
         engines.seal_content()?;
+        // An empty record first, so the checkpoint drops every record
+        // written before the seal, the newest one included.
+        self.inner.core.seal_log(engines)?;
         self.inner.core.checkpoint(engines, true)?;
         Ok(())
+    }
+
+    /// Make the database's files hold no value deleted or overwritten
+    /// before this call.
+    ///
+    /// First an empty record and a checkpoint: every store takes what the
+    /// commit log holds, and the log drops every record before the empty
+    /// one, including those in the segment it is still writing. Then each
+    /// store merges its files into one. Every store file this replaces, and
+    /// every part of the log it drops, is overwritten with zeros and flushed
+    /// before it is removed (as every compaction and checkpoint does). A
+    /// store file that a read in another thread still uses when the merge
+    /// ends is overwritten as soon as that read finishes. With split auth
+    /// the auth process compacts its own stores.
+    ///
+    /// Run it after a purge, after deleting accounts or content that must
+    /// not stay readable on disk, or after
+    /// [`encrypt_content`](Self::encrypt_content) finishes, so no file keeps
+    /// what was written before the content was sealed. Commits go on while
+    /// it runs. Its cost is one full merge of every store, about the time to
+    /// read and write all the data once, plus one more write of what it
+    /// replaces.
+    ///
+    /// What it cannot reach: a copy-on-write file system, a disk that remaps
+    /// blocks (SSD wear levelling), or a snapshot may keep old blocks, and
+    /// the small files nex-db replaces by rename (the catalog, the session
+    /// checkpoint, the key ring) leave their earlier blocks to the file
+    /// system. Encryption with
+    /// [`rekey`](Self::rekey) is what makes such leftovers unreadable.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] from inside a commit's closure.
+    /// - [`Error::Storage`] when a store or the log cannot be written; what
+    ///   was done stays done, and the call can be repeated.
+    pub fn compact(&self) -> Result<()> {
+        let engines = &self.inner.engines;
+        #[cfg(feature = "auth")]
+        if COMMITTING.with(Cell::get) > 0 {
+            return Err(Error::invalid("compact", "called from inside a commit"));
+        }
+        self.inner.core.seal_log(engines)?;
+        self.inner.core.checkpoint(engines, true)?;
+        let mut failed = None;
+        engines.each(&mut |engine| {
+            if let Err(err) = engine.compact() {
+                failed = failed.take().or(Some(err));
+            }
+        });
+        failed.map_or(Ok(()), Err)
     }
 
     /// Where the database's keys stand: the number of re-keys, whether the

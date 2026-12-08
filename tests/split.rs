@@ -1212,6 +1212,44 @@ fn test_content_is_sealed_while_split() {
     }
 }
 
+/// The store files (runs) in `dir`.
+fn runs(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".sst")
+        })
+        .count()
+}
+
+/// `compact` reaches the auth process: its store is merged into one file,
+/// and what it holds still reads.
+fn test_compact_reaches_the_auth_process() {
+    let t = TempDir::new("compact");
+    let dir = t.at("db");
+    // Each close flushes the store into a run of its own: two runs, below
+    // the four at which a background merge would join them.
+    let ann = sign_up(&split(&dir), "ann@example.com");
+    let bob = sign_up(&split(&dir), "bob@example.com");
+    let accounts = dir.join("auth").join("accounts");
+    assert_eq!(runs(&accounts), 2);
+    let db = split(&dir);
+    db.auth().erase_account(ann).unwrap();
+    db.compact().unwrap();
+    assert_eq!(runs(&accounts), 1);
+    assert!(db.auth().account(ann).unwrap().is_none());
+    assert!(db.auth().account(bob).unwrap().is_some());
+    assert!(matches!(
+        sign_in(&db, "bob@example.com"),
+        SignIn::Success { .. }
+    ));
+}
+
 const TESTS: &[Test] = &[
     (
         "sign_up_across_engines_reopens_in_either_mode",
@@ -1283,6 +1321,10 @@ const TESTS: &[Test] = &[
     (
         "content_is_sealed_while_split",
         test_content_is_sealed_while_split,
+    ),
+    (
+        "compact_reaches_the_auth_process",
+        test_compact_reaches_the_auth_process,
     ),
 ];
 

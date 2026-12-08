@@ -106,6 +106,7 @@ impl Budget {
             .block_cache(&self.cache)
             .cache_index(true)
             .memtable_capacity(shares.write_buffer)
+            .secure_delete(true)
     }
 }
 

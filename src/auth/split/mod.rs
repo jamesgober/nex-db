@@ -63,6 +63,8 @@ pub(crate) mod op {
     /// application process seals content with.
     #[cfg(feature = "content")]
     pub(crate) const CONTENT_KEYS: u16 = 31;
+    /// Merge the realm's store files, wiping the ones replaced.
+    pub(crate) const COMPACT: u16 = 32;
 
     pub(crate) const VALIDATE: u16 = 10;
     pub(crate) const HASH: u16 = 11;

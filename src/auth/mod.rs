@@ -2956,6 +2956,11 @@ impl Engine for AuthEngine {
             .min(self.sessions_through.load(Ordering::Acquire))
     }
 
+    fn compact(&self) -> Result<()> {
+        self.accounts.compact()?;
+        Ok(())
+    }
+
     fn checkpoint(&self, upto: Seq) -> Result<Seq> {
         // A re-key under way: seal again what changed under the old keys
         // since the last pass, so the flush below takes it.

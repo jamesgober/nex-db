@@ -787,10 +787,11 @@ What stays readable:
 - The sizes of values and log records (they are not padded), and the number
   of rows.
 - The catalog: collection names and space settings (sites, locales).
-- Until secure deletion: plaintext written before the conversion in the
-  stores' older files until compaction rewrites them, in the log's current
-  segment file (16 MiB) until the log moves past it, in freed disk blocks,
-  and in backups taken before the conversion.
+- Plaintext written before the conversion stays in the stores' older files
+  until compaction rewrites them and in the log until a checkpoint drops it.
+  `db.compact()` after `encrypt_content` does both at once and overwrites
+  what it replaces (Secure deletion, below). Backups taken before the
+  conversion keep it.
 
 Cost, measured against 0.9.17 (`docs/release/v0.9.18.md`): a value read
 from the store and opened costs about 1.2 µs more; cached reads open
@@ -806,6 +807,47 @@ derives no auth key (`docs/FILE_FORMATS.md`, Content keys), so content is
 sealed in both modes and a directory opens in either, while the application
 process still holds no auth key. `key_status` is `None` with split auth;
 `encrypt_content` returning is the sign that a conversion is done.
+
+### Secure deletion (0.9.19)
+
+From 0.9.19 every file nex-db drops is overwritten with zeros, and the zeros
+flushed, before it is removed: store files replaced by a compaction (the
+background one and `compact`), store files left by an interrupted
+compaction (wiped at the next open), and the parts of the commit log a
+checkpoint drops, including the start of the segment the log now starts in.
+It is always on.
+
+| Call | Since | Grade |
+|---|---|---|
+| `db.compact() -> Result<()>`: checkpoint, then merge each store's files into one; afterwards no store file and no part of the log below its first record holds a value deleted or overwritten before the call. With split auth the auth process compacts its own stores. | 0.9.19 | defence |
+
+Use `compact` after deleting data that must not stay readable on disk, and
+after `encrypt_content`, so no file keeps content written before it was
+sealed. Commits and reads go on while it runs. A store file that a read in
+another thread still uses when the merge ends is overwritten as soon as that
+read finishes.
+
+What it cannot reach:
+
+- Copies the disk or file system keeps on its own: a copy-on-write file
+  system, a disk that remaps blocks (SSD wear levelling), a snapshot.
+- The small files nex-db replaces whole by writing a new file and renaming
+  it (the catalog, the session checkpoint, the key ring, the data key file):
+  their earlier blocks go back to the file system as they are. Auth data in
+  them is sealed.
+- Anything in backups.
+
+Encryption under the root key, with `rekey` to retire old keys, is what
+makes such leftovers unreadable; secure deletion removes the copies it can
+reach on disks that write in place.
+
+Cost: a compaction writes each replaced file once more (zeros) and flushes
+it; a checkpoint writes the dropped part of the log once more. Measured on
+one Windows machine (NVMe): `compact` on a database of 49 MiB holding 20,000
+deleted pages took 328 ms, against 246 ms without the overwrite; a
+background merge of four runs (lsm-db's `compact_4_runs`) 38 ms plain, 48 ms
+with it; dropping 1 MiB of log (wal-db's `truncate_before`, 256 KiB
+segments) 13 ms plain, 66 ms with it. Commits and reads do not change.
 
 ### Transactions
 

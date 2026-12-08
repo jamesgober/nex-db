@@ -16,7 +16,7 @@ Keyed store keys: the content stores' keys hold keyed digests in place of route 
 - A store written before 0.9.20 moves to keyed digests at its first open with 0.9.20: routes are moved a page at a time, and listing and unique value rows are written again from the heads. A crash at any point leaves a store the next open finishes. Run `compact` afterwards so older store files keep no copy of the names.
 - `auth/keyring` format 2 carries the content index key. Format 1 is still read; the next re-key writes format 2.
 - With split auth the content keys the auth process hands over include the index key (a change to the split-auth wire; both processes come from the same build, as before).
-- Versions before 0.9.20 do not open a database once 0.9.20 has opened it: a store under keyed digests writes its applied mark in a form they refuse as damage.
+- Versions before 0.9.20 do not open a database once 0.9.20 has opened it. The first open writes each content store's applied mark (`\0meta/applied`) as 9 bytes instead of 8, and 0.9.19 and earlier refuse it with `Error::Corrupt` (NEX-1007, "the content store mark failed a check") rather than open the store with its routes missing. Going back to an earlier version means restoring a backup taken before the upgrade.
 ## [0.9.19] - 2026-12-07
 
 Secure deletion: every file nex-db drops is overwritten before it is removed, and `Database::compact` leaves no deleted or overwritten value in the stores or the log.

@@ -12,12 +12,13 @@ Secure deletion: every file nex-db drops is overwritten before it is removed, an
 
 ### Added
 
-- `Database::compact()`: a checkpoint, then a full merge of every store. Afterwards no store file, and no part of the log below its first record, holds a value deleted or overwritten before the call. With split auth the auth process compacts its own stores (a new split-auth request). Run it after `encrypt_content` to remove the plaintext a conversion leaves in older store files and the log.
+- `Database::compact()`: an empty log record and a checkpoint, then a full merge of every store. Afterwards no store file and no log record holds a value deleted or overwritten before the call. With split auth the auth process compacts its own stores (a new split-auth request). Run it after `encrypt_content` to remove the plaintext a conversion leaves in older store files and the log.
 
 ### Changed
 
-- Secure deletion, always on (lsm-db 1.12, wal-db 1.5): store files a compaction replaces, store files an interrupted compaction left (at the next open), and the parts of the commit log a checkpoint drops are overwritten with zeros and flushed before they are removed. A log whose start was overwritten refuses to open if its head marker is lost, instead of being read from the start. Cost: each dropped byte is written once more; commits and reads do not change (see `docs/API.md`, Secure deletion).
-- Requires lsm-db 1.12 and wal-db 1.5.
+- Secure deletion, always on (lsm-db 1.12.1, wal-db 1.5): store files a compaction replaces, store files an interrupted compaction left (at the next open), and the parts of the commit log a checkpoint drops are overwritten with zeros and flushed before they are removed. A log whose start was overwritten refuses to open if its head marker is lost, instead of being read from the start. Cost: each dropped byte is written once more; commits and reads do not change (see `docs/API.md`, Secure deletion).
+- `compact` and `encrypt_content` commit an empty record (no sections) before their checkpoint, so the log keeps only that record and every byte before it is overwritten, in the segment the log is still writing too. Without it, a conversion with no commit after it left its newest record, written before the seal, at the log's start.
+- Requires lsm-db 1.12.1 and wal-db 1.5.
 
 ## [0.9.18] - 2026-12-07
 

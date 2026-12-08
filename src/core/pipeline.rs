@@ -416,6 +416,23 @@ impl Core {
         self.checkpoint_locked(engines, truncate, &one)
     }
 
+    /// Commit an empty record (no sections), so the newest record in the
+    /// log holds nothing. A checkpoint after it keeps only that record and
+    /// drops (with secure deletion, overwrites) every byte before it, in
+    /// the current segment too: no record written before the call stays in
+    /// the log. A replica writes nothing; the primary's empty record reaches
+    /// it like any commit.
+    ///
+    /// # Errors
+    ///
+    /// As a commit: a failed log write, or a halted core.
+    pub(crate) fn seal_log(&self, engines: &dyn Registry) -> Result<()> {
+        if self.is_replica() {
+            return Ok(());
+        }
+        self.write_or_fail(engines, Kind::Commit, self.visible(), &[])
+    }
+
     /// The checkpoint itself, with the checkpoint lock held.
     fn checkpoint_locked(
         &self,

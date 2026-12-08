@@ -823,7 +823,9 @@ It is always on.
 
 Use `compact` after deleting data that must not stay readable on disk, and
 after `encrypt_content`, so no file keeps content written before it was
-sealed. Commits and reads go on while it runs.
+sealed. Commits and reads go on while it runs. A store file that a read in
+another thread still uses when the merge ends is overwritten as soon as that
+read finishes.
 
 What it cannot reach:
 
@@ -833,8 +835,7 @@ What it cannot reach:
   it (the catalog, the session checkpoint, the key ring, the data key file):
   their earlier blocks go back to the file system as they are. Auth data in
   them is sealed.
-- The record at the log's start (the lowest engine mark), and anything in
-  backups.
+- Anything in backups.
 
 Encryption under the root key, with `rekey` to retire old keys, is what
 makes such leftovers unreadable; secure deletion removes the copies it can

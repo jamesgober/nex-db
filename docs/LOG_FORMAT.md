@@ -287,9 +287,15 @@ before it removes a segment, and zeros the start of the segment that holds
 the new first record. Bytes a cut removes (a torn tail at open) are zeroed
 the same way. When the start of segment 0 is zeroed, wal-db writes an 8-byte
 mark at its offset 0, so an open that finds the log's `head` marker missing
-refuses rather than reading the log from 0. `Database::compact` runs a
-checkpoint, so the log keeps only the records from the lowest engine mark
-on.
+refuses rather than reading the log from 0.
+
+`Database::compact` and `Database::encrypt_content` first commit an empty
+record: a Commit record with no sections (engine mask 0, section count 0),
+which applies nothing. The checkpoint that follows keeps only that record
+and drops, overwriting with zeros, every byte before it, in the segment the
+log is still writing too, so no record written before the call stays in the
+log. A replica writes no empty record of its own; the primary's reaches it
+like any other commit.
 
 A truncated log starts at a later sequence number. Recovery accepts that only
 when every engine holds every commit before the first record; otherwise the

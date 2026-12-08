@@ -339,3 +339,34 @@ fn test_a_sealed_primary_ships_to_its_replica() {
     assert_eq!(replica.receive(&mut shipment.as_slice()).unwrap(), shipped);
     assert!(replica.content().draft(page).unwrap().is_some());
 }
+
+/// Where a rename over a file takes two steps (FAT and exFAT), a crash can
+/// leave the sealed mark only under its `.next` name: the database opens
+/// sealed, and an unseal removes both names.
+#[test]
+fn test_a_sealed_mark_left_under_its_next_name_keeps_the_database_sealed() {
+    let dir = TempDir::new("next-name");
+    let mark = dir.at("auth").join("sealed");
+    let mut next = mark.clone().into_os_string();
+    next.push(".next");
+    let next = PathBuf::from(next);
+    {
+        let db = Database::open(&dir.0).unwrap();
+        let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        db.seal().unwrap();
+    }
+    std::fs::rename(&mark, &next).unwrap();
+    let db = Database::open(&dir.0).unwrap();
+    assert!(db.is_sealed());
+    assert!(sealed(db.auth().sign_up("bo@example.com", PASSWORD)));
+    // A copy under the `.next` name beside the mark, as a crash in a
+    // second seal could leave: the unseal removes it too.
+    std::fs::copy(&mark, &next).unwrap();
+    db.unseal().unwrap();
+    assert!(!mark.exists());
+    assert!(!next.exists());
+    drop(db);
+    let db = Database::open(&dir.0).unwrap();
+    assert!(!db.is_sealed());
+    let _ = sign_in(&db, "ann@example.com");
+}

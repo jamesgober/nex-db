@@ -491,3 +491,53 @@ fn test_a_stolen_previous_key_opens_nothing_after_a_rekey() {
         Err(Error::KeyUnavailable)
     ));
 }
+
+/// The name a file the database writes whole has while it is new.
+fn next_name(path: &std::path::Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".next");
+    PathBuf::from(name)
+}
+
+/// Where a rename over a file takes two steps (FAT and exFAT remove the old
+/// file first), a crash between them leaves the new file only under its
+/// `.next` name. The catalog, the key ring, the key check, and the session
+/// checkpoint are taken from there, and the database opens whole.
+#[test]
+fn test_files_a_crash_left_under_their_next_names_are_taken() {
+    let t = TempDir::new("next-names");
+    let db_dir = t.at("db");
+    let db = Database::builder(&db_dir).keys(t.key("a")).open().unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let token = sign_in(&db, "ann@example.com").unwrap();
+    let page = db.content().create(Entity::new("page").path("/a")).unwrap();
+    db.rekey(t.key("b")).unwrap();
+    drop(db);
+    let files = [
+        "core/catalog.ckpt",
+        "auth/keyring",
+        "auth/key.check",
+        "auth/sessions.ckpt",
+    ];
+    for rel in files {
+        let path = db_dir.join(rel);
+        assert!(path.exists(), "{rel}");
+        std::fs::rename(&path, next_name(&path)).unwrap();
+    }
+    let db = Database::builder(&db_dir).keys(t.key("b")).open().unwrap();
+    assert_eq!(generation(&db), Some((1, false)));
+    assert!(valid(&db, &token));
+    assert!(sign_in(&db, "ann@example.com").is_some());
+    assert!(db.content().draft(page).unwrap().is_some());
+    for rel in files {
+        let path = db_dir.join(rel);
+        assert!(path.exists(), "{rel}");
+        assert!(!next_name(&path).exists(), "{rel}");
+    }
+    drop(db);
+    // The ring taken from there still refuses the previous key.
+    assert!(matches!(
+        Database::builder(&db_dir).keys(t.key("a")).open(),
+        Err(Error::KeyUnavailable)
+    ));
+}

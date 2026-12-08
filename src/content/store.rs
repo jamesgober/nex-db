@@ -6,6 +6,11 @@
 //! hold ids or flags in their values and are written as they are; their
 //! keys, like every key, stay readable.
 //!
+//! Route, unique value, and listing rows are stored under keyed digests of
+//! their names (`content::keyed`) when the store has an index key; a store
+//! written before then is moved to them at open, and [`META_KEYED`] records
+//! it.
+//!
 //! A store written before content was sealed holds plaintext values until
 //! a pass seals them again ([`Store::reseal`]). Once a pass finds none left
 //! and the log holds no plaintext section above the store's mark, the store
@@ -22,7 +27,10 @@ use std::{
 
 use lsm_db::Lsm;
 
-use super::seal::{self, SpaceKeys};
+use super::{
+    keyed::{self, IndexKey},
+    seal::{self, SpaceKeys},
+};
 use crate::{
     core::record::Seq,
     error::{Error, Result},
@@ -32,8 +40,15 @@ use crate::{
 /// content section in the log is sealed, sealed under the file key.
 pub(crate) const META_SEALED: &[u8] = b"\0meta/sealed";
 
-/// Tags of the rows whose values are sealed.
-const SEALED_TAGS: &[u8] = b"evrmt";
+/// Key of the store's keyed mark: present once every route, unique value,
+/// and listing row is stored under keyed digests. Its value is the format,
+/// 1.
+pub(crate) const META_KEYED: &[u8] = b"\0meta/keyed";
+
+/// Tags of the rows whose values are sealed: entity heads, revisions,
+/// routes (before and under keyed digests), the space's settings, and its
+/// types.
+const SEALED_TAGS: &[u8] = &[b'e', b'v', b'r', keyed::ROUTE_TAG, b'm', b't'];
 
 /// Values a pass reads and seals again at a time, under the write lock.
 pub(crate) const RESEAL_BATCH: usize = 256;
@@ -74,6 +89,10 @@ pub(crate) struct Store {
     /// The space's keys; `None` when this process holds no root key (split
     /// auth), and the store is then written in plaintext.
     keys: RwLock<Option<Arc<SpaceKeys>>>,
+    /// The space's index key, the same in every key generation: `None`
+    /// when this process holds no keys, and the store's keys are then
+    /// written in plaintext.
+    index: Option<Arc<IndexKey>>,
     /// True once the store records that it holds no plaintext.
     sealed: AtomicBool,
     /// The sequence number from which every content section is sealed:
@@ -87,12 +106,13 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::KeyUnavailable`] when the store records that it is sealed
-    /// and no keys are given; [`Error::Corrupt`] when its mark does not
-    /// open.
+    /// or keyed and no keys are given; [`Error::Corrupt`] when its mark
+    /// does not open.
     pub(crate) fn open(lsm: Lsm, collection: u32, keys: Option<SpaceKeys>) -> Result<Store> {
         let store = Store {
             lsm,
             prefix: collection.to_be_bytes(),
+            index: keys.as_ref().map(|k| k.index.clone()),
             keys: RwLock::new(keys.map(Arc::new)),
             sealed: AtomicBool::new(false),
             sealed_from: AtomicU64::new(u64::MAX),
@@ -109,7 +129,20 @@ impl Store {
             store.sealed.store(true, Ordering::Release);
             store.sealed_from.store(from, Ordering::Release);
         }
+        if store.index.is_none() && store.lsm.get(META_KEYED)?.is_some() {
+            return Err(Error::KeyUnavailable);
+        }
         Ok(store)
+    }
+
+    /// The space's index key, when this process holds the space's keys.
+    pub(crate) fn index(&self) -> Option<&IndexKey> {
+        self.index.as_deref()
+    }
+
+    /// True when the store records that its rows are under keyed digests.
+    pub(crate) fn is_keyed(&self) -> Result<bool> {
+        Ok(self.lsm.get(META_KEYED)?.is_some())
     }
 
     /// The store under its keys.
@@ -325,12 +358,15 @@ mod tests {
     }
 
     fn keys(generation: u32, byte: u8) -> SpaceKeys {
-        SpaceKeys::of(&RealmKeys {
-            root: RootKey::from_bytes([byte; 32]),
-            generation,
-            lasting: None,
-            retiring: None,
-        })
+        SpaceKeys::of(
+            &RealmKeys {
+                root: RootKey::from_bytes([byte; 32]),
+                generation,
+                lasting: None,
+                retiring: None,
+            },
+            crypt_io::Zeroizing::new([byte; 32]),
+        )
     }
 
     fn key(tag: u8, rest: &[u8]) -> Vec<u8> {

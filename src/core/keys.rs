@@ -17,7 +17,8 @@
 //! A database re-keyed at least once (`Database::rekey`) keeps a key ring,
 //! `auth/keyring`, sealed under a key derived from the current root key. It holds what the root key no longer gives: the keys
 //! each realm keeps across re-keys (the digest keys of values nex-db cannot
-//! compute again, and the audit keys), the shipment key, and, until every
+//! compute again, and the audit keys), the shipment key, the content index
+//! key, and, until every
 //! value sealed under them has been sealed again, the previous generation's
 //! encryption keys. When the ring is there, opening it is the key check.
 
@@ -47,7 +48,10 @@ const CHECK_LABEL: &[u8] = b"nex-db 2026 root key check";
 /// Key ring file name, inside `auth/`.
 pub(crate) const RING_FILE: &str = "keyring";
 const RING_MAGIC: &[u8; 8] = b"NXDBRING";
-const RING_FORMAT: u16 = 1;
+/// Format 2 adds the content index key; format 1 is still read.
+const RING_FORMAT: u16 = 2;
+/// The format before the content index key.
+const RING_FORMAT_1: u16 = 1;
 /// Magic, format, generation: the key ring's associated data.
 const RING_HEADER: usize = 8 + 2 + 4;
 /// Label of the key the key ring is sealed under.
@@ -361,6 +365,11 @@ pub(crate) struct KeyRing {
     pub(crate) generation: u32,
     /// The shipment key of read replicas.
     pub(crate) ship: Zeroizing<[u8; 32]>,
+    /// The key the content stores' keyed digests come from: kept from the
+    /// first generation, as the stored digests cannot be computed again
+    /// under another key. `None` in a ring of format 1, which was written
+    /// before it: the current root key then gives it.
+    pub(crate) index: Option<Zeroizing<[u8; 32]>>,
     /// Each realm's lasting keys, by collection, for the realms that
     /// existed at a re-key.
     pub(crate) lasting: Vec<(u32, Lasting)>,
@@ -393,10 +402,15 @@ impl KeyRing {
             plain.extend_from_slice(&retiring.seal[..]);
             plain.extend_from_slice(&retiring.file[..]);
         }
+        let index = self
+            .index
+            .as_ref()
+            .ok_or(Error::invalid("key ring", "no content index key"))?;
+        plain.extend_from_slice(&index[..]);
         Ok(plain)
     }
 
-    fn decode(generation: u32, plain: &[u8]) -> Result<KeyRing> {
+    fn decode(generation: u32, format: u16, plain: &[u8]) -> Result<KeyRing> {
         let corrupt = || Error::corrupt("the key ring", 0);
         let mut at = 0usize;
         let mut take = |n: usize| -> Result<&[u8]> {
@@ -447,12 +461,17 @@ impl KeyRing {
                 },
             ));
         }
+        let index = match format {
+            RING_FORMAT_1 => None,
+            _ => Some(key(take(32)?)),
+        };
         if at != plain.len() {
             return Err(corrupt());
         }
         Ok(KeyRing {
             generation,
             ship,
+            index,
             lasting,
             retiring,
         })
@@ -460,9 +479,13 @@ impl KeyRing {
 }
 
 fn ring_header(generation: u32) -> [u8; RING_HEADER] {
+    ring_header_of(RING_FORMAT, generation)
+}
+
+fn ring_header_of(format: u16, generation: u32) -> [u8; RING_HEADER] {
     let mut header = [0u8; RING_HEADER];
     header[..8].copy_from_slice(RING_MAGIC);
-    header[8..10].copy_from_slice(&RING_FORMAT.to_le_bytes());
+    header[8..10].copy_from_slice(&format.to_le_bytes());
     header[10..].copy_from_slice(&generation.to_le_bytes());
     header
 }
@@ -479,7 +502,8 @@ pub(crate) fn read_ring(auth_dir: &Path, root: &RootKey) -> Result<Option<KeyRin
         return Ok(None);
     };
     let header = bytes.get(..RING_HEADER).ok_or(Error::KeyUnavailable)?;
-    if &header[..8] != RING_MAGIC || header[8..10] != RING_FORMAT.to_le_bytes() {
+    let format = u16::from_le_bytes([header[8], header[9]]);
+    if &header[..8] != RING_MAGIC || !(format == RING_FORMAT || format == RING_FORMAT_1) {
         return Err(Error::corrupt("the key ring", 0));
     }
     let generation =
@@ -489,7 +513,7 @@ pub(crate) fn read_ring(auth_dir: &Path, root: &RootKey) -> Result<Option<KeyRin
             .decrypt_with_aad(&root.derive(RING_LABEL)[..], &bytes[RING_HEADER..], header)
             .map_err(|_| Error::KeyUnavailable)?,
     );
-    KeyRing::decode(generation, &plain).map(Some)
+    KeyRing::decode(generation, format, &plain).map(Some)
 }
 
 /// Write `ring` to `auth_dir` sealed under `root`, then `root`'s key check.
@@ -566,6 +590,17 @@ impl Root {
             None => self.key.derive(label),
         }
     }
+
+    /// The content index key: kept in the ring once there is one of format
+    /// 2, and until then the current root key's (a ring of format 1 was
+    /// written before the content stores used it, and the next re-key
+    /// keeps what this returns).
+    pub(crate) fn index_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        match self.ring.as_ref().and_then(|ring| ring.index.as_ref()) {
+            Some(index) => index.clone(),
+            None => self.key.derive(label),
+        }
+    }
 }
 
 /// The root key in the environment variable `var` (64 hexadecimal
@@ -633,6 +668,11 @@ impl RootKey {
     #[cfg(all(test, feature = "content"))]
     pub(crate) fn from_bytes(bytes: [u8; 32]) -> RootKey {
         RootKey(Zeroizing::new(bytes))
+    }
+
+    /// A root of its own made of a key derived or kept before.
+    pub(crate) fn from_derived(bytes: Zeroizing<[u8; 32]>) -> RootKey {
+        RootKey(bytes)
     }
 
     /// A root key received from the auth process.
@@ -719,6 +759,7 @@ mod tests {
         KeyRing {
             generation: 3,
             ship: key(1),
+            index: Some(key(2)),
             lasting: vec![
                 (1, Lasting(std::array::from_fn(|i| key(10 + i as u8)))),
                 (7, Lasting(std::array::from_fn(|i| key(40 + i as u8)))),
@@ -748,6 +789,7 @@ mod tests {
         let read = read_ring(&dir, &root).unwrap().unwrap();
         assert_eq!(read.generation, 3);
         assert_eq!(*read.ship, [1; 32]);
+        assert_eq!(read.index.as_deref(), Some(&[2; 32]));
         assert_eq!(read.lasting.len(), 2);
         assert_eq!(read.lasting[1].0, 7);
         assert_eq!(*read.lasting[1].1.0[8], [48; 32]);
@@ -779,8 +821,40 @@ mod tests {
             .collect();
         assert!(many.encode().is_err());
         let plain = ring().encode().unwrap();
-        assert!(KeyRing::decode(3, &plain).is_ok());
-        assert!(KeyRing::decode(3, &plain[..plain.len() - 1]).is_err());
+        assert!(KeyRing::decode(3, RING_FORMAT, &plain).is_ok());
+        assert!(KeyRing::decode(3, RING_FORMAT, &plain[..plain.len() - 1]).is_err());
+    }
+
+    /// A ring of format 1 (written before the content index key) still
+    /// opens, without one, and the root key gives the index key until a
+    /// re-key writes a ring of format 2 that keeps it.
+    #[test]
+    fn test_a_key_ring_of_format_1_opens_without_an_index_key() {
+        let dir = temp_dir();
+        let root = RootKey(Zeroizing::new([5; 32]));
+        let mut old = ring();
+        old.index = None;
+        let mut plain = ring().encode().unwrap();
+        let len = plain.len() - 32;
+        plain.truncate(len);
+        let header = ring_header_of(RING_FORMAT_1, old.generation);
+        let sealed = crypt_io::Crypt::xchacha20_poly1305()
+            .encrypt_with_aad(&root.derive(RING_LABEL)[..], &plain, &header)
+            .unwrap();
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&sealed);
+        std::fs::write(dir.join(RING_FILE), &bytes).unwrap();
+        let read = read_ring(&dir, &root).unwrap().unwrap();
+        assert!(read.index.is_none());
+        assert_eq!(read.lasting.len(), 2);
+        let opened = Root {
+            key: root.clone(),
+            ring: Some(read),
+        };
+        assert_eq!(*opened.index_key(b"label"), *root.derive(b"label"));
+        // Written again, the ring is of format 2 and must carry the key.
+        assert!(old.encode().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

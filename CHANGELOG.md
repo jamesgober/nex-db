@@ -6,6 +6,17 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.20] - 2026-12-07
+
+Keyed store keys: the content stores' keys hold keyed digests in place of route paths, unique values, and listing groups.
+
+### Changed
+
+- Route, unique value, and listing rows in the content stores are keyed by a keyed BLAKE3 digest of the names they were keyed by before: a route's site and path, a unique field's type, field, and value, and a listing group's site, type, and filter. Lookups are unchanged (each was an exact match), and listings keep their order (by time and entity id, which stay in the key). A copy of the files no longer shows paths, unique values, or type names. The digests are under each space's index key, which comes from a content index key the same in every key generation: a re-key leaves the digests as they are (see `docs/API.md`, Keyed store keys).
+- A store written before 0.9.20 moves to keyed digests at its first open with 0.9.20: routes are moved a page at a time, and listing and unique value rows are written again from the heads. A crash at any point leaves a store the next open finishes. Run `compact` afterwards so older store files keep no copy of the names.
+- `auth/keyring` format 2 carries the content index key. Format 1 is still read; the next re-key writes format 2.
+- With split auth the content keys the auth process hands over include the index key (a change to the split-auth wire; both processes come from the same build, as before).
+- Versions before 0.9.20 do not open a database once 0.9.20 has opened it. The first open writes each content store's applied mark (`\0meta/applied`) as 9 bytes instead of 8, and 0.9.19 and earlier refuse it with `Error::Corrupt` (NEX-1007, "the content store mark failed a check") rather than open the store with its routes missing. Going back to an earlier version means restoring a backup taken before the upgrade.
 ## [0.9.19] - 2026-12-07
 
 Secure deletion: every file nex-db drops is overwritten before it is removed, and `Database::compact` leaves no deleted or overwritten value in the stores or the log.
@@ -610,7 +621,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.19...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.20...HEAD
+[0.9.20]: https://github.com/jamesgober/nex-db/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/jamesgober/nex-db/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/jamesgober/nex-db/compare/v0.9.17...v0.9.18
 [0.9.17]: https://github.com/jamesgober/nex-db/compare/v0.9.16...v0.9.17

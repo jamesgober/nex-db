@@ -4,7 +4,6 @@
 //! it: the auth process derives it and hands it over, and the application
 //! process seals content with it.
 
-#[cfg(feature = "split-auth")]
 use crypt_io::Zeroizing;
 
 #[cfg(feature = "split-auth")]
@@ -17,6 +16,11 @@ use crate::error::{Error, Result};
 const CONTENT_ROOT_LABEL: &[u8] = b"nex-db 2026 content root";
 /// Label of a space's root key, followed by its collection id.
 const SPACE_ROOT_LABEL: &[u8] = b"nex-db 2026 content space ";
+/// Label of the content index key, derived from the root key of the first
+/// generation and kept in the key ring from then on.
+pub(crate) const INDEX_LABEL: &[u8] = b"nex-db 2026 content index";
+/// Label of a space's index key, followed by its collection id.
+const SPACE_INDEX_LABEL: &[u8] = b"nex-db 2026 content index space ";
 
 /// Marks a space's entry in the key ring's list of retiring keys, which it
 /// shares with the realms' (collection ids stay far below it). The content
@@ -29,6 +33,9 @@ pub(crate) const SPACE_TAG: u32 = 1 << 31;
 /// while the database is sealed and spaces go on (and can be defined).
 pub(crate) struct ContentRoot {
     key: RootKey,
+    /// The content index key: the same in every generation, as the stores'
+    /// keyed digests cannot be computed again.
+    index: RootKey,
     generation: u32,
     retiring: Vec<(u32, Retiring)>,
 }
@@ -46,6 +53,7 @@ impl ContentRoot {
     pub(crate) fn of(root: &Root) -> ContentRoot {
         ContentRoot {
             key: root.key.sub(CONTENT_ROOT_LABEL),
+            index: RootKey::from_derived(root.index_key(INDEX_LABEL)),
             generation: root.generation(),
             retiring: root
                 .ring
@@ -72,6 +80,7 @@ impl ContentRoot {
     pub(crate) fn without_retiring(&self) -> ContentRoot {
         ContentRoot {
             key: self.key.clone(),
+            index: self.index.clone(),
             generation: self.generation,
             retiring: Vec::new(),
         }
@@ -94,11 +103,20 @@ impl ContentRoot {
         }
     }
 
+    /// The index key of space `collection`: the key of its stores' keyed
+    /// digests, the same in every key generation.
+    pub(crate) fn space_index(&self, collection: u32) -> Zeroizing<[u8; 32]> {
+        let mut label = SPACE_INDEX_LABEL.to_vec();
+        label.extend_from_slice(&collection.to_be_bytes());
+        self.index.derive(&label)
+    }
+
     /// Write the content root for the application process: its key, its
-    /// generation, and the spaces' previous keys.
+    /// index key, its generation, and the spaces' previous keys.
     #[cfg(feature = "split-auth")]
     pub(crate) fn put(&self, w: &mut Writer<'_>) -> Result<()> {
         w.bytes(self.key.secret());
+        w.bytes(self.index.secret());
         w.u32(self.generation);
         put_retiring(w, &self.retiring)
     }
@@ -107,9 +125,11 @@ impl ContentRoot {
     #[cfg(feature = "split-auth")]
     pub(crate) fn get(r: &mut Reader<'_>) -> Result<ContentRoot> {
         let key = RootKey::from_secret(Zeroizing::new(r.fixed::<32>()?));
+        let index = RootKey::from_secret(Zeroizing::new(r.fixed::<32>()?));
         let generation = r.u32()?;
         Ok(ContentRoot {
             key,
+            index,
             generation,
             retiring: get_retiring(r)?,
         })
@@ -176,6 +196,7 @@ mod tests {
             ring: Some(KeyRing {
                 generation: 1,
                 ship: Zeroizing::new([0; 32]),
+                index: Some(Zeroizing::new([9; 32])),
                 lasting: Vec::new(),
                 // Realm 1 and space 3 share the list.
                 retiring: vec![(1, retiring(1)), (3 | SPACE_TAG, retiring(3))],
@@ -187,8 +208,16 @@ mod tests {
         assert!(content.space(3).retiring.is_some());
         assert!(content.space(1).retiring.is_none());
         assert!(content.without_retiring().space(3).retiring.is_none());
-        // Each space has a root of its own.
+        // Each space has a root of its own, and an index key of its own,
+        // which the ring's index key gives.
         assert!(!content.space(3).root.same(&content.space(4).root));
+        assert_ne!(*content.space_index(3), *content.space_index(4));
+        let mut label = SPACE_INDEX_LABEL.to_vec();
+        label.extend_from_slice(&3u32.to_be_bytes());
+        assert_eq!(
+            *content.space_index(3),
+            crypt_io::mac::blake3_keyed(&[9; 32], &label)
+        );
     }
 
     #[cfg(feature = "split-auth")]
@@ -199,6 +228,7 @@ mod tests {
             ring: Some(KeyRing {
                 generation: 2,
                 ship: Zeroizing::new([0; 32]),
+                index: Some(Zeroizing::new([9; 32])),
                 lasting: Vec::new(),
                 retiring: vec![(5 | SPACE_TAG, retiring(5))],
             }),
@@ -210,6 +240,7 @@ mod tests {
         let read = ContentRoot::get(&mut r).unwrap();
         r.finish().unwrap();
         assert!(content.space(5).root.same(&read.space(5).root));
+        assert_eq!(*content.space_index(5), *read.space_index(5));
         assert_eq!(read.generation, 2);
         assert!(read.space(5).retiring.is_some());
         // An entry without the space mark is refused.

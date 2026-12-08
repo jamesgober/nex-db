@@ -39,10 +39,31 @@ fn holds(dir: &Path, needle: &[u8]) -> bool {
     !holders(dir, needle).is_empty()
 }
 
+/// True when `path`, which refused to be read with `e`, is being removed:
+/// it is not found, or (on Windows, where a file whose removal waits for
+/// another open handle refuses reads with Access denied) it is gone within
+/// a few seconds. nex-db overwrites a store file before it removes it, so a
+/// file on its way out holds nothing.
+fn removed(path: &Path, e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::NotFound => true,
+        ErrorKind::PermissionDenied => (0..100).any(|_| {
+            let gone =
+                std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            gone
+        }),
+        _ => false,
+    }
+}
+
 /// The files under `dir` (or `dir` itself) that hold `needle`, as
 /// [`holds`] finds them.
 fn holders(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
-    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let gone = |e: &std::io::Error| removed(dir, e);
     if dir.is_file() {
         if dir.file_name().is_some_and(|name| name == "LOCK") {
             return Vec::new();
@@ -111,9 +132,11 @@ fn test_content_is_sealed_in_the_log_the_store_and_backups() {
     assert!(!holds(&dir.at("db"), BODY.as_bytes()));
     let _ = db.backup(dir.at("backup")).unwrap();
     assert!(!holds(&dir.at("backup"), BODY.as_bytes()));
-    // Store keys stay readable: the backup's copy of the store holds the
-    // paths, which shows the scan reads what the files hold.
-    assert!(holds(&dir.at("backup"), b"/page-7"));
+    // Store keys hold keyed digests of paths: no path is in the backup,
+    // while the store's own marks, whose keys are plaintext, are (which
+    // shows the scan reads what the files hold).
+    assert!(!holds(&dir.at("backup"), b"/page-7"));
+    assert!(holds(&dir.at("backup"), b"\0meta/keyed"));
     drop(db);
     assert!(!holds(&dir.at("db"), BODY.as_bytes()));
     let db = Database::open(dir.at("db")).unwrap();
@@ -251,8 +274,10 @@ fn test_content_from_0_9_17_converts_in_place_while_in_use() {
     let written = worker.join().unwrap();
     let status = db.key_status().unwrap();
     assert!(!status.content_sealing());
-    // Heads, revisions, and routes of 340 pages, and each space's settings.
-    assert!(status.content_resealed() >= 3 * 340);
+    // Heads and revisions of 340 pages, and each space's settings. Routes
+    // are sealed as they move to keyed digests at the open, before the
+    // pass.
+    assert!(status.content_resealed() >= 2 * 340);
     for n in [0, 177, 299, 300, 319] {
         assert_eq!(
             body(&db, &format!("/p-{n}")).unwrap(),
@@ -463,4 +488,132 @@ fn test_a_background_merge_leaves_no_plaintext() {
     assert!(!holds(&links, BODY.as_bytes()));
     assert_eq!(body(&db, "/p-42").unwrap(), format!("{BODY} 42"));
     assert_eq!(docs_body(&db, "/d-7").unwrap(), format!("{BODY} 7"));
+}
+
+/// Names no other test stores, so a scan finds only this test's.
+const ROUTE: &str = "route-7c41e9";
+const SLUG: &str = "slug-7c41e9";
+const KIND: &str = "kind7c41e9";
+
+/// Lookups by path, by unique value, and by type, each checked against the
+/// pages `ids` names.
+fn keyed_lookups_work(db: &Database, ids: &[nex_db::EntityId]) {
+    use nex_db::Listing;
+    for n in [0, 17, 49] {
+        let route = db
+            .content()
+            .resolve(DEFAULT_SITE, &format!("/{ROUTE}-{n}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.entity(), ids[n]);
+    }
+    assert!(
+        db.content()
+            .resolve(DEFAULT_SITE, &format!("/{ROUTE}-50"))
+            .unwrap()
+            .is_none()
+    );
+    let dup = db
+        .content()
+        .create(Entity::new(KIND).field("slug", format!("{SLUG}-3")))
+        .unwrap();
+    assert!(db.content().publish(dup).is_err(), "a taken value is free");
+    db.content().delete(dup).unwrap();
+    let listed = db
+        .content()
+        .list(&Listing::latest(KIND).limit(100))
+        .unwrap()
+        .items()
+        .len();
+    assert_eq!(listed, ids.len());
+}
+
+/// Store keys hold keyed digests of routes, unique values, and listing
+/// groups: once compacted, no file holds a path, a unique value, or a type
+/// name, and lookups by each work, after a reopen and after a re-key (the
+/// index key stays the same).
+#[test]
+fn test_store_keys_hold_no_paths_unique_values_or_type_names() {
+    use nex_db::{FieldType, Type};
+    let dir = TempDir::new("keyed");
+    let path = dir.at("db");
+    let db = Database::open(&path).unwrap();
+    db.content()
+        .define(Type::new(KIND).field("slug", FieldType::Text).unique())
+        .unwrap();
+    let ids: Vec<nex_db::EntityId> = (0..50)
+        .map(|n| {
+            let rid = db
+                .content()
+                .create(
+                    Entity::new(KIND)
+                        .field("slug", format!("{SLUG}-{n}"))
+                        .path(format!("/{ROUTE}-{n}")),
+                )
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+            rid
+        })
+        .collect();
+    keyed_lookups_work(&db, &ids);
+    db.compact().unwrap();
+    for needle in [ROUTE, SLUG, KIND] {
+        let left = holders(&path, needle.as_bytes());
+        assert!(left.is_empty(), "{needle} in {left:?}");
+    }
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    keyed_lookups_work(&db, &ids);
+    db.rekey(Keys::file(dir.at("next.key"))).unwrap();
+    keyed_lookups_work(&db, &ids);
+    drop(db);
+    let db = Database::builder(&path)
+        .keys(Keys::file(dir.at("next.key")))
+        .open()
+        .unwrap();
+    keyed_lookups_work(&db, &ids);
+    db.compact().unwrap();
+    for needle in [ROUTE, SLUG, KIND] {
+        let left = holders(&path, needle.as_bytes());
+        assert!(left.is_empty(), "{needle} in {left:?} after a re-key");
+    }
+}
+
+/// A store 0.9.17 wrote holds its routes under their paths: they move to
+/// keyed digests at the first open, and once compacted no file holds a
+/// path, while every page still resolves.
+#[test]
+fn test_routes_from_0_9_17_move_to_keyed_digests() {
+    let dir = TempDir::new("keyed-convert");
+    let path = fixture(&dir);
+    // The control: the paths are in the store files.
+    for needle in ["/p-123", "/d-17"] {
+        assert!(holds(&path, needle.as_bytes()), "{needle}");
+    }
+    let db = Database::open(&path).unwrap();
+    db.encrypt_content().unwrap();
+    db.compact().unwrap();
+    for needle in ["/p-123", "/p-319", "/d-17"] {
+        let left = holders(&path, needle.as_bytes());
+        assert!(left.is_empty(), "{needle} in {left:?}");
+    }
+    for n in [0, 123, 299, 319] {
+        assert_eq!(
+            body(&db, &format!("/p-{n}")).unwrap(),
+            format!("{BODY} {n}")
+        );
+    }
+    assert_eq!(docs_body(&db, "/d-17").unwrap(), format!("{BODY} 17"));
+    let listed = db
+        .content()
+        .list(&nex_db::Listing::latest("page").limit(1000))
+        .unwrap()
+        .items()
+        .len();
+    assert!(listed >= 320, "{listed} pages listed");
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(body(&db, "/p-77").unwrap(), format!("{BODY} 77"));
+    assert_eq!(docs_body(&db, "/d-39").unwrap(), format!("{BODY} 39"));
 }

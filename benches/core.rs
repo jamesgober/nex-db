@@ -298,6 +298,27 @@ fn content(c: &mut Criterion) {
                 .unwrap()
         });
     });
+    // A preview: the published page's head, read to check its draft keeps
+    // the path.
+    c.bench_function("content/resolve_draft_page", |b| {
+        b.iter(|| {
+            db.content()
+                .resolve_draft(black_box(nex_db::DEFAULT_SITE), black_box("/p/500"))
+                .unwrap()
+        });
+    });
+    // A draft only: the draft route rows, then its head.
+    let _ = db
+        .content()
+        .create(Entity::new("page").path("/draft/only"))
+        .unwrap();
+    c.bench_function("content/resolve_draft_only", |b| {
+        b.iter(|| {
+            db.content()
+                .resolve_draft(black_box(nex_db::DEFAULT_SITE), black_box("/draft/only"))
+                .unwrap()
+        });
+    });
     let route_entity = route.entity();
     c.bench_function("content/get_warm", |b| {
         b.iter(|| db.content().get(black_box(route.entity())).unwrap());

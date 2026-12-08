@@ -1,11 +1,13 @@
 //! Keyed digests in place of the names in store keys.
 //!
-//! A route's site and path, a unique value's type, field, and value, and a
-//! listing group's site, type, and filter are found by exact match only:
-//! nothing scans a range of them. So a store key holds a keyed BLAKE3
-//! digest of them, under the space's index key, in place of the names
-//! themselves. A copy of the store files then shows which rows share a
-//! route, a value, or a group, and nothing of the names. The values of
+//! A route's site and path (published, or set by a draft), a unique
+//! value's type, field, and value, and a listing group's site, type, and
+//! filter are found by exact match only: nothing scans a range of them. So
+//! a store key holds a keyed BLAKE3 digest of them, under the space's index
+//! key, in place of the names themselves. A copy of the store files then
+//! shows which rows share a route, a value, or a group, and nothing of the
+//! names. A draft route row has the entity after the digest, so the files
+//! show which entities' drafts set the same path. The values of
 //! route rows are sealed (`content::seal`) with the stored key as
 //! associated data, so a route value moved to another digest fails to open.
 //!
@@ -32,6 +34,9 @@ pub(crate) const ROUTE_TAG: u8 = b'R';
 pub(crate) const UNIQUE_TAG: u8 = b'U';
 /// Store tag of listing rows under keyed digests (`i` before them).
 pub(crate) const LIST_TAG: u8 = b'I';
+/// Store tag of draft route rows under keyed digests (`d` without an
+/// index key).
+pub(crate) const DRAFT_TAG: u8 = b'D';
 
 /// Bytes of a digest.
 pub(crate) const DIGEST: usize = 32;

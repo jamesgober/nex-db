@@ -88,7 +88,9 @@ impl std::fmt::Debug for DataKeys {
 }
 
 struct Inner {
-    file: File,
+    /// The open file; `None` from just before a reseal replaces it until
+    /// it is opened again.
+    file: Option<File>,
     /// The generation of the file key the slots are sealed under.
     generation: u32,
     /// Each account's slot and the time its key was made.
@@ -112,6 +114,43 @@ struct Inner {
 
 fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::storage(what, e)
+}
+
+/// Open the data key file at `path` for reading and writing; it must exist.
+fn open_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io("opening the data key file"))
+}
+
+impl Inner {
+    /// The data key file, opened again when a reseal closed it and could
+    /// not open it again.
+    fn file(&mut self, path: &Path) -> Result<&mut File> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => open_file(path)?,
+        };
+        Ok(self.file.insert(file))
+    }
+}
+
+/// Replace `path` with `next`. Some file systems (exFAT and FAT among
+/// them) refuse to rename over a file that is open, so the caller closes
+/// its handle first; `held` says whether it still holds one, and tests
+/// refuse the rename then, as those file systems do.
+fn replace(next: &Path, path: &Path, held: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    if (held && tests::REFUSE_OVER_OPEN.with(std::cell::Cell::get))
+        || tests::REFUSE_ANY.with(std::cell::Cell::get)
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    #[cfg(not(test))]
+    let _ = held;
+    std::fs::rename(next, path)
 }
 
 /// `slot` sealed under `old` again under `new`; a free slot stays zeros.
@@ -156,6 +195,16 @@ fn header(generation: u32) -> [u8; HEADER] {
 impl DataKeys {
     /// Open the file at `path`, creating it when there is none.
     pub(crate) fn open(path: &Path, keys: SlotKeys) -> Result<DataKeys> {
+        // A reseal syncs the new file before it replaces this one, and
+        // where a rename over a file is not one step (FAT and exFAT), a
+        // crash can leave the new file alone: it is whole, so take it.
+        let next = path.with_extension("next");
+        if !path.exists() && next.exists() {
+            std::fs::rename(&next, path).map_err(io("replacing the data key file"))?;
+            if let Some(dir) = path.parent() {
+                fs::sync_names(dir)?;
+            }
+        }
         let fresh = !path.exists();
         let mut file = OpenOptions::new()
             .read(true)
@@ -212,7 +261,7 @@ impl DataKeys {
             path: path.to_path_buf(),
             keys: std::sync::RwLock::new(keys),
             inner: Mutex::new(Inner {
-                file,
+                file: Some(file),
                 generation,
                 slots,
                 free,
@@ -262,10 +311,10 @@ impl DataKeys {
                 return Ok(());
             }
             let mut bytes = Vec::new();
-            let _ = inner
-                .file
+            let file = inner.file(&self.path)?;
+            let _ = file
                 .seek(SeekFrom::Start(0))
-                .and_then(|_| inner.file.read_to_end(&mut bytes))
+                .and_then(|_| file.read_to_end(&mut bytes))
                 .map_err(io("reading the data key file"))?;
             inner.changed = Some(HashSet::new());
             (Zeroizing::new(bytes), inner.generation)
@@ -274,7 +323,11 @@ impl DataKeys {
         let done = self.reseal_into(&keys, from, &bytes, &next);
         if done.is_err() {
             self.lock().changed = None;
-            let _ = std::fs::remove_file(&next);
+            // Never the only copy: where a failed rename removed this file
+            // first, the next open takes the new one.
+            if self.path.exists() {
+                let _ = std::fs::remove_file(&next);
+            }
         }
         done
     }
@@ -310,27 +363,28 @@ impl DataKeys {
         for n in changed {
             let at = (HEADER + n as usize * SLOT) as u64;
             let mut slot = [0u8; SLOT];
-            inner
-                .file
+            let current = inner.file(&self.path)?;
+            current
                 .seek(SeekFrom::Start(at))
-                .and_then(|_| inner.file.read_exact(&mut slot))
+                .and_then(|_| current.read_exact(&mut slot))
                 .map_err(io("reading the data key file"))?;
             write(&mut file, at, &reseal_slot(&slot, old, &keys.current)?)
                 .map_err(io("writing the data key file"))?;
         }
         file.sync_all().map_err(io("writing the data key file"))?;
         drop(file);
-        std::fs::rename(next, &self.path).map_err(io("replacing the data key file"))?;
+        // Closed before the rename, which some file systems refuse over an
+        // open file. Calls that need it meanwhile wait for the lock.
+        drop(inner.file.take());
+        replace(next, &self.path, inner.file.is_some())
+            .map_err(io("replacing the data key file"))?;
+        // The file at the path is the new one from here, whatever fails.
+        inner.generation = keys.generation;
         if let Some(dir) = self.path.parent() {
             fs::sync_names(dir)?;
         }
         crash_point!();
-        inner.file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(io("opening the data key file"))?;
-        inner.generation = keys.generation;
+        inner.file = Some(open_file(&self.path)?);
         Ok(())
     }
 
@@ -346,10 +400,9 @@ impl DataKeys {
         };
         let mut slot = [0u8; SLOT];
         let at = (HEADER + n as usize * SLOT) as u64;
-        inner
-            .file
-            .seek(SeekFrom::Start(at))
-            .and_then(|_| inner.file.read_exact(&mut slot))
+        let file = inner.file(&self.path)?;
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut slot))
             .map_err(io("reading a data key"))?;
         let corrupt = || Error::corrupt("a data key", 0);
         if slot[..16] != account.as_bytes()[..] {
@@ -416,22 +469,25 @@ impl DataKeys {
             None => (inner.count, true),
         };
         let at = (HEADER + n as usize * SLOT) as u64;
-        let written = inner
-            .file
-            .seek(SeekFrom::Start(at))
-            .and_then(|_| inner.file.write_all(&slot))
-            .and_then(|()| {
-                if grows {
-                    inner.file.sync_all()
-                } else {
-                    inner.file.sync_data()
-                }
-            });
+        let written = match inner.file(&self.path) {
+            Ok(file) => file
+                .seek(SeekFrom::Start(at))
+                .and_then(|_| file.write_all(&slot))
+                .and_then(|()| {
+                    if grows {
+                        file.sync_all()
+                    } else {
+                        file.sync_data()
+                    }
+                })
+                .map_err(io("writing a data key")),
+            Err(e) => Err(e),
+        };
         if let Err(e) = written {
             if !grows {
                 inner.free.push(n);
             }
-            return Err(Error::storage("writing a data key", e));
+            return Err(e);
         }
         if grows {
             inner.count += 1;
@@ -457,11 +513,10 @@ impl DataKeys {
             return Ok(());
         };
         let at = (HEADER + n as usize * SLOT) as u64;
-        inner
-            .file
-            .seek(SeekFrom::Start(at))
-            .and_then(|_| inner.file.write_all(&[0u8; SLOT]))
-            .and_then(|()| inner.file.sync_data())
+        let file = inner.file(&self.path)?;
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.write_all(&[0u8; SLOT]))
+            .and_then(|()| file.sync_data())
             .map_err(io("destroying a data key"))?;
         if let Some(changed) = inner.changed.as_mut() {
             let _ = changed.insert(n);
@@ -518,6 +573,16 @@ impl DataKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Refuse a rename over the data key file while it is open, as
+        /// exFAT and FAT do.
+        pub(super) static REFUSE_OVER_OPEN: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Refuse every rename over the data key file.
+        pub(super) static REFUSE_ANY: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
 
     fn slot_keys(byte: u8) -> SlotKeys {
         SlotKeys {
@@ -682,6 +747,108 @@ mod tests {
                 None => assert!(destroyed, "{i}"),
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reseal_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-datakeys-{name}-{}-{}",
+            std::process::id(),
+            crate::core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_a_reseal_finishes_where_a_rename_over_an_open_file_fails() {
+        let dir = reseal_dir("reseal-held");
+        let path = dir.join("account-keys");
+        let a = AccountId::from_bytes([1; 16]);
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        let key_a = keys.get_or_make(a, 5).unwrap();
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: Some((0, Zeroizing::new([3; 32]))),
+        };
+        keys.set_keys(next.clone());
+        REFUSE_OVER_OPEN.with(|refuse| refuse.set(true));
+        let done = keys.reseal();
+        REFUSE_OVER_OPEN.with(|refuse| refuse.set(false));
+        done.unwrap();
+        assert_eq!(keys.generation(), 1);
+        assert!(!path.with_extension("next").exists());
+        // The handle opened again after the rename reads and writes the
+        // new file.
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
+        let b = AccountId::from_bytes([2; 16]);
+        let key_b = keys.get_or_make(b, 6).unwrap();
+        drop(keys);
+        let keys = DataKeys::open(
+            &path,
+            SlotKeys {
+                retiring: None,
+                ..next
+            },
+        )
+        .unwrap();
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
+        assert_eq!(*keys.get(b).unwrap().unwrap(), *key_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_failed_rename_keeps_the_file_and_a_later_reseal_finishes() {
+        let dir = reseal_dir("reseal-refused");
+        let path = dir.join("account-keys");
+        let a = AccountId::from_bytes([1; 16]);
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        let key_a = keys.get_or_make(a, 5).unwrap();
+        keys.set_keys(SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: Some((0, Zeroizing::new([3; 32]))),
+        });
+        // The rename fails after the handle was closed: the old file stays,
+        // the next call opens it again, and nothing is lost.
+        REFUSE_ANY.with(|refuse| refuse.set(true));
+        let done = keys.reseal();
+        REFUSE_ANY.with(|refuse| refuse.set(false));
+        assert!(done.is_err());
+        assert_eq!(keys.generation(), 0);
+        assert!(!path.with_extension("next").exists());
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
+        keys.reseal().unwrap();
+        assert_eq!(keys.generation(), 1);
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_crash_that_left_only_the_new_file_opens_it() {
+        let dir = reseal_dir("reseal-only-next");
+        let path = dir.join("account-keys");
+        let a = AccountId::from_bytes([1; 16]);
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: Some((0, Zeroizing::new([3; 32]))),
+        };
+        let key_a = {
+            let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+            let key_a = keys.get_or_make(a, 5).unwrap();
+            keys.set_keys(next.clone());
+            keys.reseal().unwrap();
+            key_a
+        };
+        // Where a rename over a file is not one step, a crash can remove
+        // the old file before the new one takes its name.
+        std::fs::rename(&path, path.with_extension("next")).unwrap();
+        let keys = DataKeys::open(&path, next).unwrap();
+        assert_eq!(keys.generation(), 1);
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key_a);
+        assert!(!path.with_extension("next").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

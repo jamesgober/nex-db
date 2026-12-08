@@ -6,6 +6,15 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.21] - 2026-12-08
+
+A re-key finishes on file systems that refuse to rename over an open file.
+
+### Fixed
+
+- On exFAT and FAT a re-key never finished: the data key file was renamed over while its handle was still open, which those file systems refuse, so `key_status` kept `finishing()` true and `encrypt_content` and the next re-key returned an error. The database still opened with the new key and lost nothing. The handle is now closed before the rename and opened again after it; a call that needs the file meanwhile waits for the swap, as before.
+- Where a rename over a file is not one step (FAT and exFAT), a crash in the middle of it could leave only the new data key file, `account-keys.next`, and the next open would have started an empty data key file in its place, leaving every account's private records unreadable. The new file is whole by then (it is synced before the rename), so the open takes it. A failed rename no longer removes the new file when the old one is already gone.
+
 ## [0.9.20] - 2026-12-07
 
 Keyed store keys: the content stores' keys hold keyed digests in place of route paths, unique values, and listing groups.
@@ -621,7 +630,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.20...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.21...HEAD
+[0.9.21]: https://github.com/jamesgober/nex-db/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/jamesgober/nex-db/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/jamesgober/nex-db/compare/v0.9.18...v0.9.19
 [0.9.18]: https://github.com/jamesgober/nex-db/compare/v0.9.17...v0.9.18

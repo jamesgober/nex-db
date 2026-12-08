@@ -310,7 +310,11 @@ Erasing an account overwrites its slot with zeros and syncs. A key whose
 account was never created (its commit did not land) is dropped at a
 checkpoint a minute or more later. Format 2 (0.9.15) is written when a
 re-key seals every slot again, whole, under the file key of the generation
-its header names; format 1 is under generation 0.
+its header names; format 1 is under generation 0. That re-key writes
+`account-keys.next`, syncs it, closes the old file, and renames the new one
+over it. Where a crash leaves `account-keys.next` and no `account-keys` (a
+file system whose rename over a file is not one step, such as exFAT), the
+next open takes `account-keys.next` (0.9.21).
 
 ## auth/sessions.ckpt
 

@@ -617,3 +617,89 @@ fn test_routes_from_0_9_17_move_to_keyed_digests() {
     assert_eq!(body(&db, "/p-77").unwrap(), format!("{BODY} 77"));
     assert_eq!(docs_body(&db, "/d-39").unwrap(), format!("{BODY} 39"));
 }
+
+/// Copy the database at `from` to `to` as a crash would leave it: what is
+/// in its files, without the lock files. A file a background merge removes
+/// during the copy is left out.
+fn crash_copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            crash_copy(&path, &target);
+        } else if path.file_name().is_some_and(|name| name != "LOCK") {
+            match std::fs::copy(&path, &target) {
+                Ok(_) => {}
+                Err(e) if removed(&path, &e) => {}
+                Err(e) => panic!("{}: {e}", path.display()),
+            }
+        }
+    }
+}
+
+/// A database 0.9.17 wrote is due for a compaction for both reasons from
+/// its first open on, after a crash right after that open, and in a backup
+/// taken before the compaction; sealing alone does not clear it, a
+/// compaction after it does, and a reopen keeps it cleared.
+#[test]
+fn test_compact_due_from_0_9_17_until_compact() {
+    let dir = TempDir::new("due");
+    let path = fixture(&dir);
+    let db = Database::open(&path).unwrap();
+    let due = db.compact_due();
+    assert!(due.sealed() && due.keyed() && due.any(), "{due:?}");
+    // A crash right after the open: what the files hold says the same.
+    crash_copy(&path, &dir.at("crashed"));
+    let crashed = Database::open(dir.at("crashed")).unwrap();
+    let due = crashed.compact_due();
+    assert!(due.sealed() && due.keyed(), "after a crash: {due:?}");
+    drop(crashed);
+    let _ = db.backup(dir.at("backup")).unwrap();
+    db.encrypt_content().unwrap();
+    let due = db.compact_due();
+    assert!(due.sealed() && due.keyed(), "after sealing: {due:?}");
+    db.compact().unwrap();
+    assert!(!db.compact_due().any(), "{:?}", db.compact_due());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(!db.compact_due().any(), "{:?}", db.compact_due());
+    assert_eq!(body(&db, "/p-5").unwrap(), format!("{BODY} 5"));
+    drop(db);
+    // The backup was taken before the compaction: restored, it is due.
+    let restored = dir.at("restored");
+    let _ = nex_db::restore(dir.at("backup"), &restored, nex_db::RestorePoint::Latest).unwrap();
+    let db = Database::open(&restored).unwrap();
+    let due = db.compact_due();
+    assert!(due.sealed() && due.keyed(), "restored: {due:?}");
+    db.encrypt_content().unwrap();
+    db.compact().unwrap();
+    assert!(!db.compact_due().any());
+    assert_eq!(body(&db, "/p-319").unwrap(), format!("{BODY} 319"));
+}
+
+/// A database that has stored content sealed under keyed digests from the
+/// start has nothing to compact for, before and after a reopen, a seal
+/// that finds nothing, and a compaction.
+#[test]
+fn test_a_new_database_is_never_due() {
+    let dir = TempDir::new("due-new");
+    let path = dir.at("db");
+    let db = Database::open(&path).unwrap();
+    assert!(!db.compact_due().any());
+    for n in 0..20 {
+        let _ = page(&db, &format!("/n-{n}"), n);
+    }
+    assert!(!db.compact_due().any());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(!db.compact_due().any(), "{:?}", db.compact_due());
+    db.encrypt_content().unwrap();
+    assert!(!db.compact_due().any());
+    db.compact().unwrap();
+    assert!(!db.compact_due().any());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(!db.compact_due().any());
+    assert_eq!(body(&db, "/n-7").unwrap(), format!("{BODY} 7"));
+}

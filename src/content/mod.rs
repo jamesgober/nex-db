@@ -40,7 +40,7 @@ use std::{
 };
 
 use lsm_db::Lsm;
-use store::{Batch, META_KEYED, Store};
+use store::{Batch, DUE_KEYED, DUE_SEALED, META_KEYED, Store};
 
 use self::{
     cache::EntryCache,
@@ -226,6 +226,15 @@ fn key_routes(store: &Store, collection: u32) -> Result<()> {
     }
 }
 
+/// True when the store holds a row under `prefix`, as stored.
+fn any_row(store: &Store, prefix: &[u8]) -> Result<bool> {
+    let range = (
+        Bound::Included(prefix.to_vec()),
+        Bound::Excluded(prefix_end(prefix)),
+    );
+    Ok(store.lsm().scan_limit(range, 1)?.next().is_some())
+}
+
 /// Delete every key under `prefix`, a page at a time, each page starting
 /// after the last (not at the prefix, where it would pass the deletions
 /// before it again).
@@ -381,6 +390,47 @@ fn route_key(site: &str, path: &str) -> Vec<u8> {
     key
 }
 
+/// Why a [`compact`](Database::compact) is due: see
+/// [`Database::compact_due`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct CompactDue {
+    pub(crate) sealed: bool,
+    pub(crate) keyed: bool,
+}
+
+impl CompactDue {
+    /// True when content stored in plaintext was sealed, or still is to be
+    /// sealed ([`Database::encrypt_content`] does it), and its plaintext
+    /// may still be in the stores' older files.
+    #[must_use]
+    pub fn sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// True when route, unique value, or listing rows stored under their
+    /// names were moved to keyed digests of them (0.9.20), and the names
+    /// may still be in the stores' older files.
+    #[must_use]
+    pub fn keyed(&self) -> bool {
+        self.keyed
+    }
+
+    /// True when either reason holds.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.sealed || self.keyed
+    }
+
+    /// The reasons in a store's compaction record.
+    pub(crate) fn from_record(due: u8) -> CompactDue {
+        CompactDue {
+            sealed: due & DUE_SEALED != 0,
+            keyed: due & DUE_KEYED != 0,
+        }
+    }
+}
+
 /// The content engine.
 pub(crate) struct ContentEngine {
     collection: u32,
@@ -434,6 +484,9 @@ pub(crate) struct ContentEngine {
     sweep: Mutex<Sweep>,
     /// Values the pass sealed again in this process.
     resealed: AtomicU64,
+    /// True once the store is marked sealed on disk, with every value the
+    /// pass sealed: a compaction from then on leaves no plaintext.
+    sealed_on_disk: AtomicBool,
 }
 
 /// The pass that seals the store's values under the current file key.
@@ -483,15 +536,28 @@ impl ContentEngine {
         // row without it; then the routes move to their digests here, the
         // other rows are written again from the heads below, and the keyed
         // mark is written with them, last.
-        let convert = store.index().is_some() && !store.is_keyed()?;
+        let keyed_before = store.is_keyed()?;
+        let convert = store.index().is_some() && !keyed_before;
+        let recorded = store.recorded_due()?;
+        let mut due = store.due();
         if convert {
+            // Rows under their names to move or drop: the compaction record
+            // says so in the first batch, before any of them changes.
+            let legacy = any_row(&store, &route_prefix(collection))?
+                || any_row(&store, &lists::prefix(collection, false))?
+                || any_row(&store, &types::unique_prefix(collection, false))?;
             let mut batch = Batch::new();
             put_applied(
                 &mut batch,
                 true,
                 read_mark(&store, META_APPLIED)?.unwrap_or(0),
             );
+            if legacy {
+                due |= DUE_KEYED;
+                Store::put_due(&mut batch, due);
+            }
             store.write(batch)?;
+            store.took_due(due);
             key_routes(&store, collection)?;
         }
         let clean = store
@@ -622,6 +688,36 @@ impl ContentEngine {
         if any_links {
             store.write(links)?;
         }
+        // The compaction record. A store holding plaintext where a sealed
+        // value belongs is due once it is sealed. A store no version from
+        // 0.9.23 on has opened has no record, and what an earlier version
+        // converted is unknown: a store holding content that is keyed, or
+        // under keys, counts as due.
+        if store.keys().is_some() && !store.is_sealed() && store.read_plaintext() {
+            due |= DUE_SEALED;
+        }
+        if recorded.is_none()
+            && (any_row(&store, &entity_prefix(collection))?
+                || any_row(&store, &route_prefix(collection))?
+                || any_row(&store, &prefix(collection, keyed::ROUTE_TAG))?)
+        {
+            if keyed_before {
+                due |= DUE_KEYED;
+            }
+            if store.keys().is_some() {
+                due |= DUE_SEALED;
+            }
+        }
+        // Not flushed here: the record reaches the disk no later than the
+        // change it follows (in the same batch, or one written before it),
+        // and an open after a crash that lost it finds the same reasons.
+        if store.recorded_due()? != Some(due) {
+            let mut batch = Batch::new();
+            Store::put_due(&mut batch, due);
+            store.write(batch)?;
+            store.took_due(due);
+        }
+        let sealed_on_disk = store.is_sealed();
         Ok(ContentEngine {
             collection,
             dir: dir.to_path_buf(),
@@ -652,7 +748,13 @@ impl ContentEngine {
                 ..Sweep::default()
             }),
             resealed: AtomicU64::new(0),
+            sealed_on_disk: AtomicBool::new(sealed_on_disk),
         })
+    }
+
+    /// The store's compaction record: [`DUE_KEYED`] and [`DUE_SEALED`].
+    pub(crate) fn compact_due(&self) -> u8 {
+        self.store.due()
     }
 
     /// A publication time: now, or a millisecond after the latest one when
@@ -1710,7 +1812,24 @@ impl Engine for ContentEngine {
     }
 
     fn compact(&self) -> Result<()> {
+        // Read before the merge: once the store is marked sealed on disk,
+        // every plaintext value is overwritten in the files it merges.
+        let sealed = self.sealed_on_disk.load(Ordering::Acquire);
         self.store.lsm().compact()?;
+        // The rows a conversion moved were flushed by the checkpoint before
+        // the merge, so it dropped their old copies. The cleared record is
+        // on disk at the next checkpoint; a crash before it leaves the
+        // reasons set, and another compaction clears them.
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = self.store.due();
+        let left = if sealed { 0 } else { due & DUE_SEALED };
+        if left != due {
+            let mut batch = Batch::new();
+            Store::put_due(&mut batch, left);
+            crash_point!();
+            self.store.write(batch)?;
+            self.store.took_due(left);
+        }
         Ok(())
     }
 
@@ -1744,8 +1863,12 @@ impl Engine for ContentEngine {
             }
         }
         crash_point!();
+        let sealed = self.store.is_sealed();
         self.store.flush()?;
         crate::core::fs::sync_names(&self.dir)?;
+        if sealed {
+            self.sealed_on_disk.store(true, Ordering::Release);
+        }
         self.flushes.fetch_add(1, Ordering::AcqRel);
         let _ = self.durable.fetch_max(mark, Ordering::AcqRel);
         Ok(mark)
@@ -4900,5 +5023,85 @@ mod tests {
         assert!(db.content().publish(s1).is_err());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store no version from 0.9.23 on has opened has no compaction
+    /// record: one holding content that is keyed and under keys counts as
+    /// due for both reasons at its first open, and an empty one for none.
+    #[test]
+    fn test_a_store_with_no_compaction_record_counts_as_due_when_it_holds_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-due-unknown-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (full, empty) = (dir.join("full"), dir.join("empty"));
+        {
+            let db = crate::Database::open(&full).unwrap();
+            let rid = db
+                .content()
+                .create(Entity::new("page").path("/due"))
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+            assert_eq!(db.content().engine().compact_due(), 0);
+            drop(crate::Database::open(&empty).unwrap());
+        }
+        for at in [&full, &empty] {
+            let store = Lsm::open(at.join("content").join("store")).unwrap();
+            assert_eq!(store.get(store::META_DUE).unwrap(), Some(vec![0]));
+            let mut batch = lsm_db::Batch::new();
+            batch.delete(store::META_DUE);
+            store.write(batch).unwrap();
+            store.flush().unwrap();
+        }
+        let db = crate::Database::open(&full).unwrap();
+        assert_eq!(db.content().engine().compact_due(), DUE_KEYED | DUE_SEALED);
+        db.compact().unwrap();
+        assert_eq!(db.content().engine().compact_due(), 0);
+        drop(db);
+        let db = crate::Database::open(&empty).unwrap();
+        assert_eq!(db.content().engine().compact_due(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A compaction while plaintext is still to be sealed clears the keyed
+    /// reason and keeps the sealed one; once the pass has sealed it all and
+    /// a checkpoint has written that, a compaction clears both.
+    #[test]
+    fn test_a_compaction_before_the_seal_keeps_the_sealed_reason() {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let path = entry.unwrap().path();
+                let target = to.join(path.file_name().unwrap());
+                if path.is_dir() {
+                    copy(&path, &target);
+                } else {
+                    let _ = std::fs::copy(&path, &target).unwrap();
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-due-early-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content-0.9.17"),
+            &dir,
+        );
+        let db = crate::Database::open(&dir).unwrap();
+        let content = db.content();
+        let engine = content.engine();
+        assert_eq!(engine.compact_due(), DUE_KEYED | DUE_SEALED);
+        // The engine's merge alone, with no checkpoint before it to seal.
+        crate::engine::Engine::compact(engine).unwrap();
+        assert_eq!(engine.compact_due(), DUE_SEALED);
+        db.encrypt_content().unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.content().engine().compact_due(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

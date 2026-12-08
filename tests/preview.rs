@@ -170,3 +170,58 @@ fn test_a_translation_is_previewed_in_its_locale() {
     assert_eq!((route.entity(), route.locale()), (rid, fr));
     assert_eq!(preview(&db, "/hello").unwrap().locale(), Locale::EN);
 }
+
+/// Copy the fixture `name` to a new directory under `dir`.
+fn fixture(dir: &TempDir, name: &str) -> PathBuf {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let target = to.join(path.file_name().unwrap());
+            if path.is_dir() {
+                copy(&path, &target);
+            } else {
+                let _ = std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+    let at = dir.0.join("db");
+    copy(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+        &at,
+    );
+    at
+}
+
+/// A database 0.9.24 wrote, then 0.9.23 opened and changed: 0.9.23 opens a
+/// store with draft route rows and leaves them as they were (it moved one
+/// draft, trashed another, and created a third, then compacted), and the
+/// next open with 0.9.24 builds them again from the heads.
+///
+/// Written by 0.9.24: A published at `/a` with its draft moved to
+/// `/a-next`, B a draft at `/b`, C a draft at `/c`. Then by 0.9.23: B's
+/// draft moved to `/b2`, C trashed, D created as a draft at `/d`.
+#[test]
+fn test_a_store_0_9_23_wrote_after_0_9_24_previews_right() {
+    let dir = TempDir::new("downgrade");
+    let path = fixture(&dir, "content-0.9.24-then-0.9.23");
+    let id = |s: &str| s.parse::<EntityId>().unwrap();
+    let a = id("01M9AR3VECD5GJ1DHCF82D5VG0");
+    let b = id("01M9AR3VF3MTRZHH31R16931V5");
+    let d = id("01M9AR3VNAT4342KDK8N10D0AA");
+    for _ in 0..2 {
+        let db = Database::open(&path).unwrap();
+        assert_eq!(preview(&db, "/b"), None);
+        assert_eq!(page_of(preview(&db, "/b2")), Some(b));
+        assert_eq!(preview(&db, "/c"), None);
+        assert_eq!(page_of(preview(&db, "/d")), Some(d));
+        assert_eq!(page_of(preview(&db, "/a-next")), Some(a));
+        assert_eq!(
+            preview(&db, "/a").map(|r| r.kind()),
+            Some(RouteKind::Redirect { to: a, status: 301 })
+        );
+        assert_eq!(page_of(public(&db, "/a")), Some(a));
+    }
+}

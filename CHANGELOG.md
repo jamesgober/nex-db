@@ -13,7 +13,7 @@ Previews resolve drafts at their own paths.
 ### Added
 
 - `Content::resolve_draft(site, path) -> Result<Option<RouteEntry>>`: the route a preview serves, as if every entity being written, waiting for review, or published were published from its working drafts. A page stays its entity's while one of the entity's drafts keeps the path; a draft takes the place of a redirect, a gone marker, or a canary, as its publish would; a page whose entity's drafts all moved away answers a 301 redirect to the entity; when the drafts of several entities set the path, the entity created first answers. Archived and trashed entities are left out. `resolve` is unchanged and never answers a draft.
-- Draft route rows in each content store (`D`, keyed digests of the site and path, then the entity), written in the same batch as the head, so they hold no memory. A store without them (0.9.23 and earlier, or one such a build wrote to) builds them from the heads at its next open (`\0meta/drafts`).
+- Draft route rows in each content store (`D`, keyed digests of the site and path, then the entity), written in the same batch as the head, so they hold no memory. A store without them (0.9.23 and earlier, or one such a build wrote to) builds them from the heads at its next open (`\0meta/drafts`). Not a one-way change: 0.9.23 opens and writes a database 0.9.24 has opened, leaving the rows as they are, and 0.9.24 builds them again at its next open.
 
 ### Changed
 

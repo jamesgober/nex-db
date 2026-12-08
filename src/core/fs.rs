@@ -16,20 +16,51 @@ pub(crate) fn create_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).map_err(|e| Error::storage("creating a database directory", e))
 }
 
-/// Read a whole file, or `None` when it does not exist.
+/// Read a whole file, or `None` when it does not exist. A file
+/// [`write_atomic`] left whole under its `.next` name alone (a crash in the
+/// middle of a rename over a file, which FAT and exFAT do in two steps) is
+/// given the file's name first and read.
 pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    let err = |e| Error::storage("reading a database file", e);
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::storage("reading a database file", e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let next = next_of(path);
+            match fs::rename(&next, path) {
+                Ok(()) => {
+                    sync_dir(parent(path)).map_err(err)?;
+                    fs::read(path).map(Some).map_err(err)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(err(e)),
+            }
+        }
+        Err(e) => Err(err(e)),
     }
 }
 
+/// The name [`write_atomic`] gives a new file once it is whole, before it
+/// takes the file's own name. Removing such a file removes this name first.
+pub(crate) fn next_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".next");
+    PathBuf::from(name)
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
+}
+
 /// Replace `path` with `bytes` so that a crash leaves either the old file or
-/// the new one, never a mix: write a temporary file, sync it, rename it over
-/// `path`, then sync the directory.
+/// the new one, never a mix: write a temporary file, sync it, rename it to
+/// `path` with `.next` added, rename that over `path`, then sync the
+/// directory. A file under the `.next` name is always whole, so where the
+/// rename over `path` is not one step (FAT and exFAT remove the old file
+/// first) and a crash leaves the new file alone, [`read_optional`] takes it.
+/// Read these files only through [`read_optional`].
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
+    let next = next_of(path);
     let write = || -> io::Result<()> {
         let mut options = OpenOptions::new();
         let _ = options.write(true).create(true).truncate(true);
@@ -43,8 +74,10 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
         crash_point!();
-        fs::rename(&tmp, path)?;
-        sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+        fs::rename(&tmp, &next)?;
+        crash_point!();
+        fs::rename(&next, path)?;
+        sync_dir(parent(path))
     };
     write().map_err(|e| Error::storage("replacing a database file", e))
 }
@@ -234,6 +267,52 @@ mod tests {
         write_atomic(&path, b"two").unwrap();
         assert_eq!(read_optional(&path).unwrap().unwrap(), b"two");
         assert!(!path.with_extension("tmp").exists());
+        assert!(!next_of(&path).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_file_left_only_under_its_next_name_is_read() {
+        let dir = temp_dir("only-next");
+        let path = dir.join("catalog.ckpt");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        // A crash in the middle of the rename over the file, where it takes
+        // two steps: the old file removed, the new one not yet renamed.
+        fs::rename(&path, next_of(&path)).unwrap();
+        assert!(!path.exists());
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"two");
+        assert!(path.exists());
+        assert!(!next_of(&path).exists());
+        // Written again from there as usual.
+        write_atomic(&path, b"three").unwrap();
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"three");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_crash_between_the_renames_leaves_the_old_file() {
+        let dir = temp_dir("between");
+        let path = dir.join("keyring");
+        write_atomic(&path, b"old").unwrap();
+        // The new file named `.next` and the old one still in place: the
+        // write never returned, and the old file is read.
+        fs::write(next_of(&path), b"new").unwrap();
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"old");
+        // The next write replaces the leftover.
+        write_atomic(&path, b"newer").unwrap();
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"newer");
+        assert!(!next_of(&path).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_partial_temporary_file_is_never_read() {
+        let dir = temp_dir("partial-tmp");
+        let path = dir.join("sessions.ckpt");
+        // A crash while the first copy was written: only the temporary file.
+        fs::write(path.with_extension("tmp"), b"cut sho").unwrap();
+        assert!(read_optional(&path).unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

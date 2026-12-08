@@ -71,10 +71,15 @@ Later versions add `auth/hot/` (session checkpoints), `content/routes/` and
 can be rebuilt from the log is rebuilt when it is missing or fails its check;
 every other file that fails its check keeps the database closed.
 
-Every file nex-db writes whole (`catalog.ckpt`, `keys`, `keyring`,
-`account-keys` when sealed again) is written to a
-temporary file, synced, and renamed over the old one, so a crash leaves the
-old file or the new one, never a mix.
+Every file nex-db writes whole (`catalog.ckpt`, `keys`, `key.check`,
+`keyring`, `sessions.ckpt`, `sealed`, a backup's `BACKUP`, and
+`account-keys` when sealed again) is written to a temporary file, synced,
+and renamed over the old one, so a crash leaves the old file or the new one,
+never a mix. Since 0.9.22 the synced file is first renamed to the file's
+name with `.next` added (`account-keys.next` since 0.9.21), and a read that
+finds no file but a `.next` copy takes the copy: on FAT and exFAT a rename
+over a file removes the old one first, and a crash between the two steps
+leaves the new file only there. A `.tmp` file is never read.
 
 ## LOCK
 

@@ -165,8 +165,11 @@ pub(crate) fn rekey(
     }
     if current.in_dir() {
         // The old key would open nothing written from now on, but it
-        // still derives the lasting keys: it does not stay beside the data.
-        wipe(&auth_dir.join(keys::KEY_FILE))?;
+        // still derives the lasting keys: it does not stay beside the data,
+        // nor does a copy a crash left under its `.next` name.
+        let key_file = auth_dir.join(keys::KEY_FILE);
+        wipe(&fs::next_of(&key_file))?;
+        wipe(&key_file)?;
         fs::sync_names(auth_dir)?;
     }
     Ok(())

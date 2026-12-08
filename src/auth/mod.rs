@@ -514,9 +514,11 @@ impl ListingWindow {
 /// sealed: it opens with no auth key until an operator unseals it.
 const SEALED_FILE: &str = "sealed";
 
-/// True when the database whose auth directory is `auth_dir` is sealed.
+/// True when the database whose auth directory is `auth_dir` is sealed: the
+/// mark is there (read as [`fs::write_atomic`] files are, so a mark a crash
+/// left under its `.next` name counts), or it cannot be read.
 pub(crate) fn is_sealed(auth_dir: &Path) -> bool {
-    auth_dir.join(SEALED_FILE).exists()
+    !matches!(fs::read_optional(&auth_dir.join(SEALED_FILE)), Ok(None))
 }
 
 /// Mark the database sealed, durably: the file, then its name.
@@ -528,14 +530,22 @@ pub(crate) fn mark_sealed(auth_dir: &Path) -> Result<()> {
     )
 }
 
-/// Remove the sealed mark, durably.
+/// Remove the sealed mark, durably: first a copy a crash left under its
+/// `.next` name, which [`is_sealed`] would take, then the mark.
 pub(crate) fn clear_sealed(auth_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(auth_dir.join(SEALED_FILE)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::storage("removing the sealed mark", e)),
+    let path = auth_dir.join(SEALED_FILE);
+    let mut removed = false;
+    for path in [fs::next_of(&path), path] {
+        match std::fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::storage("removing the sealed mark", e)),
+        }
     }
-    fs::sync_names(auth_dir)
+    if removed {
+        fs::sync_names(auth_dir)?;
+    }
+    Ok(())
 }
 
 fn check_password(password: &str) -> Result<()> {

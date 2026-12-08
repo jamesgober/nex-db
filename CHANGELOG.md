@@ -6,6 +6,14 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.22] - 2026-12-08
+
+Files written whole survive a crash on FAT and exFAT.
+
+### Fixed
+
+- On FAT and exFAT a rename over a file removes the old file before it renames the new one, so a crash between the two could leave neither under the file's name: the catalog checkpoint, the key ring, the key check, the root key file, the session checkpoints, the sealed mark, or a backup's manifest. A missing key ring keeps the database closed. The new file is now first renamed to the file's name with `.next` added, which happens only once it is whole and synced, then renamed over the old one; a read that finds no file and a `.next` copy takes the copy. An unseal also removes a sealed mark left under `.next`, and moving off the directory key wipes a key file left there. Unix and NTFS rename in one step and never leave that state.
+
 ## [0.9.21] - 2026-12-08
 
 A re-key finishes on file systems that refuse to rename over an open file.
@@ -630,7 +638,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.21...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.22...HEAD
+[0.9.22]: https://github.com/jamesgober/nex-db/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/jamesgober/nex-db/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/jamesgober/nex-db/compare/v0.9.19...v0.9.20
 [0.9.19]: https://github.com/jamesgober/nex-db/compare/v0.9.18...v0.9.19

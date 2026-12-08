@@ -169,7 +169,7 @@ current root key does not give.
 
 ```text
 magic "NXDBRING" [8]
-format u16                1
+format u16                2 (1 before 0.9.20, still read)
 generation u32            the number of re-keys
 nonce [24]
 ciphertext
@@ -193,6 +193,7 @@ retiring count times:     collection u32, generation u32, log seal key [32],
                           file key [32] (a realm's, or from 0.9.18 a
                           space's, its collection id with the top bit
                           set: see Content keys)
+content index key [32]    format 2 only (see Keyed store keys)
 ```
 
 A realm's lasting keys are those its first root key derived; a realm
@@ -370,14 +371,18 @@ sessions.
 |---|---|
 | `collection, 'e', rid [16]` | entity head (format 6; format 5 from 0.4 and formats 2 to 4 from builds before 0.4.0 still read), or a 0.1 to 0.3 entity record (format 1) |
 | `collection, 'v', rid [16], number u32 (big-endian)` | a fixed revision |
-| `collection, 'r', site, 0, path` | a route |
+| `collection, 'R', digest [32]` | a route (0.9.20); the digest is of its site and path (Keyed store keys, below) |
+| `collection, 'r', site, 0, path` | a route, before 0.9.20; moved to `'R'` at the first open with 0.9.20 |
+| `collection, 'U', digest [32]` | a unique value (0.9.20): `rid [16]`, the published entity that holds it |
+| `collection, 'I', digest [32], inverted ms u64 (big-endian), rid [16]` | a listing row (0.9.20): empty, or `1` for the ordinary row of a sticky entity |
 | `collection, 'b', target rid [16], source rid [16]` | empty: `source` refers to `target` (a draft or published field); `referenced_by` reads the target's prefix |
 | `collection, 'm'` | the space's settings: `format u8 (1)`, `default locale`, `chain count u8`, then per chain `locale`, `count u8`, and that many `locale` |
 | `collection, 't'` | the space's types: `format u8 (3)`, `type count u16`, then per type `name str16`, `singleton u8`, `field count u16`, per field `name str16`, `kind u8` (1 text, 2 int, 3 bool, 4 account, 5 entity, 6 list, 7 terms), `flags u8` (bit 0 unique; bits 1 and 2 the reference rule of an entity or terms field: 0 none, 1 restrict, 2 detach, 3 cascade), then `taxonomy count u16` and per terms field `name str16`, `taxonomy str16`, then `searchable count u16` and per searchable field `name str16`, `weight u8` (1 to 10). Format 1 has no taxonomies; formats 1 and 2 have no searchable fields |
 
 A locale is stored as `length u8` and its ASCII tag (at most 15 bytes).
 
-From 0.9.18 the values of the `e`, `v`, `r`, `m`, and `t` rows are sealed
+From 0.9.18 the values of the `e`, `v`, `r` (`R` from 0.9.20), `m`, and
+`t` rows are sealed
 (content keys, below):
 
 ```text
@@ -393,14 +398,17 @@ XChaCha20-Poly1305 under the space's file key, with the row's store key as
 associated data, so a value moved to another key fails to open. A sealed
 value is 45 bytes longer than its plaintext. The other rows (listing, page
 tree, schedule, unique value, and reference rows) hold ids or flags in
-their values and are not sealed. Every key stays readable: a route's site
-and path, a unique field's type, field name, and value, a listing row's
-site, type, locale, author, and times, a schedule row's time and locale,
-and a page tree row's order. So do the sizes of values and log sections,
-and the catalog (collection names and space settings).
+their values and are not sealed. From 0.9.20 route, unique value, and
+listing keys hold keyed digests in place of names (below). What stays
+readable in keys: entity ids, revision numbers, a listing row's time, a
+schedule row's time, locale, and action, a page tree row's order, and which
+entity refers to which. So do the sizes of values and log sections, and the
+catalog (collection names and space settings).
 
 | Key | Value |
 |---|---|
+| `\0meta/applied` | in a store under keyed digests (0.9.20), 9 bytes: the `u64`, then `1`. Versions before 0.9.20 read this mark first at every open and refuse anything but 8 bytes as damage, so they do not open such a store |
+| `\0meta/keyed` | `1`: every route, unique value, and listing row is under keyed digests (0.9.20). Written by the open that moves them, after the rows |
 | `\0meta/sealed` | sealed under the file key as above, its key as associated data: `u64`, the sequence number from which every content section is sealed. Written by the checkpoint after a pass finds no plaintext value left and the store's mark is past every plaintext section; from then on a plaintext value in a sealed row, or a plaintext section after that sequence number, is damage |
 
 A store written before 0.9.18 holds plaintext values until a pass seals
@@ -431,6 +439,36 @@ ones. The content root takes only the marked entries, so it never holds a
 realm's key. With split auth the auth process derives the content root and
 hands it, with the marked entries, to the application process, and takes
 nothing unmarked from it.
+
+### Keyed store keys (0.9.20)
+
+```text
+content index key = keyed BLAKE3(root key, "nex-db 2026 content index")
+space index key   = keyed BLAKE3(content index key, "nex-db 2026 content index space " || collection u32 big-endian)
+digest            = keyed BLAKE3(space index key, tag u8 || for each part: length u32 || part)
+```
+
+| Row | Tag | Parts |
+|---|---|---|
+| route | `'R'` | site, path |
+| unique value | `'U'` | the unique key: `'u'`, type, 0, field, 0, value kind u8, value |
+| listing group | `'I'` | one part: site and type each as `length u16` (big-endian) and bytes, the filter (0 none; `'a'` author [16]; `'t'` entity [16]; `'o'`, locale length u8, locale), then the order u8 |
+
+The content index key is the same in every key generation. The first
+re-key writes it into `auth/keyring` (format 2) and each later one carries
+it. A key ring of format 1, written by a re-key before 0.9.20, has none: the
+current root key gives it, and the next re-key keeps that one. With split
+auth the auth process hands it to the application process with the content
+root (32 more bytes in that message).
+
+At the first open with 0.9.20 each space's store writes its 9-byte applied
+mark, moves its route rows from `'r'` to `'R'` (each page of 4,096 written
+under the digests and deleted under the names in one batch, each value
+opened under its old key and sealed under the new one), drops its listing
+and unique value rows of either form and writes them again from the heads,
+then writes `\0meta/keyed`. A crash at any point leaves a store the next
+open finishes. A store under keyed digests opened without the content keys
+stays closed (`Error::KeyUnavailable`).
 
 Routes are read from the route records; memory holds a bounded cache of
 them, empty at open. Format 1 entity records have no route record: one is

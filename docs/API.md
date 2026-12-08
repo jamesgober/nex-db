@@ -781,9 +781,11 @@ plaintext is refused. `key_status().content_sealing()` is true until then.
 
 What stays readable:
 
-- Every store key: a route's site and path, a unique field's type, name,
-  and value, a listing row's site, type, locale, author, and publication
-  times, a schedule row's time and locale, and a page tree row's order.
+- Some parts of store keys: entity ids, revision numbers, a listing row's
+  publication time, a schedule row's time, locale, and action, and a page
+  tree row's order. From 0.9.20 routes, unique values, and listing groups
+  are keyed by keyed digests (Keyed store keys, below); before, every key
+  was readable.
 - The sizes of values and log records (they are not padded), and the number
   of rows.
 - The catalog: collection names and space settings (sites, locales).
@@ -848,6 +850,48 @@ deleted pages took 328 ms, against 246 ms without the overwrite; a
 background merge of four runs (lsm-db's `compact_4_runs`) 38 ms plain, 48 ms
 with it; dropping 1 MiB of log (wal-db's `truncate_before`, 256 KiB
 segments) 13 ms plain, 66 ms with it. Commits and reads do not change.
+
+### Keyed store keys (0.9.20)
+
+From 0.9.20 the content stores key route, unique value, and listing rows by
+a keyed BLAKE3 digest of the names they were keyed by before: a route's site
+and path, a unique field's type, field, and value, and a listing group's
+site, type, and filter (author, referenced entity, or outdated locale). A
+copy of the files shows which rows share a route, a value, or a group, and
+none of the names. There is no new call: it is always on.
+
+Every lookup by these names was an exact match, and a listing reads one
+group in the order of the publication time and entity id that follow the
+group in the key, so lookups and listings work as before. No range scan
+runs over a digested part. The parts scans order by stay readable: entity
+ids, revision numbers, listing and schedule times, schedule locales and
+actions, and page tree order.
+
+The digests are taken under each space's index key, which comes from a
+content index key. That key is the same in every key generation: `rekey`
+changes the keys that seal values and log records and leaves the digests as
+they are, and the key ring keeps the index key from the first re-key on.
+Whoever holds the root key and the files can check a guessed path or value
+against the digests; without the key, nobody can.
+
+A store written before 0.9.20 moves to keyed digests at its first open with
+0.9.20: its routes are moved a page at a time and its listing and unique
+value rows are written again from the entities. A crash at any point leaves
+a store the next open finishes. The open takes longer that once (below).
+Run `compact` afterwards so the stores' older files keep no copy of the
+names. Versions before 0.9.20 refuse a database once 0.9.20 has opened it
+(they report the content store mark as damage) rather than open it with its
+routes missing.
+
+Cost, measured against 0.9.19 on one Windows machine (release build,
+criterion): a route key is a fixed 37 bytes instead of the site and path,
+which makes store lookups cheaper and pays for the digest. A read the route
+cache answers builds no key and takes the same time (about 37 ns); a route
+read from the store took 2.1 µs against 2.5 µs (100,000 routes, past the
+cache); a path that does not exist 212 ns against 430 ns; listings, unique
+value checks, and commits that change a route did not change (1.8 µs,
+4.5 µs, 2.2 ms). The first open with 0.9.20 of a database holding 20,000
+pages took 1.6 s, against 0.16 s for each open after it.
 
 ### Transactions
 

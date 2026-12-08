@@ -14,7 +14,11 @@
 //!
 //! Key ids are `generation << 8 | kind`, as for the auth engine's keys.
 
+use std::sync::Arc;
+
 use crypt_io::{Crypt, Zeroizing};
+
+use super::keyed::IndexKey;
 
 use crate::{
     core::{
@@ -44,7 +48,7 @@ pub(crate) const VALUE_OVERHEAD: usize = 1 + 4 + 24 + 16;
 
 /// The keys of space `collection` under `root`.
 pub(crate) fn space_keys(root: &ContentRoot, collection: u32) -> SpaceKeys {
-    SpaceKeys::of(&root.space(collection))
+    SpaceKeys::of(&root.space(collection), root.space_index(collection))
 }
 
 /// A space's keys of one key generation, and the previous generation's
@@ -54,6 +58,8 @@ pub(crate) struct SpaceKeys {
     pub(crate) generation: u32,
     seal: Zeroizing<[u8; 32]>,
     file: Zeroizing<[u8; 32]>,
+    /// The space's index key: the same in every generation.
+    pub(crate) index: Arc<IndexKey>,
     pub(crate) retiring: Option<Retiring>,
 }
 
@@ -66,12 +72,14 @@ impl std::fmt::Debug for SpaceKeys {
 }
 
 impl SpaceKeys {
-    /// The keys of a space whose root key and ring entry are `keys`.
-    pub(crate) fn of(keys: &RealmKeys) -> SpaceKeys {
+    /// The keys of a space whose root key and ring entry are `keys`, and
+    /// whose index key is `index`.
+    pub(crate) fn of(keys: &RealmKeys, index: Zeroizing<[u8; 32]>) -> SpaceKeys {
         SpaceKeys {
             generation: keys.generation,
             seal: keys.root.derive(SEAL_KEY_LABEL),
             file: keys.root.derive(FILE_KEY_LABEL),
+            index: Arc::new(IndexKey::new(index)),
             retiring: keys.retiring.clone(),
         }
     }
@@ -236,12 +244,15 @@ mod tests {
     use crate::core::keys::RootKey;
 
     fn keys(generation: u32, byte: u8) -> SpaceKeys {
-        SpaceKeys::of(&RealmKeys {
-            root: RootKey::from_bytes([byte; 32]),
-            generation,
-            lasting: None,
-            retiring: None,
-        })
+        SpaceKeys::of(
+            &RealmKeys {
+                root: RootKey::from_bytes([byte; 32]),
+                generation,
+                lasting: None,
+                retiring: None,
+            },
+            Zeroizing::new([byte; 32]),
+        )
     }
 
     fn section(collection: u32, body: &[u8]) -> Section<'_> {

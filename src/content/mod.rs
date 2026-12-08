@@ -12,6 +12,7 @@
 
 mod cache;
 pub(crate) mod entity;
+pub(crate) mod keyed;
 #[cfg(all(test, nex_latency))]
 mod latency;
 pub(crate) mod lists;
@@ -39,7 +40,7 @@ use std::{
 };
 
 use lsm_db::Lsm;
-use store::{Batch, Store};
+use store::{Batch, META_KEYED, Store};
 
 use self::{
     cache::EntryCache,
@@ -47,6 +48,7 @@ use self::{
         Action, Body, Entity, Entry, Head, Patch, Published, Revision, RevisionInfo, RouteEntry,
         RouteKind, Status, Visibility, decode_route, encode_route, ref_set,
     },
+    keyed::IndexKey,
     lists::{Cursor, Listing, Page},
     locale::{Locale, SpaceSpec},
     route_cache::RouteCache,
@@ -142,13 +144,36 @@ fn read_mark(store: &Store, key: &[u8]) -> Result<Option<Seq>> {
     store
         .get(key)?
         .map(|bytes| {
-            let bytes: [u8; 8] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::corrupt("the content store mark", 0))?;
+            let bytes: [u8; 8] = match bytes.as_slice() {
+                [seq @ .., APPLIED_KEYED] if seq.len() == 8 => seq,
+                seq => seq,
+            }
+            .try_into()
+            .map_err(|_| Error::corrupt("the content store mark", 0))?;
             Ok(u64::from_le_bytes(bytes))
         })
         .transpose()
+}
+
+/// Last byte of the applied mark of a store whose rows are under keyed
+/// digests, after the sequence number: versions before 0.9.20 read the mark
+/// first at every open and refuse 9 bytes as damage, so they never open
+/// such a store and miss its rows.
+const APPLIED_KEYED: u8 = 1;
+
+/// Put the applied mark `seq` into `batch`: with [`APPLIED_KEYED`] after it
+/// when the store's rows are under keyed digests.
+fn put_applied(batch: &mut Batch, keyed: bool, seq: Seq) {
+    let mut mark = [0u8; 9];
+    mark[..8].copy_from_slice(&seq.to_le_bytes());
+    mark[8] = APPLIED_KEYED;
+    batch.put(META_APPLIED, if keyed { &mark[..] } else { &mark[..8] });
+}
+
+/// True when the store's applied mark says its rows are under keyed
+/// digests.
+fn applied_is_keyed(store: &Store) -> Result<bool> {
+    Ok(store.get(META_APPLIED)?.is_some_and(|mark| mark.len() == 9))
 }
 
 /// The first key after every key that starts with `prefix` (which ends in
@@ -159,6 +184,46 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
         *last += 1;
     }
     end
+}
+
+/// Move the route rows stored under their site and path to keyed digests of
+/// them, a page at a time: each page is written under the digests and
+/// deleted under the names in one batch, so a crash between pages leaves
+/// each route in one place, and the next open moves the rest. A route
+/// value is opened under its old key and sealed under the new one (each
+/// is its associated data).
+fn key_routes(store: &Store, collection: u32) -> Result<()> {
+    let Some(index) = store.index() else {
+        return Ok(());
+    };
+    let prefix = route_prefix(collection);
+    let mut from = Bound::Included(prefix.clone());
+    let end = Bound::Excluded(prefix_end(&prefix));
+    loop {
+        let page = store.scan_limit((from, end.clone()), OPEN_PAGE)?;
+        let full = page.len() == OPEN_PAGE;
+        let mut batch = Batch::new();
+        let mut last = None;
+        for (key, value) in page {
+            let bad = || Error::corrupt("a route key", 0);
+            let rest = key.get(prefix.len()..).ok_or_else(bad)?;
+            let at = rest.iter().position(|b| *b == 0).ok_or_else(bad)?;
+            let site = std::str::from_utf8(&rest[..at]).map_err(|_| bad())?;
+            let path = std::str::from_utf8(&rest[at + 1..]).map_err(|_| bad())?;
+            batch.put(index.route_key(collection, site, path), value);
+            batch.delete(key.clone());
+            last = Some(key);
+        }
+        let Some(last) = last else {
+            return Ok(());
+        };
+        crash_point!();
+        store.write(batch)?;
+        if !full {
+            return Ok(());
+        }
+        from = Bound::Excluded(last);
+    }
 }
 
 /// Delete every key under `prefix`, a page at a time, each page starting
@@ -267,7 +332,12 @@ fn route_prefix(collection: u32) -> Vec<u8> {
     prefix(collection, b'r')
 }
 
-fn stored_route_key(collection: u32, site: &str, path: &str) -> Vec<u8> {
+/// The store key of a route: a keyed digest of its site and path when there
+/// is an index key, or the two as they are.
+fn stored_route_key(index: Option<&IndexKey>, collection: u32, site: &str, path: &str) -> Vec<u8> {
+    if let Some(index) = index {
+        return index.route_key(collection, site, path).to_vec();
+    }
     let mut key = route_prefix(collection);
     key.extend_from_slice(site.as_bytes());
     key.push(0);
@@ -275,13 +345,23 @@ fn stored_route_key(collection: u32, site: &str, path: &str) -> Vec<u8> {
     key
 }
 
-/// Run `f` on the stored key of a route, built on the stack when it is
-/// short (a read takes no allocation for it).
-fn with_route_key<T>(collection: u32, site: &str, path: &str, f: impl FnOnce(&[u8]) -> T) -> T {
+/// Run `f` on the stored key of a route, built on the stack (always under
+/// an index key, and when short without one), so a read takes no
+/// allocation for it.
+fn with_route_key<T>(
+    index: Option<&IndexKey>,
+    collection: u32,
+    site: &str,
+    path: &str,
+    f: impl FnOnce(&[u8]) -> T,
+) -> T {
+    if let Some(index) = index {
+        return f(&index.route_key(collection, site, path));
+    }
     let mut buf = [0u8; 256];
     let len = 5 + site.len() + 1 + path.len();
     if len > buf.len() {
-        return f(&stored_route_key(collection, site, path));
+        return f(&stored_route_key(None, collection, site, path));
     }
     buf[..4].copy_from_slice(&collection.to_be_bytes());
     buf[4] = b'r';
@@ -393,6 +473,27 @@ impl ContentEngine {
         shares: crate::budget::Shares,
     ) -> Result<Self> {
         let store = Store::open(Lsm::open_with(dir, store)?, collection, keys)?;
+        // A store under keyed digests needs the index key.
+        if store.index().is_none() && applied_is_keyed(&store)? {
+            return Err(Error::KeyUnavailable);
+        }
+        // A store written before keyed digests holds its route, unique
+        // value, and listing rows under their names. The applied mark that
+        // older versions refuse goes first, so no store file holds a keyed
+        // row without it; then the routes move to their digests here, the
+        // other rows are written again from the heads below, and the keyed
+        // mark is written with them, last.
+        let convert = store.index().is_some() && !store.is_keyed()?;
+        if convert {
+            let mut batch = Batch::new();
+            put_applied(
+                &mut batch,
+                true,
+                read_mark(&store, META_APPLIED)?.unwrap_or(0),
+            );
+            store.write(batch)?;
+            key_routes(&store, collection)?;
+        }
         let clean = store
             .keys()
             .filter(|_| store.is_sealed() && store.mark_is_current())
@@ -408,16 +509,18 @@ impl ContentEngine {
         // Listing rows that do not follow every head (a store from before
         // them, or one a build without them wrote to) are dropped and
         // written again from the heads below.
-        let rebuild = read_mark(&store, META_LISTS)? != Some(applied);
+        let rebuild = convert || read_mark(&store, META_LISTS)? != Some(applied);
         if rebuild {
-            drop_rows(&store, &lists::prefix(collection))?;
+            drop_rows(&store, &lists::prefix(collection, false))?;
+            drop_rows(&store, &lists::prefix(collection, true))?;
         }
         // The same for the page tree, schedule, and unique value rows.
-        let reindex = read_mark(&store, META_INDEXES)? != Some(applied);
+        let reindex = convert || read_mark(&store, META_INDEXES)? != Some(applied);
         if reindex {
             drop_rows(&store, &tree::prefix(collection))?;
             drop_rows(&store, &schedule::prefix(collection))?;
-            drop_rows(&store, &types::unique_prefix(collection))?;
+            drop_rows(&store, &types::unique_prefix(collection, false))?;
+            drop_rows(&store, &types::unique_prefix(collection, true))?;
         }
         let mut rows = Batch::new();
         let mut pending = 0;
@@ -439,7 +542,7 @@ impl ContentEngine {
                 let head = Head::decode(&value, applied)?;
                 let legacy = Head::is_legacy(&value);
                 if rebuild {
-                    lists::change(&mut rows, collection, None, Some(&head))?;
+                    lists::change(&mut rows, store.index(), collection, None, Some(&head))?;
                 }
                 if reindex {
                     tree::put(&mut rows, collection, &head);
@@ -456,7 +559,7 @@ impl ContentEngine {
                         )?;
                         for key in keys {
                             rows.put(
-                                types::unique_store_key(collection, &key),
+                                types::unique_store_key(store.index(), collection, &key),
                                 head.rid.as_bytes(),
                             );
                         }
@@ -486,7 +589,7 @@ impl ContentEngine {
                 if Head::is_legacy(&value) {
                     let base = head.base();
                     if let Some(path) = base.draft.path.as_deref() {
-                        let key = stored_route_key(collection, &head.site, path);
+                        let key = stored_route_key(store.index(), collection, &head.site, path);
                         if store.get(&key)?.is_none() {
                             links.put(key, encode_route(&page(&head, base.locale, 1)));
                             any_links = true;
@@ -504,6 +607,9 @@ impl ContentEngine {
         }
         if reindex {
             rows.put(META_INDEXES, applied.to_le_bytes());
+        }
+        if convert {
+            rows.put(META_KEYED, [1]);
         }
         if rebuild || reindex {
             store.write(rows)?;
@@ -744,7 +850,7 @@ impl ContentEngine {
             if !self.versions.tracks_any() {
                 return Ok(Some(entry));
             }
-            return with_route_key(self.collection, site, path, |key| {
+            return with_route_key(self.store.index(), self.collection, site, path, |key| {
                 match self.versions.lookup(key, at) {
                     Lookup::Untracked => Ok(Some(entry)),
                     // Not the cached route when it is newer than the cache:
@@ -756,7 +862,7 @@ impl ContentEngine {
             });
         }
         let ticket = self.routes.ticket();
-        let key = stored_route_key(self.collection, site, path);
+        let key = stored_route_key(self.store.index(), self.collection, site, path);
         let stored = self.store.get(&key)?;
         let found = match self.versions.lookup(&key, at) {
             Lookup::Untracked => stored
@@ -872,7 +978,13 @@ impl ContentEngine {
         let legacy = old.as_deref().is_some_and(Head::is_legacy);
         let old = old.map(|value| Head::decode(&value, seq)).transpose()?;
         let head = new.map(|(head, _)| head);
-        lists::change(batch, self.collection, old.as_ref(), head)?;
+        lists::change(
+            batch,
+            self.store.index(),
+            self.collection,
+            old.as_ref(),
+            head,
+        )?;
         let _ = tree::change(batch, self.collection, old.as_ref(), head);
         derived.schedules |= schedule::change(batch, self.collection, old.as_ref(), head);
         self.unique_change(derived, old.as_ref().map(|h| (h, legacy)), new)?;
@@ -943,7 +1055,11 @@ impl ContentEngine {
     /// The published entity holding unique `key` in the store.
     fn unique_holder(&self, key: &[u8]) -> Result<Option<EntityId>> {
         self.store
-            .get(types::unique_store_key(self.collection, key))?
+            .get(types::unique_store_key(
+                self.store.index(),
+                self.collection,
+                key,
+            ))?
             .map(|value| types::decode_holder(&value))
             .transpose()
     }
@@ -978,7 +1094,7 @@ impl ContentEngine {
                     )?;
                     for key in keys {
                         rows.put(
-                            types::unique_store_key(self.collection, &key),
+                            types::unique_store_key(self.store.index(), self.collection, &key),
                             head.rid.as_bytes(),
                         );
                     }
@@ -1373,7 +1489,8 @@ impl Engine for ContentEngine {
                     let base = head.base();
                     if let Some(path) = base.draft.path.as_deref() {
                         let entry = page(&head, base.locale, 1);
-                        let stored = stored_route_key(self.collection, &head.site, path);
+                        let stored =
+                            stored_route_key(self.store.index(), self.collection, &head.site, path);
                         let value = encode_route(&entry);
                         self.versions
                             .record(&stored, seq, Some(&value), || self.store.get(&stored))?;
@@ -1419,14 +1536,14 @@ impl Engine for ContentEngine {
                 Op::PutRoute(site, path, value) => {
                     // Refuse a value that would not decode on a read.
                     let _ = decode_route(value, seq)?;
-                    let key = stored_route_key(self.collection, site, path);
+                    let key = stored_route_key(self.store.index(), self.collection, site, path);
                     self.versions
                         .record(&key, seq, Some(value), || self.store.get(&key))?;
                     batch.put(key, *value);
                     routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
                 Op::DeleteRoute(site, path) => {
-                    let key = stored_route_key(self.collection, site, path);
+                    let key = stored_route_key(self.store.index(), self.collection, site, path);
                     self.versions
                         .record(&key, seq, None, || self.store.get(&key))?;
                     batch.delete(key);
@@ -1484,13 +1601,13 @@ impl Engine for ContentEngine {
             }
         }
         for (key, holder) in derived.unique {
-            let key = types::unique_store_key(self.collection, &key);
+            let key = types::unique_store_key(self.store.index(), self.collection, &key);
             match holder {
                 Some(rid) => batch.put(key, rid.as_bytes()),
                 None => batch.delete(key),
             }
         }
-        batch.put(META_APPLIED, seq.to_le_bytes());
+        put_applied(&mut batch, self.store.index().is_some(), seq);
         batch.put(META_LISTS, seq.to_le_bytes());
         if !changes_types {
             batch.put(META_INDEXES, seq.to_le_bytes());
@@ -1605,7 +1722,7 @@ impl Engine for ContentEngine {
             let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
             let mark = upto.max(self.applied.load(Ordering::Acquire));
             let mut batch = Batch::new();
-            batch.put(META_APPLIED, mark.to_le_bytes());
+            put_applied(&mut batch, self.store.index().is_some(), mark);
             // No head changes here: the rows still follow every head.
             batch.put(META_LISTS, mark.to_le_bytes());
             if self.indexes_follow.load(Ordering::Acquire) {
@@ -4046,6 +4163,101 @@ mod tests {
         assert_eq!(entity_key_array(3, rid).to_vec(), entity_key(3, rid));
     }
 
+    /// Routes half moved to keyed digests (a crash after a flush between
+    /// two pages of the move) finish moving at the next open: each route
+    /// ends in one place, its value opening under its new key, and a route
+    /// key that does not parse is damage.
+    #[test]
+    fn test_routes_half_moved_to_keyed_digests_finish_moving() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-key-routes-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let keys = seal::SpaceKeys::of(
+            &crate::core::keys::RealmKeys {
+                root: crate::core::keys::RootKey::from_bytes([5; 32]),
+                generation: 0,
+                lasting: None,
+                retiring: None,
+            },
+            crypt_io::Zeroizing::new([6; 32]),
+        );
+        let store = Store::open(Lsm::open(&dir).unwrap(), 9, Some(keys)).unwrap();
+        let index = store.index().unwrap();
+        let path = |n: usize| format!("/n-{n}");
+        let value = |n: usize| format!("route {n}").into_bytes();
+        let mut batch = Batch::new();
+        for n in 0..10 {
+            if n < 4 {
+                batch.put(index.route_key(9, "s", &path(n)), value(n));
+            } else {
+                batch.put(stored_route_key(None, 9, "s", &path(n)), value(n));
+            }
+        }
+        store.write(batch).unwrap();
+        key_routes(&store, 9).unwrap();
+        assert!(
+            store
+                .scan_prefix(&route_prefix(9))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let moved = store.scan_prefix(&[&9u32.to_be_bytes()[..], &[keyed::ROUTE_TAG]].concat());
+        assert_eq!(moved.unwrap().len(), 10);
+        for n in 0..10 {
+            let key = index.route_key(9, "s", &path(n));
+            assert_eq!(store.get(key).unwrap(), Some(value(n)), "route {n}");
+        }
+        // Again: nothing left to move.
+        key_routes(&store, 9).unwrap();
+        // A key with no separator between site and path does not parse.
+        let mut batch = Batch::new();
+        batch.put([&route_prefix(9)[..], b"no-separator"].concat(), b"x");
+        store.write(batch).unwrap();
+        assert!(matches!(key_routes(&store, 9), Err(Error::Corrupt { .. })));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A store under keyed digests carries its applied mark with a ninth
+    /// byte. Versions before 0.9.20 read that mark first at every open and
+    /// take exactly 8 bytes, so they refuse the store as damaged rather
+    /// than open it and miss its rows.
+    #[test]
+    fn test_a_keyed_store_has_an_applied_mark_older_versions_refuse() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-keyed-mark-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::Database::open(&dir).unwrap();
+            let rid = db
+                .content()
+                .create(Entity::new("page").path("/marked"))
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+        }
+        let store = Lsm::open(dir.join("content").join("store")).unwrap();
+        let mark = store.get(META_APPLIED).unwrap().unwrap();
+        assert_eq!((mark.len(), mark[8]), (9, APPLIED_KEYED));
+        assert!(<[u8; 8]>::try_from(mark.as_slice()).is_err());
+        assert!(store.get(META_KEYED).unwrap().is_some());
+        drop(store);
+        // This version reads it, and resolves the route.
+        let db = crate::Database::open(&dir).unwrap();
+        assert!(
+            db.content()
+                .resolve(crate::DEFAULT_SITE, "/marked")
+                .unwrap()
+                .is_some()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn test_route_key_separates_site_and_path() {
         assert_ne!(route_key("a", "/bc"), route_key("a/", "bc"));
@@ -4057,7 +4269,7 @@ mod tests {
         assert!(entity_key(2, rid).starts_with(&entity_prefix(2)));
         assert!(!entity_key(2, rid).starts_with(META_APPLIED));
         assert!(revision_key(2, rid, 7).starts_with(&revision_prefix(2, rid)));
-        assert!(stored_route_key(2, "a", "/b").starts_with(&route_prefix(2)));
+        assert!(stored_route_key(None, 2, "a", "/b").starts_with(&route_prefix(2)));
     }
 
     #[test]
@@ -4178,7 +4390,7 @@ mod tests {
     fn stored_rows(dir: &Path) -> Vec<Vec<u8>> {
         let store = Lsm::open(dir.join("content").join("store")).unwrap();
         store
-            .scan_prefix(&lists::prefix(crate::core::catalog::DEFAULT_SPACE.id))
+            .scan_prefix(&lists::prefix(crate::core::catalog::DEFAULT_SPACE.id, true))
             .unwrap()
             .map(|(key, _)| key)
             .collect()
@@ -4566,7 +4778,7 @@ mod tests {
             (root, kids)
         };
         let want: Vec<EntityId> = kids.iter().rev().copied().collect();
-        let unique = stored_keys(&dir, &types::unique_prefix(space));
+        let unique = stored_keys(&dir, &types::unique_prefix(space, true));
         let tree = stored_keys(&dir, &tree::prefix(space));
         let sched = stored_keys(&dir, &schedule::prefix(space));
         assert_eq!((unique.len(), tree.len(), sched.len()), (20, 5, 1));
@@ -4593,7 +4805,10 @@ mod tests {
             assert_eq!(db.content().try_children(root).unwrap(), want);
             assert!(db.content().engine().schedules.next().is_some());
         }
-        assert_eq!(stored_keys(&dir, &types::unique_prefix(space)), unique);
+        assert_eq!(
+            stored_keys(&dir, &types::unique_prefix(space, true)),
+            unique
+        );
         assert_eq!(stored_keys(&dir, &tree::prefix(space)), tree);
         assert_eq!(stored_keys(&dir, &schedule::prefix(space)), sched);
         // A reopen with the mark in place builds nothing: a row removed now
@@ -4633,7 +4848,7 @@ mod tests {
                 let _ = db.content().publish(rid).unwrap();
                 posts.push(rid);
             }
-            assert!(live_keys(&db, &types::unique_prefix(space)).is_empty());
+            assert!(live_keys(&db, &types::unique_prefix(space, true)).is_empty());
             db.commit(|tx| {
                 tx.content().delete(posts[2])?;
                 tx.content().define(
@@ -4643,7 +4858,7 @@ mod tests {
                 )
             })
             .unwrap();
-            let rows = live_keys(&db, &types::unique_prefix(space));
+            let rows = live_keys(&db, &types::unique_prefix(space, true));
             let holders: Vec<[u8; 16]> = rows
                 .iter()
                 .map(|(_, v)| <[u8; 16]>::try_from(v.as_slice()).unwrap())

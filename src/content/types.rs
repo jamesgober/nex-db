@@ -9,7 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::entity::{Body, Head, Value};
+use super::{
+    entity::{Body, Head, Value},
+    keyed::{self, IndexKey},
+};
 use crate::{
     core::codec::{Reader, Writer},
     error::{Error, Result},
@@ -556,20 +559,28 @@ pub(crate) fn unique_key(kind: &str, field: &str, value: &Value) -> Vec<u8> {
     key
 }
 
-/// The key prefix of `collection`'s unique values in the content store.
-pub(crate) fn unique_prefix(collection: u32) -> Vec<u8> {
+/// The key prefix of `collection`'s unique values in the content store:
+/// under keyed digests when `keyed`, or as stored before them.
+pub(crate) fn unique_prefix(collection: u32, keyed: bool) -> Vec<u8> {
     let mut key = Vec::with_capacity(5);
     key.extend_from_slice(&collection.to_be_bytes());
-    key.push(b'u');
+    key.push(if keyed { keyed::UNIQUE_TAG } else { b'u' });
     key
 }
 
 /// The store key of unique key `key` (which starts with `u`) in
-/// `collection`. Its value is the id of the published entity holding it.
-pub(crate) fn unique_store_key(collection: u32, key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + key.len());
+/// `collection`: a keyed digest of it when there is an index key, or the
+/// key itself. Its value is the id of the published entity holding it.
+pub(crate) fn unique_store_key(index: Option<&IndexKey>, collection: u32, key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 1 + keyed::DIGEST.max(key.len()));
     out.extend_from_slice(&collection.to_be_bytes());
-    out.extend_from_slice(key);
+    match index {
+        Some(index) => {
+            out.push(keyed::UNIQUE_TAG);
+            out.extend_from_slice(&index.digest(keyed::UNIQUE_TAG, &[key]));
+        }
+        None => out.extend_from_slice(key),
+    }
     out
 }
 

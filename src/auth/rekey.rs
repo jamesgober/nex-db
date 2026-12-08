@@ -146,6 +146,7 @@ pub(crate) fn rekey(
         let ring = KeyRing {
             generation,
             ship: old.ship_key(ship_label),
+            index: Some(old.index_key(crate::core::content_keys::INDEX_LABEL)),
             lasting,
             retiring,
         };

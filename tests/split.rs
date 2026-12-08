@@ -1196,8 +1196,11 @@ fn test_content_is_sealed_while_split() {
     assert_eq!(body(&db, "/page-7").unwrap(), format!("{BODY} 7"));
     drop(db);
     assert!(!holds(&dir, BODY.as_bytes()));
-    // Paths are store keys and stay readable: the scan reads the files.
-    assert!(holds(&dir, b"/page-7"));
+    // Paths are under keyed digests (the index key crossed the channel and
+    // the re-key), while the store's marks, whose keys are plaintext, are
+    // found: the scan reads the files.
+    assert!(!holds(&dir, b"/page-7"));
+    assert!(holds(&dir, b"\0meta/keyed"));
     assert!(open("a").is_err());
     let db = open("b").unwrap();
     assert_eq!(body(&db, "/sealed").unwrap(), format!("{BODY} 20"));

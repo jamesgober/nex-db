@@ -7042,6 +7042,7 @@ mod tests {
             ring: Some(KeyRing {
                 generation: 1,
                 ship: Zeroizing::new([8; 32]),
+                index: None,
                 lasting: Vec::new(),
                 retiring: vec![(1, old(1)), (5, old(5)), (3 | SPACE_TAG, old(3))],
             }),
@@ -7085,13 +7086,21 @@ mod tests {
         }
 
         // Every key the application process can derive: the content root,
-        // each space's root for any id, and each of those under every label
-        // either engine uses, and the spaces' previous keys.
-        let content_labels: [&[u8]; 2] =
-            [b"nex-db 2026 content log seal", b"nex-db 2026 content file"];
-        let mut roots = vec![content.root_key().clone()];
+        // the content index key, each space's root and index key for any
+        // id, and each of those under every label either engine uses, and
+        // the spaces' previous keys.
+        let content_labels: [&[u8]; 3] = [
+            b"nex-db 2026 content log seal",
+            b"nex-db 2026 content file",
+            b"nex-db 2026 content index space ",
+        ];
+        let mut roots = vec![
+            content.root_key().clone(),
+            RootKey::from_derived(root.index_key(crate::core::content_keys::INDEX_LABEL)),
+        ];
         let mut derived: Vec<[u8; 32]> = Vec::new();
         for id in 0..=64 {
+            derived.push(*content.space_index(id));
             let space = content.space(id);
             if let Some(previous) = &space.retiring {
                 derived.push(*previous.seal);

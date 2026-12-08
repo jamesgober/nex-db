@@ -20,7 +20,11 @@ use std::{collections::HashMap, fmt, ops::Bound};
 
 use super::store::{Batch, Store};
 
-use super::{entity::Head, locale::Locale};
+use super::{
+    entity::Head,
+    keyed::{self, IndexKey},
+    locale::Locale,
+};
 use crate::{
     error::{Error, Result},
     ids::{AccountId, EntityId},
@@ -294,16 +298,19 @@ const STICKY: &[u8] = &[1];
 /// are skipped.
 const SKIP_BATCH: usize = 64;
 
-/// The key prefix of every listing row of `collection`.
-pub(crate) fn prefix(collection: u32) -> Vec<u8> {
+/// The key prefix of every listing row of `collection`: under keyed
+/// digests when `keyed`, or as stored before them.
+pub(crate) fn prefix(collection: u32, keyed: bool) -> Vec<u8> {
     let mut key = Vec::with_capacity(48);
     key.extend_from_slice(&collection.to_be_bytes());
-    key.push(TAG);
+    key.push(if keyed { keyed::LIST_TAG } else { TAG });
     key
 }
 
-/// The key prefix of one group and order.
+/// The key prefix of one group and order: its site, type, filter, and
+/// order under a keyed digest when there is an index key, or as they are.
 fn group_key(
+    index: Option<&IndexKey>,
     collection: u32,
     site: &str,
     kind: &str,
@@ -313,7 +320,7 @@ fn group_key(
     let len = |text: &str| {
         u16::try_from(text.len()).map_err(|_| Error::invalid("listing", "a name is too long"))
     };
-    let mut key = prefix(collection);
+    let mut key = prefix(collection, false);
     key.extend_from_slice(&len(site)?.to_be_bytes());
     key.extend_from_slice(site.as_bytes());
     key.extend_from_slice(&len(kind)?.to_be_bytes());
@@ -339,6 +346,12 @@ fn group_key(
         }
     }
     key.push(order);
+    if let Some(index) = index {
+        let digest = index.digest(keyed::LIST_TAG, &[&key[5..]]);
+        key.truncate(4);
+        key.push(keyed::LIST_TAG);
+        key.extend_from_slice(&digest);
+    }
     Ok(key)
 }
 
@@ -352,7 +365,11 @@ fn row_key(group: &[u8], inv: u64, rid: &[u8; 16]) -> Vec<u8> {
 
 /// The rows `head` is listed under, with their values: none unless it is
 /// published.
-pub(crate) fn rows(collection: u32, head: &Head) -> Result<HashMap<Vec<u8>, &'static [u8]>> {
+pub(crate) fn rows(
+    index: Option<&IndexKey>,
+    collection: u32,
+    head: &Head,
+) -> Result<HashMap<Vec<u8>, &'static [u8]>> {
     let mut out = HashMap::new();
     if !head.is_published() {
         return Ok(out);
@@ -372,7 +389,7 @@ pub(crate) fn rows(collection: u32, head: &Head) -> Result<HashMap<Vec<u8>, &'st
         .chain(refers.into_iter().map(|r| Some(Filter::Refers(r))));
     let mut places: Vec<(Vec<u8>, u64)> = Vec::with_capacity(2 + 2 * head.authors.len());
     for filter in filters {
-        let group = |order| group_key(collection, &head.site, &head.kind, filter, order);
+        let group = |order| group_key(index, collection, &head.site, &head.kind, filter, order);
         places.push((group(ORDER_LATEST)?, latest));
         places.push((group(ORDER_UPDATED)?, updated));
     }
@@ -381,7 +398,7 @@ pub(crate) fn rows(collection: u32, head: &Head) -> Result<HashMap<Vec<u8>, &'st
         for v in head.variants.iter().skip(1) {
             if v.source < source.revision {
                 let filter = Some(Filter::Outdated(v.locale));
-                let group = group_key(collection, &head.site, "", filter, ORDER_UPDATED)?;
+                let group = group_key(index, collection, &head.site, "", filter, ORDER_UPDATED)?;
                 places.push((group, updated));
             }
         }
@@ -401,16 +418,17 @@ pub(crate) fn rows(collection: u32, head: &Head) -> Result<HashMap<Vec<u8>, &'st
 /// change are put, rows that stay are left alone.
 pub(crate) fn change(
     batch: &mut Batch,
+    index: Option<&IndexKey>,
     collection: u32,
     old: Option<&Head>,
     new: Option<&Head>,
 ) -> Result<()> {
     let before = match old {
-        Some(head) => rows(collection, head)?,
+        Some(head) => rows(index, collection, head)?,
         None => HashMap::new(),
     };
     let after = match new {
-        Some(head) => rows(collection, head)?,
+        Some(head) => rows(index, collection, head)?,
         None => HashMap::new(),
     };
     for key in before.keys() {
@@ -439,6 +457,7 @@ pub(crate) fn page(
     after: Option<Place>,
 ) -> Result<(Vec<EntityId>, Option<Place>)> {
     let group = group_key(
+        store.index(),
         collection,
         &listing.site,
         &listing.kind,
@@ -529,8 +548,17 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("nex-db-lists-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
+            let keys = crate::content::seal::SpaceKeys::of(
+                &crate::core::keys::RealmKeys {
+                    root: crate::core::keys::RootKey::from_bytes([3; 32]),
+                    generation: 0,
+                    lasting: None,
+                    retiring: None,
+                },
+                crypt_io::Zeroizing::new([4; 32]),
+            );
             let lsm = Some(
-                crate::content::store::Store::open(lsm_db::Lsm::open(&dir).unwrap(), 1, None)
+                crate::content::store::Store::open(lsm_db::Lsm::open(&dir).unwrap(), 1, Some(keys))
                     .unwrap(),
             );
             Store {
@@ -546,14 +574,16 @@ mod tests {
 
         fn update(&mut self, head: &Head) {
             let mut batch = Batch::new();
-            change(&mut batch, 1, self.heads.get(&head.rid), Some(head)).unwrap();
+            let index = self.lsm().index();
+            change(&mut batch, index, 1, self.heads.get(&head.rid), Some(head)).unwrap();
             self.lsm().write(batch).unwrap();
             let _ = self.heads.insert(head.rid, head.clone());
         }
 
         fn remove(&mut self, rid: EntityId) {
             let mut batch = Batch::new();
-            change(&mut batch, 1, self.heads.get(&rid), None).unwrap();
+            let index = self.lsm().index();
+            change(&mut batch, index, 1, self.heads.get(&rid), None).unwrap();
             self.lsm().write(batch).unwrap();
             let _ = self.heads.remove(&rid);
         }
@@ -567,7 +597,14 @@ mod tests {
         }
 
         fn rows(&self) -> usize {
-            self.lsm().scan_prefix(&prefix(1)).unwrap().len()
+            assert!(
+                self.lsm()
+                    .scan_prefix(&prefix(1, false))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            self.lsm().scan_prefix(&prefix(1, true)).unwrap().len()
         }
     }
 

@@ -287,6 +287,148 @@ fn test_a_rekey_under_steady_writes_finishes_at_its_checkpoint() {
     assert!(writes >= 9);
 }
 
+/// The same under device writes: the writer binds a device, issues a
+/// session bound to it, proves it, revokes it, and removes the device, while
+/// devices bound before stay; each re-key seals their records again, ends
+/// at its checkpoint, and leaves every device readable and provable.
+#[cfg(feature = "device")]
+#[test]
+fn test_a_rekey_under_device_writes_finishes_at_its_checkpoint() {
+    use crypt_io::sign::Ed25519SigningKey;
+    use nex_db::{DeviceKey, Token};
+
+    let phase = Arc::new(Mutex::new(String::from("opening")));
+    let note = |text: String| *phase.lock().unwrap() = text;
+    let _watchdog = Watchdog::new(
+        "test_a_rekey_under_device_writes_finishes_at_its_checkpoint",
+        Duration::from_secs(120),
+        Arc::clone(&phase),
+    );
+    let signer = Arc::new(Ed25519SigningKey::from_seed(&[5; 32]).unwrap());
+    let key = DeviceKey::ed25519(&signer.public_key()).unwrap();
+    let prove = |db: &Database, token: &Token| -> Validation {
+        let challenge = db.auth().device_challenge(token).unwrap().unwrap();
+        db.auth()
+            .prove_device(
+                token,
+                challenge.as_bytes(),
+                &signer.sign(challenge.as_bytes()),
+            )
+            .unwrap()
+    };
+    let t = TempDir::new("device-writes");
+    let db = Arc::new(
+        Database::builder(t.at("db"))
+            .keys(t.key("a"))
+            .open()
+            .unwrap(),
+    );
+    let account = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    // Devices bound before the first re-key, under the first keys.
+    let kept: Vec<_> = (0..8)
+        .map(|_| db.auth().bind_device(account, &key).unwrap())
+        .collect();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let writer = {
+        let (db, stop, rounds, key) = (
+            Arc::clone(&db),
+            Arc::clone(&stop),
+            Arc::clone(&rounds),
+            key.clone(),
+        );
+        let signer = Arc::clone(&signer);
+        std::thread::spawn(move || -> Result<usize, String> {
+            while !stop.load(Ordering::Relaxed) {
+                let n = rounds.load(Ordering::Relaxed);
+                let at = |step: &str, e: Error| format!("round {n}, {step}: {e}");
+                let device = db
+                    .auth()
+                    .bind_device(account, &key)
+                    .map_err(|e| at("bind", e))?;
+                let token = db
+                    .auth()
+                    .issue_session(account, SessionSpec::web().device(device))
+                    .map_err(|e| at("issue", e))?;
+                let challenge = db
+                    .auth()
+                    .device_challenge(&token)
+                    .map_err(|e| at("challenge", e))?
+                    .ok_or_else(|| format!("round {n}: no challenge"))?;
+                let proved = db
+                    .auth()
+                    .prove_device(
+                        &token,
+                        challenge.as_bytes(),
+                        &signer.sign(challenge.as_bytes()),
+                    )
+                    .map_err(|e| at("prove", e))?;
+                if proved.session().is_none() {
+                    return Err(format!("round {n}: the proof gave {proved:?}"));
+                }
+                if !db.auth().revoke(&token).map_err(|e| at("revoke", e))? {
+                    return Err(format!("round {n}: the session was not live"));
+                }
+                if !db
+                    .auth()
+                    .remove_device(account, device)
+                    .map_err(|e| at("remove", e))?
+                {
+                    return Err(format!("round {n}: the device was gone"));
+                }
+                let _ = rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(rounds.load(Ordering::Relaxed))
+        })
+    };
+    for (n, next) in ["b", "c", "d"].into_iter().enumerate() {
+        let before = rounds.load(Ordering::Relaxed);
+        note(format!("re-key {n}: waiting for rounds past {before}"));
+        while rounds.load(Ordering::Relaxed) < before + 3 && !writer.is_finished() {
+            std::thread::yield_now();
+        }
+        if writer.is_finished() {
+            break;
+        }
+        note(format!(
+            "re-key {n}: in rekey, rounds at {}",
+            rounds.load(Ordering::Relaxed)
+        ));
+        db.rekey(t.key(next)).unwrap();
+        assert_eq!(generation(&db), Some((n as u32 + 1, false)));
+        note(format!("re-key {n}: checking the kept devices"));
+        let listed: Vec<_> = db
+            .auth()
+            .devices(account)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id())
+            .collect();
+        for device in &kept {
+            assert!(listed.contains(device));
+        }
+        let token = db
+            .auth()
+            .issue_session(account, SessionSpec::web().device(kept[n]))
+            .unwrap();
+        assert!(prove(&db, &token).session().is_some());
+    }
+    note(format!(
+        "stopping the writer, rounds at {}",
+        rounds.load(Ordering::Relaxed)
+    ));
+    stop.store(true, Ordering::Relaxed);
+    let rounds = writer.join().unwrap().unwrap();
+    assert!(rounds >= 9);
+    // Reopened under the last key: every kept device is still there.
+    drop(db);
+    let db = Database::builder(t.at("db"))
+        .keys(t.key("d"))
+        .open()
+        .unwrap();
+    assert_eq!(db.auth().devices(account).unwrap().len(), kept.len());
+}
+
 #[test]
 fn test_moving_off_the_directory_key_deletes_it() {
     let t = TempDir::new("move");

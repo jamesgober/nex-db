@@ -2713,6 +2713,30 @@ impl ContentTx<'_, '_> {
         Ok(())
     }
 
+    /// Copy revision `n` (its fields and its path) into the working draft
+    /// of the locale it was recorded in. Records no revision; publishing
+    /// the draft then records a new one with the same contents, so the
+    /// history only grows. What readers see does not change until then.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the entity does not exist, is in the trash,
+    /// has no revision `n`, no longer has the revision's locale, or the
+    /// revision breaks a rule its type has now.
+    pub fn revert(&mut self, rid: EntityId, n: u32) -> Result<()> {
+        let mut head = self.head(rid)?;
+        if head.status == Status::Trashed {
+            return Err(Error::invalid("entity", "is in the trash"));
+        }
+        let (locale, body) = self
+            .revision_body(rid, n)?
+            .ok_or_else(|| Error::invalid("revision", "the entity has no such revision"))?;
+        head.variant_mut(locale)
+            .ok_or_else(|| Error::invalid("locale", "the entity has no such translation"))?
+            .draft = body;
+        self.put_head(head)
+    }
+
     /// Record the working draft of the entity's own locale as a fixed
     /// revision with `message` (at most 1,024 bytes) and return its number.
     ///
@@ -3938,6 +3962,17 @@ impl Content<'_> {
             tx.content_of(self.engine.collection)
                 .save_draft(rid, patch.clone())
         })
+    }
+
+    /// Copy an old revision into its locale's draft in its own commit. See
+    /// [`ContentTx::revert`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::revert`], plus the errors of [`Database::commit`].
+    pub fn revert(&self, rid: EntityId, n: u32) -> Result<()> {
+        self.db
+            .commit(|tx| tx.content_of(self.engine.collection).revert(rid, n))
     }
 
     /// Record a revision in its own commit. See

@@ -6,6 +6,18 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.26] - 2026-12-08
+
+Old revisions can be brought back.
+
+### Added
+
+- `ContentTx::revert(id, revision)` and `Content::revert`: copy a revision's fields and path into the working draft of the locale it was recorded in. No revision is recorded and readers see no change until the draft is published, which records a new revision with the revision's contents, so the history only grows. Refused for an entity in the trash, a revision the entity does not have, or a locale it no longer has.
+
+### Tests
+
+- A re-key under device writes: a writer binds a device, issues, proves, revokes, and removes it while devices bound under the first key are sealed again by three re-keys; each re-key ends at its checkpoint, and every kept device stays listed, provable, and readable after a reopen under the last key.
+
 ## [0.9.25] - 2026-12-08
 
 Sessions can be bound to a key their device holds.
@@ -676,7 +688,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.25...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.26...HEAD
+[0.9.26]: https://github.com/jamesgober/nex-db/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/jamesgober/nex-db/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/jamesgober/nex-db/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/jamesgober/nex-db/compare/v0.9.22...v0.9.23

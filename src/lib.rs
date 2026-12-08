@@ -87,6 +87,7 @@
 //! | `content` | yes | the content engine |
 //! | `split-auth` | no | the auth engine in a process of its own (`AuthMode::separate_process`) |
 //! | `audit-export` | no | signed audit exports (`Auth::audit_export`) |
+//! | `device` | no | device-bound sessions (`Auth::bind_device`, `SessionSpec::device`); needs Rust 1.87 |
 //!
 //! ## Status
 //!
@@ -151,6 +152,9 @@ mod replica;
 mod table;
 mod wheel;
 
+#[cfg(feature = "device")]
+#[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+pub use crate::auth::device::{DeviceAlgorithm, DeviceChallenge, DeviceId, DeviceInfo, DeviceKey};
 #[cfg(feature = "audit-export")]
 #[cfg_attr(docsrs, doc(cfg(feature = "audit-export")))]
 pub use crate::auth::export::{AuditEvent, AuditExport};

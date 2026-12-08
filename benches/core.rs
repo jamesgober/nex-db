@@ -116,6 +116,8 @@ fn auth(c: &mut Criterion) {
         b.iter(|| db.auth().validate(black_box(token.as_str())).unwrap());
     });
     group.finish();
+    #[cfg(feature = "device")]
+    device(c, db, account);
     validate_threads(c, db, account);
     validate_many(c);
     c.bench_function("auth/issue_durable", |b| {
@@ -700,4 +702,78 @@ fn main() {
     }
     benches();
     Criterion::default().configure_from_args().final_summary();
+}
+
+/// Device-bound sessions: a validation of a bound session whose proof
+/// holds, and a proof with each algorithm (the challenge and the device's
+/// signature made outside the timed part).
+#[cfg(feature = "device")]
+fn device(c: &mut Criterion, db: &Database, account: nex_db::AccountId) {
+    use std::time::Duration;
+
+    use crypt_io::sign::{EcdsaP256SigningKey, Ed25519SigningKey};
+    use nex_db::DeviceKey;
+
+    let ed = Ed25519SigningKey::from_seed(&[9; 32]).unwrap();
+    let p256 = EcdsaP256SigningKey::generate().unwrap();
+    let ed_device = db
+        .auth()
+        .bind_device(account, &DeviceKey::ed25519(&ed.public_key()).unwrap())
+        .unwrap();
+    let p256_device = db
+        .auth()
+        .bind_device(account, &DeviceKey::p256(&p256.public_key_sec1()).unwrap())
+        .unwrap();
+    let spec = |device| {
+        SessionSpec::web()
+            .device(device)
+            .prove_every(Duration::from_secs(24 * 60 * 60))
+            .unwrap()
+    };
+    /// Signs a challenge with a device's key.
+    type Sign<'a> = &'a dyn Fn(&[u8; 32]) -> [u8; 64];
+    let prove = |token: &nex_db::Token, sign: Sign<'_>| {
+        let challenge = db.auth().device_challenge(token).unwrap().unwrap();
+        let signature = sign(challenge.as_bytes());
+        let started = Instant::now();
+        let valid = db
+            .auth()
+            .prove_device(token, challenge.as_bytes(), &signature)
+            .unwrap();
+        let took = started.elapsed();
+        assert!(valid.session().is_some());
+        took
+    };
+    let token = db.auth().issue_session(account, spec(ed_device)).unwrap();
+    let _ = prove(&token, &|m| ed.sign(m));
+    c.bench_function("auth/validate_bound", |b| {
+        b.iter(|| db.auth().validate(black_box(token.as_str())).unwrap());
+    });
+    // A challenge works once per session, each newer than the last: a
+    // round over many sessions takes more than a millisecond.
+    let ed_sign = |m: &[u8; 32]| ed.sign(m);
+    let p256_sign = |m: &[u8; 32]| p256.sign_sha256_fixed(m);
+    let cases: [(&str, nex_db::DeviceId, Sign<'_>); 2] = [
+        ("auth/prove_device_ed25519", ed_device, &ed_sign),
+        ("auth/prove_device_p256", p256_device, &p256_sign),
+    ];
+    for (name, device, sign) in cases {
+        let tokens: Vec<nex_db::Token> = (0..200)
+            .map(|_| db.auth().issue_session(account, spec(device)).unwrap())
+            .collect();
+        let mut i = 0usize;
+        let mut group = c.benchmark_group(name);
+        let _ = group.sample_size(20);
+        let _ = group.bench_function("1", |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    i = (i + 1) % tokens.len();
+                    total += prove(&tokens[i], sign);
+                }
+                total
+            });
+        });
+        group.finish();
+    }
 }

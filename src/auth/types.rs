@@ -44,6 +44,10 @@ pub struct SessionSpec {
     /// Most sessions the account keeps, this one included; 0 for no limit.
     per_account: u32,
     payload: Payload,
+    /// The device the session is bound to (feature `device`).
+    device: Option<[u8; 16]>,
+    /// How long a proof of the device's key holds, in ms.
+    every_ms: u64,
 }
 
 impl fmt::Debug for SessionSpec {
@@ -68,6 +72,8 @@ impl SessionSpec {
             recheck: None,
             per_account: 0,
             payload: Payload::EMPTY,
+            device: None,
+            every_ms: DEFAULT_PROVE_EVERY_MS,
         }
     }
 
@@ -130,6 +136,70 @@ impl SessionSpec {
     pub fn payload(mut self, bytes: &[u8]) -> Result<Self> {
         self.payload = Payload::new(bytes)?;
         Ok(self)
+    }
+
+    /// Bind the session to `device`, one of the account's devices
+    /// ([`Auth::bind_device`](crate::Auth::bind_device)): it validates
+    /// only while a proof of the device's key is fresh
+    /// ([`Auth::prove_device`](crate::Auth::prove_device)), and gives
+    /// [`Validation::ProofNeeded`] otherwise. Issuing it fails when the
+    /// device is not the account's.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    #[must_use]
+    pub const fn device(mut self, device: super::device::DeviceId) -> Self {
+        self.device = Some(device.0);
+        self
+    }
+
+    /// How long a proof of a bound session's device key holds: from 1
+    /// minute to 24 hours. The default is 10 minutes. Has an effect only
+    /// with [`device`](Self::device).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `every` is shorter than a minute or longer
+    /// than 24 hours.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn prove_every(mut self, every: Duration) -> Result<Self> {
+        let ms = u64::try_from(every.as_millis()).unwrap_or(u64::MAX);
+        if !(MIN_PROVE_EVERY_MS..=MAX_PROVE_EVERY_MS).contains(&ms) {
+            return Err(Error::invalid(
+                "proof interval",
+                "must be 1 minute to 24 hours",
+            ));
+        }
+        self.every_ms = ms;
+        Ok(self)
+    }
+
+    /// The device set with [`device`](Self::device), if any.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    #[must_use]
+    pub const fn bound_device(&self) -> Option<super::device::DeviceId> {
+        match self.device {
+            Some(id) => Some(super::device::DeviceId(id)),
+            None => None,
+        }
+    }
+
+    /// How long a proof holds, as set with
+    /// [`prove_every`](Self::prove_every).
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    #[must_use]
+    pub const fn proof_interval(&self) -> Duration {
+        Duration::from_millis(self.every_ms)
+    }
+
+    /// The binding the spec asks for: the device and the proof interval.
+    pub(crate) fn bound(&self) -> Option<Bound> {
+        self.device.map(|device| Bound {
+            device,
+            every_ms: self.every_ms,
+        })
     }
 
     pub(crate) fn idle_ms(&self) -> u64 {
@@ -198,6 +268,35 @@ impl SessionSpec {
         spec.recheck = recheck;
         Ok(spec)
     }
+
+    /// The spec bound as `bound` says, checked as
+    /// [`prove_every`](Self::prove_every) checks it.
+    #[cfg(all(feature = "split-auth", feature = "device"))]
+    pub(crate) fn with_bound(self, bound: Option<Bound>) -> Result<Self> {
+        match bound {
+            Some(bound) => self
+                .device(super::device::DeviceId(bound.device))
+                .prove_every(Duration::from_millis(bound.every_ms)),
+            None => Ok(self),
+        }
+    }
+}
+
+/// How long a proof of a device key holds unless the spec says otherwise:
+/// 10 minutes.
+pub(crate) const DEFAULT_PROVE_EVERY_MS: u64 = 10 * 60 * 1000;
+/// The shortest and longest proof intervals: 1 minute and 24 hours.
+#[cfg(feature = "device")]
+const MIN_PROVE_EVERY_MS: u64 = 60 * 1000;
+#[cfg(feature = "device")]
+const MAX_PROVE_EVERY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A session's binding to a device: the device's id and how long a proof
+/// of its key holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) device: [u8; 16],
+    pub(crate) every_ms: u64,
 }
 
 /// Up to [`MAX_PAYLOAD`] bytes, inline.
@@ -378,6 +477,8 @@ pub struct Session {
     /// never.
     pub(crate) recheck_ms: u64,
     pub(crate) payload: Payload,
+    /// The device the session is bound to, if any.
+    pub(crate) bound: Option<Bound>,
 }
 
 impl fmt::Debug for Session {
@@ -452,6 +553,15 @@ impl Session {
     pub fn payload(&self) -> &[u8] {
         self.payload.as_bytes()
     }
+
+    /// The device the session is bound to, if any
+    /// ([`SessionSpec::device`]).
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    #[must_use]
+    pub fn device(&self) -> Option<super::device::DeviceId> {
+        self.bound.map(|b| super::device::DeviceId(b.device))
+    }
 }
 
 /// Why a session was revoked.
@@ -494,6 +604,12 @@ pub enum Validation {
     Unknown,
     /// The text is not a token (wrong length, alphabet, or version).
     Malformed,
+    /// The token names a live session bound to a device, and no proof of
+    /// the device's key is fresh in this process (see
+    /// `Auth::device_challenge` and `Auth::prove_device`, feature
+    /// `device`). Like every outcome but `Valid`, the caller is a guest
+    /// until a proof holds.
+    ProofNeeded,
 }
 
 impl Validation {
@@ -758,6 +874,7 @@ mod tests {
             idle_ms: 0,
             recheck_ms: 0,
             payload: Payload::EMPTY,
+            bound: None,
         };
         assert_eq!(Validation::Valid(session).session(), Some(session));
         assert_eq!(Validation::Unknown.session(), None);

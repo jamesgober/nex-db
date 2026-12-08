@@ -12,6 +12,8 @@
 
 mod audit;
 mod datakeys;
+#[cfg(feature = "device")]
+pub(crate) mod device;
 #[cfg(feature = "audit-export")]
 pub(crate) mod export;
 pub(crate) mod keys;
@@ -150,6 +152,19 @@ const OP_EVICT_SESSION: u8 = 18;
 /// A re-key: the realm's keys are of generation `u32` from here. Written
 /// at the time `u64`, sealed under the new keys.
 const OP_REKEYED: u8 = 19;
+/// Store a device's key (`what`: 1 bound), or remove it (2): account [16],
+/// device [16], what u8, sealed record bytes32 (empty when removed), at_ms
+/// u64.
+const OP_PUT_DEVICE: u8 = 20;
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+const DEVICE_ADDED: u8 = 1;
+const DEVICE_REMOVED: u8 = 2;
+/// Issue a session bound to a device: what [`OP_ISSUE_SESSION_AT_EPOCH`]
+/// carries, then device [16] and every_ms u64. Only bound sessions use it.
+const OP_ISSUE_BOUND_SESSION: u8 = 21;
+/// Most devices one account binds.
+#[cfg(feature = "device")]
+const MAX_DEVICES: usize = 32;
 
 /// Most live sessions one account holds; a new one evicts the oldest.
 const MAX_SESSIONS_PER_ACCOUNT: usize = 1_000;
@@ -225,6 +240,10 @@ const SESSIONS_FILE: &str = "sessions.ckpt";
 
 /// Format of the session checkpoint file.
 const SESSIONS_FORMAT: u16 = 2;
+/// The same, with a bound flag (and when set, the device and the proof
+/// interval) after each live session: written only when a live session is
+/// bound, so a database that binds none keeps format 2.
+const SESSIONS_FORMAT_BOUND: u16 = 3;
 /// The session checkpoint before it held lock-outs (0.1 to 0.7).
 const SESSIONS_FORMAT_1: u16 = 1;
 
@@ -260,6 +279,10 @@ const SESSION_ID_KEY_LABEL: &[u8] = b"nex-db 2026 auth session id";
 const API_KEY_LABEL: &[u8] = b"nex-db 2026 auth api key digest";
 const RECOVERY_LABEL: &[u8] = b"nex-db 2026 auth recovery code digest";
 const PASSKEY_LABEL: &[u8] = b"nex-db 2026 auth passkey credential digest";
+/// Keys device challenges. Derived from the session id key, a lasting key,
+/// so it needs no place of its own in the key ring.
+#[cfg(feature = "device")]
+const DEVICE_CHALLENGE_LABEL: &[u8] = b"nex-db 2026 auth device challenge";
 
 /// The longest a single-use token lives: 30 days.
 const MAX_SINGLE_USE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -372,6 +395,26 @@ fn passkey_conflict(digest: &[u8; 32]) -> Vec<u8> {
     let mut key = Vec::with_capacity(33);
     key.push(b'w');
     key.extend_from_slice(digest);
+    key
+}
+
+/// The account's device `device`: its sealed record.
+fn device_key(collection: u32, account: AccountId, device: &[u8; 16]) -> Vec<u8> {
+    let mut key = store_key(collection, b'd', account.as_bytes());
+    key.extend_from_slice(device);
+    key
+}
+
+/// Conflict key of an account's devices (`None`: their number, which a
+/// bind and a removal change), or of one device (a removal, and the bound
+/// sessions issued with it).
+fn device_conflict(account: &AccountId, device: Option<&[u8; 16]>) -> Vec<u8> {
+    let mut key = Vec::with_capacity(33);
+    key.push(b'D');
+    key.extend_from_slice(account.as_bytes());
+    if let Some(device) = device {
+        key.extend_from_slice(device);
+    }
     key
 }
 
@@ -573,6 +616,9 @@ struct Unsealed {
     #[cfg_attr(not(feature = "passkey"), allow(dead_code))]
     passkey_key: Zeroizing<[u8; 32]>,
     identifier_key: Zeroizing<[u8; 32]>,
+    /// Keys device challenges.
+    #[cfg(feature = "device")]
+    device_key: Zeroizing<[u8; 32]>,
     /// The encryption keys: of the log sections and the account store.
     enc: GenKeys,
     /// The lasting keys, for the next generation.
@@ -679,6 +725,8 @@ impl Unsealed {
             recovery_key: key(4),
             passkey_key: key(5),
             identifier_key: key(6),
+            #[cfg(feature = "device")]
+            device_key: Zeroizing::new(mac::blake3_keyed(&lasting.0[2], DEVICE_CHALLENGE_LABEL)),
             enc,
             lasting: lasting.clone(),
             keys,
@@ -698,7 +746,7 @@ impl Unsealed {
 }
 
 /// Store tags whose values may be sealed under the file key.
-const RESEALED_TAGS: [u8; 6] = *b"ackrtw";
+const RESEALED_TAGS: [u8; 7] = *b"acdkrtw";
 
 /// Values a re-key pass reads at a time, and at most seals again under one
 /// store write: the pass holds no more than this in memory, and holds the
@@ -912,6 +960,10 @@ pub(crate) struct AuthEngine {
     /// A hash checked for unknown identifiers, so they cost what a wrong
     /// password costs.
     dummy: OnceLock<String>,
+    /// Random, made at open and never stored: part of every device
+    /// challenge, so a challenge works only in the process that made it.
+    #[cfg(feature = "device")]
+    instance: [u8; 16],
 }
 
 impl fmt::Debug for AuthEngine {
@@ -989,6 +1041,8 @@ impl AuthEngine {
             realm: RwLock::new(realm::RealmPolicy::new()),
             listed: Mutex::new(ListingWindow::default()),
             dummy: OnceLock::new(),
+            #[cfg(feature = "device")]
+            instance: device::DeviceId::generate()?.0,
         };
         if let Some(root) = root {
             engine.unsealed.set(Some(engine.load(root)?));
@@ -1300,6 +1354,11 @@ impl AuthEngine {
         // Slots whose time has passed go first: they are invalid either way.
         let _ = self.sessions.reclaim(now_ms());
         let slots = self.sessions.snapshot();
+        // Format 2 unless a live session is bound: a database that binds
+        // none writes what 0.9.24 reads.
+        let bound = slots
+            .iter()
+            .any(|(_, slot, _)| matches!(slot, Slot::Live(s) if s.bound.is_some()));
         let mut plain =
             Zeroizing::new(Vec::with_capacity(8 + epochs.len() * 20 + slots.len() * 70));
         let unsealed = self.unsealed()?;
@@ -1325,6 +1384,16 @@ impl AuthEngine {
                     w.u64(session.recheck_ms);
                     w.bytes16(session.payload.as_bytes())?;
                     w.u64(*seen);
+                    if bound {
+                        match session.bound {
+                            Some(b) => {
+                                w.u8(1);
+                                w.bytes(&b.device);
+                                w.u64(b.every_ms);
+                            }
+                            None => w.u8(0),
+                        }
+                    }
                 }
                 Slot::Decoy => w.u8(SLOT_DECOY),
                 Slot::Revoked(reason) => {
@@ -1350,7 +1419,11 @@ impl AuthEngine {
         let sealed = unsealed.seal_file(&sessions_aad(through), &plain)?;
         let mut file = Vec::with_capacity(14 + sealed.len());
         let mut w = Writer::new(&mut file);
-        w.u16(SESSIONS_FORMAT);
+        w.u16(if bound {
+            SESSIONS_FORMAT_BOUND
+        } else {
+            SESSIONS_FORMAT
+        });
         w.u64(through);
         w.bytes32(&sealed)?;
         fs::write_atomic(&self.sessions_file, &file)?;
@@ -1567,6 +1640,10 @@ impl AuthEngine {
             }
             batch.delete(index);
         }
+        let start = store_key(self.collection, b'd', account.as_bytes());
+        for (key, _) in self.accounts.scan_prefix(&start)? {
+            batch.delete(key);
+        }
         // API keys have no index by account: every key record is read, which
         // an erasure, a rare call, can afford.
         let start = store_key(self.collection, b'k', b"");
@@ -1767,6 +1844,20 @@ impl AuthEngine {
                 },
                 account(*a),
             ),
+            Op::PutDevice {
+                account: a,
+                what,
+                at_ms,
+                ..
+            } => (
+                *at_ms,
+                if *what == DEVICE_REMOVED {
+                    "account.device_removed"
+                } else {
+                    "account.device_added"
+                },
+                account(*a),
+            ),
             Op::PutTotp {
                 account: a,
                 what,
@@ -1849,7 +1940,8 @@ impl AuthEngine {
             | Op::PutKey { .. }
             | Op::PutRecovery { .. }
             | Op::PutTotp { .. }
-            | Op::PutPasskey { .. } => {
+            | Op::PutPasskey { .. }
+            | Op::PutDevice { .. } => {
                 return None;
             }
         })
@@ -1971,12 +2063,185 @@ impl AuthEngine {
             Some((Slot::Live(session), seen, _)) if !in_time(&session, seen, now) => {
                 Validation::Expired
             }
+            // A bound session: valid only while a proof holds.
+            Some((Slot::Live(session), ..))
+                if session.bound.is_some() && !self.sessions.proven(&digest, now) =>
+            {
+                Validation::ProofNeeded
+            }
             Some((Slot::Live(session), _, place)) => {
                 self.sessions.touch(place, now);
                 Validation::Valid(session)
             }
         };
         Ok((validation, false))
+    }
+
+    /// The device challenge for the session with token digest `digest`
+    /// made at `issued_ms`: `issued_ms` (8 bytes, little-endian), then the
+    /// first 24 bytes of a keyed BLAKE3 MAC of the digest, `issued_ms`, and
+    /// this process's instance.
+    #[cfg(feature = "device")]
+    fn challenge_at(&self, digest: &[u8; 32], issued_ms: u64) -> Result<[u8; 32]> {
+        let mut input = [0u8; 56];
+        input[..32].copy_from_slice(digest);
+        input[32..40].copy_from_slice(&issued_ms.to_le_bytes());
+        input[40..].copy_from_slice(&self.instance);
+        let mac = self.with_keys(|keys| mac::blake3_keyed(&keys.device_key, &input))?;
+        let mut challenge = [0u8; 32];
+        challenge[..8].copy_from_slice(&issued_ms.to_le_bytes());
+        challenge[8..].copy_from_slice(&mac[..24]);
+        Ok(challenge)
+    }
+
+    /// A challenge for the device of the session `token` names, and
+    /// whether the token is a decoy. `None` unless the token names a live
+    /// session bound to a device. Writes nothing.
+    #[cfg(feature = "device")]
+    fn device_challenge(&self, token: &str) -> Result<(Option<device::DeviceChallenge>, bool)> {
+        let Some(random) = token::parse(token) else {
+            return Ok((None, false));
+        };
+        let digest = self.token_digest(&random)?;
+        let now = now_ms();
+        match self.sessions.get_seen(&digest) {
+            Some((Slot::Decoy, ..)) => Ok((None, true)),
+            Some((Slot::Live(session), seen, _))
+                if session.bound.is_some() && in_time(&session, seen, now) =>
+            {
+                Ok((
+                    Some(device::DeviceChallenge {
+                        bytes: Zeroizing::new(self.challenge_at(&digest, now)?),
+                    }),
+                    false,
+                ))
+            }
+            _ => Ok((None, false)),
+        }
+    }
+
+    /// Check a proof of a bound session's device key: the validation, and
+    /// the security event to raise (a decoy, or a proof that failed).
+    /// Outcomes other than a proof are those of `validate`.
+    #[cfg(feature = "device")]
+    fn prove_device(
+        &self,
+        token: &str,
+        challenge: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<(Validation, Option<SecurityEvent>)> {
+        self.prove_device_at(token, challenge, signature, now_ms())
+    }
+
+    #[cfg(feature = "device")]
+    fn prove_device_at(
+        &self,
+        token: &str,
+        challenge: &[u8; 32],
+        signature: &[u8],
+        now: u64,
+    ) -> Result<(Validation, Option<SecurityEvent>)> {
+        let Some(random) = token::parse(token) else {
+            return Ok((Validation::Malformed, None));
+        };
+        let digest = self.token_digest(&random)?;
+        let (session, place) = match self.sessions.get_seen(&digest) {
+            None => return Ok((Validation::Unknown, None)),
+            Some((Slot::Decoy, ..)) => {
+                return Ok((Validation::Unknown, Some(SecurityEvent::DecoyPresented)));
+            }
+            Some((Slot::Revoked(reason), ..)) => return Ok((Validation::Revoked { reason }, None)),
+            Some((Slot::Live(session), seen, _)) if !in_time(&session, seen, now) => {
+                return Ok((Validation::Expired, None));
+            }
+            Some((Slot::Live(session), _, place)) => (session, place),
+        };
+        let failed = Ok((
+            Validation::ProofNeeded,
+            Some(SecurityEvent::DeviceProofFailed),
+        ));
+        let Some(bound) = session.bound else {
+            return failed;
+        };
+        let mut issued = [0u8; 8];
+        issued.copy_from_slice(&challenge[..8]);
+        let issued_ms = u64::from_le_bytes(issued);
+        // Made here, for this session, within five minutes, and newer than
+        // the last challenge accepted for it.
+        let expected = self.challenge_at(&digest, issued_ms)?;
+        let mut tag = [0u8; 24];
+        tag.copy_from_slice(&expected[8..]);
+        if !crypt_io::Tag::from(tag).ct_eq(&challenge[8..])
+            || issued_ms > now
+            || now - issued_ms > CHALLENGE_MS
+            || self
+                .sessions
+                .proof_of(&digest)
+                .is_none_or(|(_, last)| issued_ms <= last)
+        {
+            return failed;
+        }
+        let Some(record) = self.device_record(session.account, &bound.device)? else {
+            return failed;
+        };
+        if !record.key.verifies(challenge, signature)
+            || !self
+                .sessions
+                .accept_proof(&digest, issued_ms, now.saturating_add(bound.every_ms))
+        {
+            return failed;
+        }
+        self.sessions.touch(place, now);
+        Ok((Validation::Valid(session), None))
+    }
+
+    /// The record of `account`'s device `device`, if it has one.
+    #[cfg(feature = "device")]
+    fn device_record(
+        &self,
+        account: AccountId,
+        device: &[u8; 16],
+    ) -> Result<Option<device::DeviceRecord>> {
+        let key = device_key(self.collection, account, device);
+        match self.accounts.get(&key)? {
+            Some(value) => Ok(Some(device::DeviceRecord::decode(
+                &self.unsealed()?.open_file(&key, &value)?,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The ids of `account`'s devices, as the store holds them.
+    #[cfg(feature = "device")]
+    fn devices_of(&self, account: AccountId) -> Result<Vec<[u8; 16]>> {
+        let start = store_key(self.collection, b'd', account.as_bytes());
+        self.accounts
+            .scan_prefix(&start)?
+            .map(|(key, _)| {
+                key.get(start.len()..)
+                    .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                    .ok_or_else(|| Error::corrupt("a device key", 0))
+            })
+            .collect()
+    }
+
+    /// The devices of `account`, oldest first.
+    #[cfg(feature = "device")]
+    fn device_list(&self, account: AccountId) -> Result<Vec<device::DeviceInfo>> {
+        let minute = self.listing_allowed(now_ms())?;
+        let mut out = Vec::new();
+        for id in self.devices_of(account)? {
+            if let Some(record) = self.device_record(account, &id)? {
+                out.push(device::DeviceInfo {
+                    id: device::DeviceId(id),
+                    created_ms: record.created_ms,
+                    algorithm: record.key.algorithm(),
+                });
+            }
+        }
+        out.sort_by_key(|d| (d.created_ms, d.id));
+        self.listed(minute, out.len());
+        Ok(out)
     }
 
     fn hash_password(&self, password: &str) -> Result<HashedPassword> {
@@ -2384,6 +2649,40 @@ impl AuthRef<'_> {
         }
     }
 
+    #[cfg(feature = "device")]
+    fn devices(self, account: AccountId) -> Result<Vec<device::DeviceInfo>> {
+        match self {
+            AuthRef::Local(engine) => engine.device_list(account),
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(remote) => remote.devices(account),
+        }
+    }
+
+    /// A device challenge, and whether the token was a decoy.
+    #[cfg(feature = "device")]
+    fn device_challenge(self, token: &str) -> Result<(Option<device::DeviceChallenge>, bool)> {
+        match self {
+            AuthRef::Local(engine) => engine.device_challenge(token),
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(remote) => remote.device_challenge(token),
+        }
+    }
+
+    /// A proof's validation, and the security event it raises.
+    #[cfg(feature = "device")]
+    fn prove_device(
+        self,
+        token: &str,
+        challenge: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<(Validation, Option<SecurityEvent>)> {
+        match self {
+            AuthRef::Local(engine) => engine.prove_device(token, challenge, signature),
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(remote) => remote.prove_device(token, challenge, signature),
+        }
+    }
+
     /// The realm's roles as last applied.
     fn policy(self) -> Result<Arc<Policy>> {
         match self {
@@ -2495,6 +2794,13 @@ enum Op<'a> {
         value: &'a [u8],
         at_ms: u64,
     },
+    PutDevice {
+        account: AccountId,
+        device: [u8; 16],
+        what: u8,
+        value: &'a [u8],
+        at_ms: u64,
+    },
 }
 
 fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
@@ -2557,6 +2863,7 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
                         idle_ms: 0,
                         recheck_ms: 0,
                         payload: Payload::EMPTY,
+                        bound: None,
                     },
                 }
             }
@@ -2581,9 +2888,47 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
                         idle_ms,
                         recheck_ms,
                         payload,
+                        bound: None,
                     },
                 }
             }
+            OP_ISSUE_BOUND_SESSION => {
+                let digest = r.fixed()?;
+                let account = AccountId::from_bytes(r.fixed()?);
+                let created_ms = r.u64()?;
+                let expires_ms = r.u64()?;
+                let epoch = r.u32()?;
+                let idle_ms = r.u64()?;
+                let recheck_ms = r.u64()?;
+                let payload = Payload::new(r.bytes16()?)
+                    .map_err(|_| Error::corrupt("a session payload", seq))?;
+                let device = r.fixed()?;
+                let every_ms = r.u64()?;
+                Op::IssueSession {
+                    digest,
+                    session: Session {
+                        id: SessionId::NONE,
+                        account,
+                        created_ms,
+                        expires_ms,
+                        epoch,
+                        idle_ms,
+                        recheck_ms,
+                        payload,
+                        bound: Some(types::Bound { device, every_ms }),
+                    },
+                }
+            }
+            OP_PUT_DEVICE => Op::PutDevice {
+                account: AccountId::from_bytes(r.fixed()?),
+                device: r.fixed()?,
+                what: match r.u8()? {
+                    w @ (DEVICE_ADDED | DEVICE_REMOVED) => w,
+                    _ => return Err(Error::corrupt("a device operation", seq)),
+                },
+                value: r.bytes32()?,
+                at_ms: r.u64()?,
+            },
             OP_REKEYED => Op::Rekeyed {
                 generation: r.u32()?,
                 at_ms: r.u64()?,
@@ -2782,6 +3127,21 @@ impl Engine for AuthEngine {
                         batch.put(index, []);
                     }
                 }
+                if let Op::PutDevice {
+                    account,
+                    device,
+                    what,
+                    value,
+                    ..
+                } = op
+                {
+                    let key = device_key(self.collection, *account, device);
+                    if *what == DEVICE_REMOVED {
+                        batch.delete(key);
+                    } else {
+                        batch.put(key, *value);
+                    }
+                }
                 if let Op::PutTotp {
                     account,
                     what,
@@ -2890,6 +3250,10 @@ impl Engine for AuthEngine {
         // Slots whose time has passed make room first. Visits only due
         // slots of the wheel; usually none.
         let _ = self.sessions.reclaim(now_ms());
+        // The proof state of bound sessions this commit rotates: the
+        // account, the device, and the state, for the session that
+        // replaces each.
+        let mut rotated: Vec<(AccountId, [u8; 16], (u64, u64))> = Vec::new();
         for (n, op) in ops.into_iter().enumerate() {
             let n = u32::try_from(n).map_err(|_| Error::corrupt("an auth section", seq))?;
             self.audit_op(seq, n, &op)?;
@@ -2910,6 +3274,15 @@ impl Engine for AuthEngine {
                     self.sessions
                         .insert(digest, session, epoch)
                         .map_err(|_| table_full())?;
+                    if let Some(bound) = session.bound {
+                        if let Some(at) = rotated
+                            .iter()
+                            .position(|(a, d, _)| *a == session.account && *d == bound.device)
+                        {
+                            self.sessions
+                                .carry_proof(&digest, rotated.swap_remove(at).2);
+                        }
+                    }
                 }
                 Op::EvictSession { digest, .. } => self.sessions.evict(digest),
                 Op::PlantDecoy { digest, .. } => {
@@ -2921,10 +3294,23 @@ impl Engine for AuthEngine {
                     digest,
                     reason,
                     at_ms,
-                } => self
-                    .sessions
-                    .revoke(digest, reason, at_ms)
-                    .map_err(|_| table_full())?,
+                } => {
+                    if reason == RevokeReason::Rotated {
+                        if let Some(Slot::Live(Session {
+                            account,
+                            bound: Some(bound),
+                            ..
+                        })) = self.sessions.get(&digest)
+                        {
+                            if let Some(state) = self.sessions.proof_of(&digest) {
+                                rotated.push((account, bound.device, state));
+                            }
+                        }
+                    }
+                    self.sessions
+                        .revoke(digest, reason, at_ms)
+                        .map_err(|_| table_full())?;
+                }
                 Op::RaiseEpoch { account, epoch, .. } => {
                     self.epochs.raise(account, epoch);
                     self.sessions.raise(account, epoch);
@@ -2939,6 +3325,7 @@ impl Engine for AuthEngine {
                 | Op::PutRecovery { .. }
                 | Op::PutTotp { .. }
                 | Op::PutPasskey { .. }
+                | Op::PutDevice { .. }
                 | Op::Rekeyed { .. } => {}
             }
         }
@@ -3129,6 +3516,14 @@ enum StagedOp {
     #[cfg_attr(not(feature = "totp"), allow(dead_code))]
     PutTotp {
         account: AccountId,
+        what: u8,
+        /// The record, sealed while staging; empty when removed.
+        value: Vec<u8>,
+        at_ms: u64,
+    },
+    PutDevice {
+        account: AccountId,
+        device: [u8; 16],
         what: u8,
         /// The record, sealed while staging; empty when removed.
         value: Vec<u8>,
@@ -3367,7 +3762,12 @@ fn write_ops(ops: &[StagedOp], out: &mut Vec<u8>) -> Result<()> {
                 w.u64(*at_ms);
             }
             StagedOp::IssueSession { digest, session } => {
-                w.u8(OP_ISSUE_SESSION_AT_EPOCH);
+                // An unbound session is written as before 0.9.25.
+                w.u8(if session.bound.is_some() {
+                    OP_ISSUE_BOUND_SESSION
+                } else {
+                    OP_ISSUE_SESSION_AT_EPOCH
+                });
                 w.bytes(digest);
                 w.bytes(session.account.as_bytes());
                 w.u64(session.created_ms);
@@ -3376,6 +3776,10 @@ fn write_ops(ops: &[StagedOp], out: &mut Vec<u8>) -> Result<()> {
                 w.u64(session.idle_ms);
                 w.u64(session.recheck_ms);
                 w.bytes16(session.payload.as_bytes())?;
+                if let Some(bound) = session.bound {
+                    w.bytes(&bound.device);
+                    w.u64(bound.every_ms);
+                }
             }
             StagedOp::RevokeSession {
                 digest,
@@ -3443,6 +3847,20 @@ fn write_ops(ops: &[StagedOp], out: &mut Vec<u8>) -> Result<()> {
                 w.u8(OP_PUT_PASSKEY);
                 w.bytes(digest);
                 w.bytes(account.as_bytes());
+                w.u8(*what);
+                w.bytes32(value)?;
+                w.u64(*at_ms);
+            }
+            StagedOp::PutDevice {
+                account,
+                device,
+                what,
+                value,
+                at_ms,
+            } => {
+                w.u8(OP_PUT_DEVICE);
+                w.bytes(account.as_bytes());
+                w.bytes(device);
                 w.u8(*what);
                 w.bytes32(value)?;
                 w.u64(*at_ms);
@@ -3748,7 +4166,10 @@ fn read_checkpoint(path: &Path, enc: &GenKeys) -> Result<Option<Checkpoint>> {
     };
     let mut r = Reader::new(&bytes, "the session checkpoint", 0);
     let format = r.u16()?;
-    if format != SESSIONS_FORMAT && format != SESSIONS_FORMAT_1 {
+    if !matches!(
+        format,
+        SESSIONS_FORMAT_1 | SESSIONS_FORMAT | SESSIONS_FORMAT_BOUND
+    ) {
         return Err(corrupt());
     }
     let through = r.u64()?;
@@ -3776,9 +4197,22 @@ fn read_checkpoint(path: &Path, enc: &GenKeys) -> Result<Option<Checkpoint>> {
                     idle_ms: r.u64()?,
                     recheck_ms: r.u64()?,
                     payload: Payload::new(r.bytes16()?).map_err(|_| corrupt())?,
+                    bound: None,
                 };
                 seen = r.u64()?;
-                Slot::Live(session)
+                let bound = if format == SESSIONS_FORMAT_BOUND {
+                    match r.u8()? {
+                        0 => None,
+                        1 => Some(types::Bound {
+                            device: r.fixed()?,
+                            every_ms: r.u64()?,
+                        }),
+                        _ => return Err(corrupt()),
+                    }
+                } else {
+                    None
+                };
+                Slot::Live(Session { bound, ..session })
             }
             SLOT_DECOY => {
                 seen = 0;
@@ -3800,7 +4234,7 @@ fn read_checkpoint(path: &Path, enc: &GenKeys) -> Result<Option<Checkpoint>> {
         slots.push((digest, slot, seen));
     }
     let mut lockouts = Vec::new();
-    if format == SESSIONS_FORMAT {
+    if format != SESSIONS_FORMAT_1 {
         for _ in 0..r.u32()? {
             lockouts.push((r.fixed::<16>()?, r.u64()?));
         }
@@ -4015,9 +4449,11 @@ impl AuthTx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// - [`Error::Invalid`] when the account does not exist, or when its
+    /// - [`Error::Invalid`] when the account does not exist, when its
     ///   standing does not let it sign in now (locked out, suspended, or
-    ///   banned; `reason = "may not sign in"`).
+    ///   banned; `reason = "may not sign in"`), or when the spec binds the
+    ///   session to a device the account does not have
+    ///   (`reason = "no such device"`).
     /// - [`Error::Busy`] when the session table is full.
     pub fn issue_session(&mut self, account: AccountId, spec: SessionSpec) -> Result<Token> {
         match &mut *self.part {
@@ -4142,7 +4578,9 @@ impl AuthTx<'_, '_> {
     /// Replace the session `token` names with a new one for the same
     /// account and the same expiry; the old token becomes
     /// `Revoked { reason: Rotated }`. Use it after a sign-in step-up or a
-    /// privilege change, so a token seen before cannot be replayed.
+    /// privilege change, so a token seen before cannot be replayed. A
+    /// session bound to a device stays bound to it, and a proof of the
+    /// device's key that holds carries over.
     ///
     /// # Errors
     ///
@@ -4202,7 +4640,8 @@ impl AuthTx<'_, '_> {
 
     /// Stage again what the auth section of commit `seq`, made after a
     /// restore point, took away: ended sessions, sign-outs everywhere,
-    /// erasures, revoked API keys, and from a replaced account record its
+    /// erasures, revoked API keys, removed devices, and from a replaced
+    /// account record its
     /// password and a standing that blocks. Everything else in it is left
     /// out.
     pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
@@ -4453,6 +4892,47 @@ impl AuthTx<'_, '_> {
         }
     }
 
+    /// Bind a device's public key to `account` (feature `device`), and
+    /// return the device's new id, for [`SessionSpec::device`]. The device
+    /// keeps the private key, unexportable where it can (WebCrypto with
+    /// `extractable: false`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the account does not exist, or already has
+    /// 32 devices.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn bind_device(
+        &mut self,
+        account: AccountId,
+        key: &device::DeviceKey,
+    ) -> Result<device::DeviceId> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.bind_device(account, key),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.bind_device(account, key),
+        }
+    }
+
+    /// Remove the device of `account` with `id` (feature `device`), and
+    /// revoke every live session of the account bound to it, in the same
+    /// commit (`Revoked { reason: Revoked }`). `false` when the account has
+    /// no such device.
+    ///
+    /// # Errors
+    ///
+    /// Only storage errors.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn remove_device(&mut self, account: AccountId, id: device::DeviceId) -> Result<bool> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.remove_device(account, id.0),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.remove_device(account, id),
+        }
+    }
+
     /// Check a passkey assertion and, when it holds, redeem its challenge,
     /// record the use, and issue a session. `Ok(None)` when it does not
     /// hold; `Err` only for storage. A blocked account gives its block.
@@ -4675,6 +5155,18 @@ impl LocalTx<'_, '_> {
                 what: "the session table",
             });
         }
+        let bound = spec.bound();
+        if let Some(bound) = bound {
+            if !self.has_device(account, &bound.device)? {
+                return Err(Error::invalid("device", "no such device"));
+            }
+            // A removal of the device conflicts with this issue: one of
+            // them runs again, and either the issue is refused or the
+            // removal ends the session.
+            self.staged
+                .writes
+                .push(device_conflict(&account, Some(&bound.device)));
+        }
         let created_ms = now_ms();
         if let Some(limit) = spec.per_account() {
             self.displace(account, limit, created_ms);
@@ -4691,7 +5183,147 @@ impl LocalTx<'_, '_> {
                 .recheck_ms()
                 .map_or(0, |after| created_ms.saturating_add(after).max(1)),
             payload: Payload::new(spec.payload_bytes())?,
+            bound,
         })
+    }
+
+    /// True when `account` has the device `device`, with what this work
+    /// staged: bound in it and not removed since, or stored and not
+    /// removed in it.
+    fn has_device(&self, account: AccountId, device: &[u8; 16]) -> Result<bool> {
+        let staged = self.staged.ops.iter().rev().find_map(|op| match op {
+            StagedOp::PutDevice {
+                account: a,
+                device: d,
+                what,
+                ..
+            } if *a == account && d == device => Some(*what != DEVICE_REMOVED),
+            _ => None,
+        });
+        if let Some(staged) = staged {
+            return Ok(staged);
+        }
+        let engine = self.staged.engine;
+        self.staged.note(device_conflict(&account, Some(device)));
+        Ok(engine
+            .accounts
+            .get(device_key(engine.collection, account, device))?
+            .is_some())
+    }
+
+    /// Bind `key` to `account` as a new device.
+    #[cfg(feature = "device")]
+    fn bind_device(
+        &mut self,
+        account: AccountId,
+        key: &device::DeviceKey,
+    ) -> Result<device::DeviceId> {
+        let engine = self.staged.engine;
+        if !self.staged.accounts.contains(&account)
+            && !{
+                self.staged.note(account_key(engine.collection, account));
+                engine.account_exists(account)
+            }?
+        {
+            return Err(Error::invalid("account", "no such account"));
+        }
+        // Two binds for one account conflict, so the limit holds.
+        self.staged.note(device_conflict(&account, None));
+        self.staged.writes.push(device_conflict(&account, None));
+        let mut devices: HashSet<[u8; 16]> = engine.devices_of(account)?.into_iter().collect();
+        for op in &self.staged.ops {
+            if let StagedOp::PutDevice {
+                account: a,
+                device,
+                what,
+                ..
+            } = op
+            {
+                if *a == account {
+                    if *what == DEVICE_REMOVED {
+                        let _ = devices.remove(device);
+                    } else {
+                        let _ = devices.insert(*device);
+                    }
+                }
+            }
+        }
+        if devices.len() >= MAX_DEVICES {
+            return Err(Error::invalid(
+                "device",
+                "an account binds at most 32 devices",
+            ));
+        }
+        let id = device::DeviceId::generate()?;
+        let record = device::DeviceRecord {
+            key: key.clone(),
+            created_ms: now_ms(),
+        };
+        let value = self.staged.keys()?.seal_file(
+            &device_key(engine.collection, account, &id.0),
+            &record.encode(),
+        )?;
+        self.staged.ops.push(StagedOp::PutDevice {
+            account,
+            device: id.0,
+            what: DEVICE_ADDED,
+            value,
+            at_ms: record.created_ms,
+        });
+        Ok(id)
+    }
+
+    /// Remove `account`'s device `device`, and end every live session of
+    /// the account bound to it. `false` when the account has no such
+    /// device.
+    fn remove_device(&mut self, account: AccountId, device: [u8; 16]) -> Result<bool> {
+        let engine = self.staged.engine;
+        if !self.has_device(account, &device)? {
+            return Ok(false);
+        }
+        self.staged.writes.push(device_conflict(&account, None));
+        self.staged
+            .writes
+            .push(device_conflict(&account, Some(&device)));
+        // What this work bound or issued with the device lands no more.
+        let mine = |op: &StagedOp| match op {
+            StagedOp::PutDevice {
+                account: a,
+                device: d,
+                ..
+            } => *a == account && *d == device,
+            StagedOp::IssueSession { session, .. } => {
+                session.account == account && session.bound.is_some_and(|b| b.device == device)
+            }
+            _ => false,
+        };
+        let stored = engine
+            .accounts
+            .get(device_key(engine.collection, account, &device))?;
+        self.staged.ops.retain(|op| !mine(op));
+        if stored.is_none() {
+            return Ok(true);
+        }
+        let now = now_ms();
+        let epoch = self.epoch(account);
+        for (digest, session, _) in engine.sessions.sessions_of(account, epoch, now) {
+            if session.bound.is_some_and(|b| b.device == device) {
+                self.staged.writes.push(session_key(&digest));
+                self.staged.ops.push(StagedOp::RevokeSession {
+                    digest,
+                    reason: RevokeReason::Revoked,
+                    at_ms: now,
+                });
+            }
+        }
+        self.staged.ops.push(StagedOp::PutDevice {
+            account,
+            device,
+            what: DEVICE_REMOVED,
+            value: Vec::new(),
+            at_ms: now,
+        });
+        Ok(true)
     }
 
     fn single_use_token(
@@ -4740,6 +5372,7 @@ impl LocalTx<'_, '_> {
             idle_ms: sessions::SINGLE_USE_IDLE,
             recheck_ms: 0,
             payload: Payload::new(&purpose.payload())?,
+            bound: None,
         };
         self.stage_digest(session, |random| engine.single_use_digest(random))
     }
@@ -4778,6 +5411,7 @@ impl LocalTx<'_, '_> {
             idle_ms: sessions::SINGLE_USE_IDLE,
             recheck_ms: 0,
             payload: Payload::new(&payload)?,
+            bound: None,
         };
         self.stage_digest(session, |random| engine.single_use_digest(random))
     }
@@ -5036,7 +5670,9 @@ impl LocalTx<'_, '_> {
                 match engine.sessions.get_seen(&digest) {
                     Some((Slot::Live(session), seen, _))
                         if in_time(&session, seen, now)
-                            && session.epoch == self.epoch(session.account) =>
+                            && session.epoch == self.epoch(session.account)
+                            && (session.bound.is_none()
+                                || engine.sessions.proven(&digest, now)) =>
                     {
                         Some((digest, session))
                     }
@@ -5046,6 +5682,12 @@ impl LocalTx<'_, '_> {
         let Some((digest, session)) = session else {
             return Err(Error::invalid("token", "names no valid session"));
         };
+        if let Some(bound) = session.bound {
+            // As for an issue: a removal of the device conflicts.
+            self.staged
+                .writes
+                .push(device_conflict(&session.account, Some(&bound.device)));
+        }
         self.staged.writes.push(session_key(&digest));
         self.staged.ops.push(StagedOp::RevokeSession {
             digest,
@@ -5100,6 +5742,7 @@ impl LocalTx<'_, '_> {
             | StagedOp::PutTotp { account: a, .. }
             | StagedOp::PutRecovery { account: a, .. }
             | StagedOp::PutPasskey { account: a, .. }
+            | StagedOp::PutDevice { account: a, .. }
             | StagedOp::PutKey { account: a, .. }
             | StagedOp::RaiseEpoch { account: a, .. } => *a != account,
             _ => true,
@@ -5196,6 +5839,16 @@ impl LocalTx<'_, '_> {
                     id, revoked: true, ..
                 } => {
                     let _ = self.revoke_api_key(keys::ApiKeyId(id))?;
+                }
+                // A device removed after the restore point stays removed,
+                // and the sessions bound to it end.
+                Op::PutDevice {
+                    account,
+                    device,
+                    what: DEVICE_REMOVED,
+                    ..
+                } => {
+                    let _ = self.remove_device(account, device)?;
                 }
                 _ => {}
             }
@@ -6592,6 +7245,142 @@ impl Auth<'_> {
         })
     }
 
+    /// Bind a device's key in its own commit. See [`AuthTx::bind_device`].
+    ///
+    /// ```
+    /// # fn main() -> nex_db::Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-doc-device-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// use nex_db::{DeviceKey, SessionSpec, Validation};
+    ///
+    /// let db = nex_db::open(&dir)?;
+    /// let ann = db.auth().sign_up("ann@example.com", "a long password")?;
+    /// // The device's public key, from WebCrypto's exportKey("raw", ...).
+    /// # let device_key = crypt_io::sign::Ed25519SigningKey::from_seed(&[7; 32]).unwrap();
+    /// # let public_key = device_key.public_key();
+    /// let device = db.auth().bind_device(ann, &DeviceKey::ed25519(&public_key)?)?;
+    /// let token = db.auth().issue_session(ann, SessionSpec::web().device(device))?;
+    /// assert_eq!(db.auth().validate(&token)?, Validation::ProofNeeded);
+    ///
+    /// // The device signs a challenge; the session is valid while the proof holds.
+    /// let challenge = db.auth().device_challenge(&token)?.unwrap();
+    /// # let signature = device_key.sign(challenge.as_bytes());
+    /// let proved = db.auth().prove_device(&token, challenge.as_bytes(), &signature)?;
+    /// assert!(matches!(proved, Validation::Valid(s) if s.device() == Some(device)));
+    /// assert!(matches!(db.auth().validate(&token)?, Validation::Valid(_)));
+    /// # drop(db);
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthTx::bind_device`], plus the errors of [`Database::commit`].
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn bind_device(
+        &self,
+        account: AccountId,
+        key: &device::DeviceKey,
+    ) -> Result<device::DeviceId> {
+        self.db.commit(|tx| {
+            tx.auth_of(self.engine.collection())
+                .bind_device(account, key)
+        })
+    }
+
+    /// The devices of `account`, oldest first (feature `device`).
+    ///
+    /// # Errors
+    ///
+    /// Only storage errors.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn devices(&self, account: AccountId) -> Result<Vec<device::DeviceInfo>> {
+        self.budgeted(self.engine.devices(account))
+    }
+
+    /// Remove a device in its own commit. See [`AuthTx::remove_device`].
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthTx::remove_device`], plus the errors of
+    /// [`Database::commit`].
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn remove_device(&self, account: AccountId, id: device::DeviceId) -> Result<bool> {
+        self.db.commit(|tx| {
+            tx.auth_of(self.engine.collection())
+                .remove_device(account, id)
+        })
+    }
+
+    /// A challenge for the device of the session `token` names (feature
+    /// `device`): the device signs its 32 bytes and sends the signature to
+    /// [`prove_device`](Self::prove_device). `None` unless the token names a
+    /// live session bound to a device. Writes nothing: the challenge holds
+    /// the time it was made and a MAC under a key of this process, works
+    /// within five minutes, and only in this process (a restart, or another
+    /// process on a copy, refuses it).
+    ///
+    /// # Errors
+    ///
+    /// None embedded. With split auth, [`Error::Storage`] once the auth
+    /// process is gone.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn device_challenge(
+        &self,
+        token: impl AsRef<str>,
+    ) -> Result<Option<device::DeviceChallenge>> {
+        let (challenge, decoy) = self.engine().device_challenge(token.as_ref())?;
+        if decoy {
+            self.db.observers().security(SecurityEvent::DecoyPresented);
+        }
+        Ok(challenge)
+    }
+
+    /// Check a device's signature of a challenge from
+    /// [`device_challenge`](Self::device_challenge) for the session `token`
+    /// names (feature `device`). When it holds, the session validates for
+    /// the interval its spec set ([`SessionSpec::prove_every`], 10 minutes
+    /// by default) and this returns [`Validation::Valid`]. A signature of
+    /// P-256 is `r || s` (64 bytes), as WebCrypto's `sign` returns it.
+    ///
+    /// A challenge works once, never after a newer one was accepted, and
+    /// only within five minutes in the process that made it. A failed
+    /// proof (a challenge that is forged, old, used, or another session's;
+    /// a wrong signature; a session not bound to a device) gives
+    /// [`Validation::ProofNeeded`] and raises
+    /// [`SecurityEvent::DeviceProofFailed`]. A token that names no live
+    /// session gives what [`validate`](Self::validate) gives for it.
+    ///
+    /// # Errors
+    ///
+    /// Only storage errors (with split auth, [`Error::Storage`] once the
+    /// auth process is gone).
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub fn prove_device(
+        &self,
+        token: impl AsRef<str>,
+        challenge: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<Validation> {
+        let (validation, event) =
+            self.engine()
+                .prove_device(token.as_ref(), challenge, signature)?;
+        if let Some(event) = event {
+            self.db.observers().security(event);
+        } else if matches!(validation, Validation::Revoked { .. }) {
+            self.db
+                .observers()
+                .security(SecurityEvent::RevokedSessionPresented);
+        }
+        Ok(validation)
+    }
+
     /// Start TOTP in its own commit. See [`AuthTx::add_totp`].
     ///
     /// # Errors
@@ -7018,6 +7807,8 @@ pub(crate) fn fuzz(data: &[u8]) {
     let _ = totp::TotpRecord::decode(data);
     #[cfg(feature = "passkey")]
     passkey::fuzz(data);
+    #[cfg(feature = "device")]
+    device::fuzz(data);
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = token::parse(text);
     }
@@ -7439,8 +8230,28 @@ mod tests {
                 idle_ms: u64::MAX,
                 recheck_ms: u64::MAX,
                 payload: Payload::new(&[7; crate::auth::types::MAX_PAYLOAD]).unwrap(),
+                bound: None,
             },
         });
+        // A bound session's issue is the same size: binding shows nothing.
+        let bound_issue = sealed_len(StagedOp::IssueSession {
+            digest: [2; 32],
+            session: Session {
+                id: SessionId::NONE,
+                account,
+                created_ms: u64::MAX,
+                expires_ms: u64::MAX,
+                epoch: u32::MAX,
+                idle_ms: u64::MAX,
+                recheck_ms: u64::MAX,
+                payload: Payload::new(&[7; crate::auth::types::MAX_PAYLOAD]).unwrap(),
+                bound: Some(types::Bound {
+                    device: [8; 16],
+                    every_ms: u64::MAX,
+                }),
+            },
+        });
+        assert_eq!(issue, bound_issue);
         let revoke = sealed_len(StagedOp::RevokeSession {
             digest: [2; 32],
             reason: RevokeReason::Rotated,
@@ -7753,6 +8564,151 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 1;
         assert!(open_value(&key, b"store key a", &bad).is_err());
+    }
+
+    /// The first two bytes of the session checkpoint: its format.
+    #[cfg(feature = "device")]
+    fn checkpoint_format(engine: &AuthEngine) -> u16 {
+        engine
+            .save_sessions(engine.sessions_through.load(Ordering::Acquire))
+            .unwrap();
+        let bytes = std::fs::read(&engine.sessions_file).unwrap();
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+
+    /// A database that binds no session writes the checkpoint 0.9.24
+    /// wrote, format 2; one live bound session makes it format 3, which
+    /// reads back with the binding.
+    #[cfg(feature = "device")]
+    #[test]
+    fn test_a_checkpoint_is_format_3_only_with_a_bound_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-device-ckpt-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::open(&dir).unwrap();
+            let pw = db.auth().hash_password("pw").unwrap();
+            let ann = db.auth().create_account("ann@example.com", &pw).unwrap();
+            #[allow(irrefutable_let_patterns)]
+            let AuthRef::Local(engine) = db.auth().engine else {
+                unreachable!("an embedded database")
+            };
+            let plain = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+            assert_eq!(checkpoint_format(engine), SESSIONS_FORMAT);
+            let signer = crypt_io::sign::Ed25519SigningKey::from_seed(&[1; 32]).unwrap();
+            let device = db
+                .auth()
+                .bind_device(
+                    ann,
+                    &device::DeviceKey::ed25519(&signer.public_key()).unwrap(),
+                )
+                .unwrap();
+            // A device alone binds no session.
+            assert_eq!(checkpoint_format(engine), SESSIONS_FORMAT);
+            let bound = db
+                .auth()
+                .issue_session(ann, SessionSpec::web().device(device))
+                .unwrap();
+            assert_eq!(checkpoint_format(engine), SESSIONS_FORMAT_BOUND);
+            let enc = engine.unsealed().unwrap().enc.clone();
+            let checkpoint = read_checkpoint(&engine.sessions_file, &enc)
+                .unwrap()
+                .unwrap();
+            let binding_of = |token: &Token| {
+                let digest = engine
+                    .token_digest(&token::parse(token.as_str()).unwrap())
+                    .unwrap();
+                checkpoint
+                    .slots
+                    .iter()
+                    .find_map(|(d, slot, _)| match slot {
+                        Slot::Live(session) if *d == digest => Some(session.bound),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(
+                binding_of(&bound),
+                Some(types::Bound {
+                    device: device.0,
+                    every_ms: types::DEFAULT_PROVE_EVERY_MS,
+                })
+            );
+            assert_eq!(binding_of(&plain), None);
+            // The bound session ends: format 2 again.
+            assert!(db.auth().revoke(&bound).unwrap());
+            assert_eq!(checkpoint_format(engine), SESSIONS_FORMAT);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A challenge works within five minutes of being made, never one made
+    /// in the future, and the proof holds for the session's interval.
+    #[cfg(feature = "device")]
+    #[test]
+    fn test_a_challenge_is_refused_out_of_its_five_minutes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-device-stale-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::open(&dir).unwrap();
+            let pw = db.auth().hash_password("pw").unwrap();
+            let ann = db.auth().create_account("ann@example.com", &pw).unwrap();
+            #[allow(irrefutable_let_patterns)]
+            let AuthRef::Local(engine) = db.auth().engine else {
+                unreachable!("an embedded database")
+            };
+            let signer = crypt_io::sign::Ed25519SigningKey::from_seed(&[2; 32]).unwrap();
+            let device = db
+                .auth()
+                .bind_device(
+                    ann,
+                    &device::DeviceKey::ed25519(&signer.public_key()).unwrap(),
+                )
+                .unwrap();
+            let spec = SessionSpec::web()
+                .device(device)
+                .prove_every(Duration::from_secs(60))
+                .unwrap();
+            let token = db.auth().issue_session(ann, spec).unwrap();
+            let digest = engine
+                .token_digest(&token::parse(token.as_str()).unwrap())
+                .unwrap();
+            let now = now_ms();
+            let prove = |issued: u64, at: u64| {
+                let challenge = engine.challenge_at(&digest, issued).unwrap();
+                let (validation, event) = engine
+                    .prove_device_at(token.as_str(), &challenge, &signer.sign(&challenge), at)
+                    .unwrap();
+                assert_eq!(
+                    event.is_some(),
+                    validation == Validation::ProofNeeded,
+                    "an event exactly when a proof fails"
+                );
+                validation
+            };
+            // Older than five minutes, and from the future.
+            assert_eq!(prove(now - CHALLENGE_MS - 1, now), Validation::ProofNeeded);
+            assert_eq!(prove(now + 1, now), Validation::ProofNeeded);
+            assert!(!engine.sessions.proven(&digest, now));
+            // Exactly five minutes old still works.
+            assert!(matches!(
+                prove(now - CHALLENGE_MS, now),
+                Validation::Valid(_)
+            ));
+            assert!(engine.sessions.proven(&digest, now + 59_999));
+            // The window runs out after the interval.
+            assert!(!engine.sessions.proven(&digest, now + 60_000));
+            // A newer challenge renews it.
+            assert!(matches!(prove(now, now + 1_000), Validation::Valid(_)));
+            assert!(engine.sessions.proven(&digest, now + 60_999));
+            assert!(!engine.sessions.proven(&digest, now + 61_000));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

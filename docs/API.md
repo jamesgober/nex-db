@@ -68,6 +68,7 @@ nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.15" }
 | `passkey` (0.9) | no | passkeys, through crypt-io's AWS-LC backend: needs a C compiler; on Windows x86-64 no NASM |
 | `mfa` (0.4.1) | no | `totp` and `passkey` |
 | `audit-export` (0.8) | no | signed audit exports (`Auth::audit_export`), through crypt-io's Ed25519 on the same backend as `passkey` |
+| `device` (0.9.25) | no | device-bound sessions (see [Device-bound sessions](#device-bound-sessions-0925)), through crypt-io's pure-Rust P-256 and Ed25519: no C compiler. Needs Rust 1.87; the rest of nex-db builds with 1.85 |
 
 The core (commit log, catalog, recovery) is always built. A database that uses
 an engine the build leaves out refuses to open with `Error::Invalid`.
@@ -440,6 +441,7 @@ assert_eq!(db.auth().validate("not a token")?, Validation::Malformed);
 | `Revoked { reason }` | revoked; `RevokeReason` (non-exhaustive): `Revoked`, and from 0.3 `Rotated`, `SignedOutEverywhere`, `Erased`, and from 0.9.16 `Displaced` (a newer session took its place under `max_per_account`) |
 | `Unknown` | well formed, but no such session |
 | `Malformed` | not a token: wrong length, alphabet, or version |
+| `ProofNeeded` (0.9.25) | a live session bound to a device, with no proof of the device's key fresh in this process (see [Device-bound sessions](#device-bound-sessions-0925)) |
 
 Every outcome except `Valid` means the caller is a guest. The reason is there
 so an application can score suspicious traffic.
@@ -458,7 +460,7 @@ opaque to nex-db.
 | `SessionSpec::web()` (30 days), `SessionSpec::new(ttl)` (up to 400 days) | 0.1 |
 | `.idle(Duration)`, `.recheck_after(Duration)`, `.payload(bytes) -> Result<SessionSpec>` (at most 256 bytes) | 0.3 |
 | `.max_per_account(n)`, `.per_account() -> Option<u32>` | 0.9.16 |
-| `.device(DeviceId)` | planned, with devices |
+| `.device(DeviceId)`, `.prove_every(Duration) -> Result<SessionSpec>` (1 minute to 24 hours, default 10 minutes), `.bound_device()`, `.proof_interval()` (feature `device`) | 0.9.25 |
 
 | Operation | Since | Grade | Notes |
 |---|---|---|---|
@@ -585,7 +587,7 @@ every session of the account in the same commit.
 | `define_role(Role) -> Result<RoleId>`, `assign_roles(account, &[RoleId])`, `roles(account)`, `role(id)`, `role_named(name)` | P1 | `Role::new(name).permission(p).inherits(id)`; a role inherits only roles already defined; roles are never removed; at most 256 per realm and 16 per account |
 | `allowed(account, permission) -> Result<bool>` | P1 | checks the account's roles against the current policy |
 | `link_external(account, provider, subject)`, `find_external(provider, subject)` (planned) | P2 | OAuth and OpenID Connect sign-in |
-| `devices(account)`, `bind_device_key(account, device, public_key)` (planned) | P2 | |
+| `bind_device`, `devices`, `remove_device` (0.9.25, feature `device`) | P2 | see [Device-bound sessions](#device-bound-sessions-0925) |
 
 `TotpEnrollment`, `RecoveryCodes`, `ApiKey`, and `Token` show nothing in
 `Debug` and are wiped from memory when dropped.
@@ -910,6 +912,40 @@ one holding content reports `keyed` when it is under keyed digests and
 database reports neither. It reads one atomic per space, and works while the
 database is sealed and with split auth (the application process holds the
 content stores).
+
+### Device-bound sessions (0.9.25)
+
+With the `device` feature a session can be bound to a key its device
+holds, so its token alone stops working once the proof window passes: a
+token copied off the device needs the device's private key as well.
+
+| Operation | Grade | Notes |
+|---|---|---|
+| `DeviceKey::p256(&[u8]) -> Result<DeviceKey>`, `DeviceKey::ed25519(&[u8; 32]) -> Result<DeviceKey>` | P2 | a public key: a P-256 point as 65 uncompressed SEC1 bytes (WebCrypto `exportKey("raw")` of an ECDSA P-256 key), or an Ed25519 key; checked when made |
+| `bind_device(account, &DeviceKey) -> Result<DeviceId>` | P2 | durable; also in a transaction; at most 32 devices per account; the key is stored sealed in the account store |
+| `devices(account) -> Result<Vec<DeviceInfo>>` | P2 | oldest first; `DeviceInfo`: `id()`, `created_at()`, `algorithm()` (`DeviceAlgorithm::P256`, `Ed25519`) |
+| `remove_device(account, DeviceId) -> Result<bool>` | P2 | also in a transaction; ends every session bound to the device (`Revoked { Revoked }`) in the same commit |
+| `device_challenge(token) -> Result<Option<DeviceChallenge>>` | P2 | `None` unless the token names a live bound session; writes nothing; `as_bytes()`, `to_base64url()` |
+| `prove_device(token, &[u8; 32], signature) -> Result<Validation>` | P2 | the device signs the 32 challenge bytes (P-256: ECDSA with SHA-256, the 64-byte `r || s` WebCrypto gives; Ed25519: the plain signature); `Valid` on success, `ProofNeeded` and `SecurityEvent::DeviceProofFailed` on a failed proof, and the outcomes of `validate` for a token that names no live session |
+
+`SessionSpec::device(id)` binds a session to one of its account's devices;
+`issue_session` refuses another account's device. `validate` answers
+`ProofNeeded` for a bound session until a proof is accepted, and again once
+`prove_every` (default 10 minutes) has passed since it. `Session::device()`
+names the device. Unbound sessions are not affected.
+
+A challenge is its time and a keyed BLAKE3 MAC of the session, that time,
+and an id the process makes at open. It works once per session, within five
+minutes, never after a newer one, and only in the process that made it: a
+proof captured on one node, or before a restart, is refused on another.
+Proofs are held in memory by the process that checks them, never logged or
+checkpointed, so a restart, a read replica, or another node asks for a new
+proof; under split auth the auth process holds them. `rotate` keeps the
+binding and the proof, and refuses a bound session with no fresh proof.
+
+Once a device is bound, versions before 0.9.25 do not open the database
+(see `docs/release/v0.9.25.md`). A database that binds no device keeps the
+formats 0.9.24 reads.
 
 ### Transactions
 
@@ -1398,7 +1434,7 @@ path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
 redeemed), since 0.9.13 `Sealed` and `Unsealed`, since 0.9.14
 `ListingBudgetExhausted` (an admin listing was refused by its realm's
-listing budget), and since 0.9.15 `Rekeyed` (the database was re-keyed). Observers run on the calling thread, so they hand
+listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process). Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 

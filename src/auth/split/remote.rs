@@ -258,6 +258,53 @@ impl RemoteAuth {
         )
     }
 
+    #[cfg(feature = "device")]
+    pub(crate) fn devices(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<crate::auth::device::DeviceInfo>> {
+        self.call(
+            op::DEVICES,
+            |w| {
+                wire::put_account(w, account);
+                Ok(())
+            },
+            wire::device::get_infos,
+        )
+    }
+
+    /// A device challenge, and whether the token was a decoy.
+    #[cfg(feature = "device")]
+    pub(crate) fn device_challenge(
+        &self,
+        token: &str,
+    ) -> Result<(Option<crate::auth::device::DeviceChallenge>, bool)> {
+        self.call(
+            op::DEVICE_CHALLENGE,
+            |w| put_str(w, token),
+            wire::device::get_challenge,
+        )
+    }
+
+    /// A proof's validation, and the event the application raises.
+    #[cfg(feature = "device")]
+    pub(crate) fn prove_device(
+        &self,
+        token: &str,
+        challenge: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<(Validation, Option<crate::observe::SecurityEvent>)> {
+        self.call(
+            op::PROVE_DEVICE,
+            |w| {
+                put_str(w, token)?;
+                w.bytes(challenge);
+                w.bytes32(signature)
+            },
+            wire::device::get_proof,
+        )
+    }
+
     /// The realm's roles: kept here until a commit changes them.
     pub(crate) fn policy(&self) -> Result<Arc<Policy>> {
         if let Some(policy) = &*self.policy.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -752,6 +799,40 @@ impl RemoteStaged<'_> {
 
     pub(crate) fn remove_totp(&mut self, account: AccountId) -> Result<bool> {
         self.account_op(op::REMOVE_TOTP, account, get_bool)
+    }
+}
+
+#[cfg(feature = "device")]
+impl RemoteStaged<'_> {
+    pub(crate) fn bind_device(
+        &mut self,
+        account: AccountId,
+        key: &crate::auth::device::DeviceKey,
+    ) -> Result<crate::auth::device::DeviceId> {
+        self.tx(
+            op::BIND_DEVICE,
+            |w| {
+                wire::put_account(w, account);
+                wire::device::put_key(w, key)
+            },
+            |r| Ok(crate::auth::device::DeviceId(r.fixed()?)),
+        )
+    }
+
+    pub(crate) fn remove_device(
+        &mut self,
+        account: AccountId,
+        id: crate::auth::device::DeviceId,
+    ) -> Result<bool> {
+        self.tx(
+            op::REMOVE_DEVICE,
+            |w| {
+                wire::put_account(w, account);
+                w.bytes(&id.0);
+                Ok(())
+            },
+            get_bool,
+        )
     }
 }
 

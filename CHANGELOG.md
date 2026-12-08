@@ -6,6 +6,23 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-08
+
+Sessions can be bound to a key their device holds.
+
+### Added
+
+- Feature `device` (off by default; needs Rust 1.87, through crypt-io's pure-Rust P-256 and Ed25519; the rest of nex-db stays on 1.85): `DeviceKey::p256` (65-byte uncompressed SEC1, as WebCrypto exports it) and `DeviceKey::ed25519`; `Auth::bind_device(account, &DeviceKey) -> DeviceId` (also in a transaction, at most 32 per account, stored sealed), `devices(account)`, and `remove_device(account, id)`, which ends the sessions bound to that device in the same commit.
+- `SessionSpec::device(id)` and `.prove_every(duration)` (1 minute to 24 hours, default 10 minutes); `Session::device()`. A bound session validates only while a proof of its device's key holds in this process: `device_challenge(token)` gives 32 bytes, the device signs them, and `prove_device(token, challenge, signature)` accepts each challenge once per session, within five minutes, never after a newer one, and only in the process that made it.
+- `Validation::ProofNeeded`, for a bound session with no fresh proof: like every outcome but `Valid`, the caller is a guest.
+- `SecurityEvent::DeviceProofFailed`, raised through the observers (in the application's process under split auth) when a proof is refused. This version's defence idea: a token used without its device.
+
+### Changed
+
+- The session checkpoint is format 3 while a live session is bound (each live session then carries its binding); otherwise it stays format 2. Bound sessions are issued with a log operation of their own; unbound ones are written as before.
+- CI builds every feature but `device` on Rust 1.85.
+- The first `bind_device` is a one-way step: 0.9.24 refuses a database that has bound a device. A database that binds none stays readable by 0.9.24.
+
 ## [0.9.24] - 2026-12-08
 
 Previews resolve drafts at their own paths.
@@ -659,7 +676,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.24...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.25...HEAD
+[0.9.25]: https://github.com/jamesgober/nex-db/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/jamesgober/nex-db/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/jamesgober/nex-db/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/jamesgober/nex-db/compare/v0.9.21...v0.9.22

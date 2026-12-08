@@ -1253,6 +1253,98 @@ fn test_compact_reaches_the_auth_process() {
     ));
 }
 
+/// Device-bound sessions across the channel: binding, issuing, a proof,
+/// rotation, and removal; a failed proof raises its event in the
+/// application, whose observer sees it.
+#[cfg(feature = "device")]
+fn test_device_bound_sessions_while_split() {
+    use nex_db::{DeviceAlgorithm, DeviceKey, SecurityEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    struct Count(Arc<AtomicU32>);
+    impl nex_db::Observer for Count {
+        fn on_security_event(&self, event: &SecurityEvent) {
+            if *event == SecurityEvent::DeviceProofFailed {
+                let _ = self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let t = TempDir::new("device");
+    let dir = t.at("db");
+    let failed = Arc::new(AtomicU32::new(0));
+    let signer = crypt_io::sign::Ed25519SigningKey::from_seed(&[9; 32]).unwrap();
+    let db = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .observer(Count(Arc::clone(&failed)))
+        .open()
+        .unwrap();
+    let ann = sign_up(&db, "ann@example.com");
+    let device = db
+        .auth()
+        .bind_device(ann, &DeviceKey::ed25519(&signer.public_key()).unwrap())
+        .unwrap();
+    let devices = db.auth().devices(ann).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id(), device);
+    assert_eq!(devices[0].algorithm(), DeviceAlgorithm::Ed25519);
+    let spec = SessionSpec::web()
+        .device(device)
+        .prove_every(Duration::from_secs(120))
+        .unwrap();
+    let token = db.auth().issue_session(ann, spec).unwrap();
+    assert_eq!(db.auth().validate(&token).unwrap(), Validation::ProofNeeded);
+
+    // A wrong signature: refused, and the application sees the event.
+    let challenge = db.auth().device_challenge(&token).unwrap().unwrap();
+    assert_eq!(
+        db.auth()
+            .prove_device(&token, challenge.as_bytes(), &[0; 64])
+            .unwrap(),
+        Validation::ProofNeeded
+    );
+    assert_eq!(failed.load(Ordering::Relaxed), 1);
+
+    // The right one.
+    let signature = signer.sign(challenge.as_bytes());
+    assert!(matches!(
+        db.auth().prove_device(&token, challenge.as_bytes(), &signature).unwrap(),
+        Validation::Valid(s) if s.device() == Some(device) && s.account() == ann
+    ));
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(s) if s.device() == Some(device)
+    ));
+    // The same challenge again: refused.
+    assert_eq!(
+        db.auth()
+            .prove_device(&token, challenge.as_bytes(), &signature)
+            .unwrap(),
+        Validation::ProofNeeded
+    );
+    assert_eq!(failed.load(Ordering::Relaxed), 2);
+
+    // Rotation keeps the binding and the proof.
+    let rotated = db.auth().rotate(&token).unwrap();
+    assert!(matches!(
+        db.auth().validate(&rotated).unwrap(),
+        Validation::Valid(s) if s.device() == Some(device)
+    ));
+
+    // Removing the device ends the session.
+    assert!(db.auth().remove_device(ann, device).unwrap());
+    assert!(!db.auth().remove_device(ann, device).unwrap());
+    assert!(matches!(
+        db.auth().validate(&rotated).unwrap(),
+        Validation::Revoked {
+            reason: RevokeReason::Revoked
+        }
+    ));
+    assert!(db.auth().devices(ann).unwrap().is_empty());
+    assert!(db.auth().device_challenge(&rotated).unwrap().is_none());
+}
+
 const TESTS: &[Test] = &[
     (
         "sign_up_across_engines_reopens_in_either_mode",
@@ -1328,6 +1420,11 @@ const TESTS: &[Test] = &[
     (
         "compact_reaches_the_auth_process",
         test_compact_reaches_the_auth_process,
+    ),
+    #[cfg(feature = "device")]
+    (
+        "device_bound_sessions_while_split",
+        test_device_bound_sessions_while_split,
     ),
 ];
 

@@ -341,7 +341,10 @@ pub(crate) fn put_spec(w: &mut Writer<'_>, spec: &SessionSpec) -> Result<()> {
     put_opt_duration(w, idle);
     put_opt_duration(w, recheck);
     w.u32(per_account);
-    w.bytes16(spec.payload_bytes())
+    w.bytes16(spec.payload_bytes())?;
+    #[cfg(feature = "device")]
+    put_bound(w, spec.bound());
+    Ok(())
 }
 
 pub(crate) fn get_spec(r: &mut Reader<'_>) -> Result<SessionSpec> {
@@ -349,7 +352,35 @@ pub(crate) fn get_spec(r: &mut Reader<'_>) -> Result<SessionSpec> {
     let idle = get_opt_duration(r)?;
     let recheck = get_opt_duration(r)?;
     let per_account = r.u32()?;
-    SessionSpec::from_parts(ttl, idle, recheck, per_account, r.bytes16()?)
+    let spec = SessionSpec::from_parts(ttl, idle, recheck, per_account, r.bytes16()?)?;
+    #[cfg(feature = "device")]
+    let spec = spec.with_bound(get_bound(r)?)?;
+    Ok(spec)
+}
+
+/// A session's binding: `0`, or `1`, device [16], every_ms u64.
+#[cfg(feature = "device")]
+fn put_bound(w: &mut Writer<'_>, bound: Option<super::super::types::Bound>) {
+    match bound {
+        Some(bound) => {
+            w.u8(1);
+            w.bytes(&bound.device);
+            w.u64(bound.every_ms);
+        }
+        None => w.u8(0),
+    }
+}
+
+#[cfg(feature = "device")]
+fn get_bound(r: &mut Reader<'_>) -> Result<Option<super::super::types::Bound>> {
+    Ok(match r.u8()? {
+        0 => None,
+        1 => Some(super::super::types::Bound {
+            device: r.fixed()?,
+            every_ms: r.u64()?,
+        }),
+        _ => return Err(Error::corrupt(REPLY, 0)),
+    })
 }
 
 pub(crate) fn put_purpose(w: &mut Writer<'_>, purpose: Purpose) {
@@ -442,7 +473,12 @@ pub(crate) fn put_session(w: &mut Writer<'_>, s: &Session) -> Result<()> {
     w.u32(s.epoch);
     w.u64(s.idle_ms);
     w.u64(s.recheck_ms);
-    w.bytes16(s.payload.as_bytes())
+    w.bytes16(s.payload.as_bytes())?;
+    // A bound session is valid only with the feature; without it, none
+    // crosses.
+    #[cfg(feature = "device")]
+    put_bound(w, s.bound);
+    Ok(())
 }
 
 pub(crate) fn get_session(r: &mut Reader<'_>) -> Result<Session> {
@@ -456,6 +492,10 @@ pub(crate) fn get_session(r: &mut Reader<'_>) -> Result<Session> {
         recheck_ms: r.u64()?,
         payload: super::super::types::Payload::new(r.bytes16()?)
             .map_err(|_| Error::corrupt(REPLY, 0))?,
+        #[cfg(feature = "device")]
+        bound: get_bound(r)?,
+        #[cfg(not(feature = "device"))]
+        bound: None,
     })
 }
 
@@ -493,6 +533,7 @@ pub(crate) fn put_validation(w: &mut Writer<'_>, v: &Validation) -> Result<()> {
         }
         Validation::Unknown => w.u8(4),
         Validation::Malformed => w.u8(5),
+        Validation::ProofNeeded => w.u8(7),
     }
     Ok(())
 }
@@ -528,6 +569,7 @@ fn validation_of(code: u8, r: &mut Reader<'_>) -> Result<Validation> {
         },
         4 => Validation::Unknown,
         5 => Validation::Malformed,
+        7 => Validation::ProofNeeded,
         _ => return Err(Error::corrupt(REPLY, 0)),
     })
 }
@@ -834,6 +876,116 @@ pub(crate) mod totp {
     }
 }
 
+#[cfg(feature = "device")]
+pub(crate) mod device {
+    //! The device values.
+
+    use crypt_io::Zeroizing;
+
+    use super::{Error, Reader, Result, Validation, Writer, put_validation, validation_of};
+    use crate::{
+        auth::device::{DeviceAlgorithm, DeviceChallenge, DeviceId, DeviceInfo, DeviceKey},
+        observe::SecurityEvent,
+    };
+
+    pub(crate) fn put_key(w: &mut Writer<'_>, key: &DeviceKey) -> Result<()> {
+        w.u8(key.code());
+        w.bytes16(&key.bytes)
+    }
+
+    /// A key, checked as the constructors check it.
+    pub(crate) fn get_key(r: &mut Reader<'_>) -> Result<DeviceKey> {
+        let code = r.u8()?;
+        DeviceKey::from_parts(code, r.bytes16()?)
+    }
+
+    pub(crate) fn put_infos(w: &mut Writer<'_>, infos: &[DeviceInfo]) -> Result<()> {
+        w.u32(u32::try_from(infos.len()).map_err(|_| Error::invalid("devices", "too many"))?);
+        for info in infos {
+            w.bytes(&info.id.0);
+            w.u64(info.created_ms);
+            w.u8(match info.algorithm {
+                DeviceAlgorithm::P256 => 1,
+                DeviceAlgorithm::Ed25519 => 2,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_infos(r: &mut Reader<'_>) -> Result<Vec<DeviceInfo>> {
+        let n = r.u32()? as usize;
+        let mut out = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            out.push(DeviceInfo {
+                id: DeviceId(r.fixed()?),
+                created_ms: r.u64()?,
+                algorithm: match r.u8()? {
+                    1 => DeviceAlgorithm::P256,
+                    2 => DeviceAlgorithm::Ed25519,
+                    _ => return Err(Error::corrupt(super::REPLY, 0)),
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    /// A challenge reply: `0` none, `1` and the 32 bytes, `2` a decoy.
+    pub(crate) fn put_challenge(
+        w: &mut Writer<'_>,
+        challenge: Option<&DeviceChallenge>,
+        decoy: bool,
+    ) {
+        match challenge {
+            _ if decoy => w.u8(2),
+            Some(challenge) => {
+                w.u8(1);
+                w.bytes(&challenge.bytes[..]);
+            }
+            None => w.u8(0),
+        }
+    }
+
+    pub(crate) fn get_challenge(r: &mut Reader<'_>) -> Result<(Option<DeviceChallenge>, bool)> {
+        Ok(match r.u8()? {
+            0 => (None, false),
+            1 => {
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                bytes.copy_from_slice(r.take(32)?);
+                (Some(DeviceChallenge { bytes }), false)
+            }
+            2 => (None, true),
+            _ => return Err(Error::corrupt(super::REPLY, 0)),
+        })
+    }
+
+    /// A proof reply: the event to raise (`0` none, `1` a decoy, `2` a
+    /// failed proof), then the validation. The application raises the
+    /// event: the auth process has no observer.
+    pub(crate) fn put_proof(
+        w: &mut Writer<'_>,
+        validation: &Validation,
+        event: Option<SecurityEvent>,
+    ) -> Result<()> {
+        w.u8(match event {
+            None => 0,
+            Some(SecurityEvent::DecoyPresented) => 1,
+            Some(_) => 2,
+        });
+        put_validation(w, validation)
+    }
+
+    pub(crate) fn get_proof(r: &mut Reader<'_>) -> Result<(Validation, Option<SecurityEvent>)> {
+        let event = match r.u8()? {
+            0 => None,
+            1 => Some(SecurityEvent::DecoyPresented),
+            2 => Some(SecurityEvent::DeviceProofFailed),
+            _ => return Err(Error::corrupt(super::REPLY, 0)),
+        };
+        let code = r.u8()?;
+        Ok((validation_of(code, r)?, event))
+    }
+}
+
 #[cfg(feature = "passkey")]
 pub(crate) mod passkey {
     //! The passkey values.
@@ -1131,6 +1283,13 @@ pub(crate) fn fuzz(data: &[u8]) {
         let _ = passkey::get_passkey_infos(&mut reader());
         let _ = passkey::get_outcome(&mut reader());
     }
+    #[cfg(feature = "device")]
+    {
+        let _ = device::get_key(&mut reader());
+        let _ = device::get_infos(&mut reader());
+        let _ = device::get_challenge(&mut reader());
+        let _ = device::get_proof(&mut reader());
+    }
     let _ = get_codes(&mut reader());
     let _ = get_change(&mut reader());
     let _ = get_error(&mut reader());
@@ -1308,6 +1467,7 @@ mod tests {
             Validation::Expired,
             Validation::Unknown,
             Validation::Malformed,
+            Validation::ProofNeeded,
             Validation::Revoked {
                 reason: RevokeReason::Erased,
             },

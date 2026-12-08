@@ -17,6 +17,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }} / ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
+    # A hung test fails the job in minutes, not at GitHub's six hours; the
+    # slowest platform takes about 15 minutes.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +31,12 @@ jobs:
           - windows-latest
           - windows-11-arm
         rust: [stable, "1.85"]
+        # The "all features" steps: on 1.85, every feature but `device`.
+        include:
+          - rust: stable
+            all-features: --all-features
+          - rust: "1.85"
+            all-features: --features auth,content,split-auth,metrics,audit-export,totp,passkey,mfa
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -40,20 +49,24 @@ jobs:
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets ${{ matrix.all-features }} -- -D warnings
       - name: Clippy (no default features)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Test (default features)
         run: cargo test
+        timeout-minutes: 20
       - name: Test (all features)
-        run: cargo test --all-features
+        run: cargo test ${{ matrix.all-features }}
+        timeout-minutes: 20
       - name: Test (no default features)
         run: cargo test --no-default-features
+        timeout-minutes: 20
       # TOTP without passkeys: pure Rust, no AWS-LC.
       - name: Clippy (TOTP only)
         run: cargo clippy --all-targets --no-default-features --features split-auth,totp,content -- -D warnings
       - name: Test (TOTP only)
         run: cargo test --no-default-features --features split-auth,totp,content
+        timeout-minutes: 20
       - name: Build examples
         run: cargo build --examples
       # Sign up, sign in, validate; the second run stops without closing the
@@ -72,7 +85,7 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: Doc (all features)
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --no-deps ${{ matrix.all-features }}
         env:
           RUSTDOCFLAGS: "-D warnings"
 
@@ -81,6 +94,7 @@ jobs:
   musl:
     name: musl (TOTP, no C compiler / ${{ matrix.rust }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +136,7 @@ jobs:
   crash:
     name: Crash points (${{ matrix.os }} / ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -147,6 +162,7 @@ jobs:
   loom:
     name: Loom models
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

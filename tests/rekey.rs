@@ -2,11 +2,13 @@
 //! database serves calls.
 
 use std::{
+    io::Write,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use nex_db::{
@@ -178,11 +180,55 @@ fn test_rekeys_follow_one_another() {
     assert!(sign_in(&db, "bo@example.com").is_some());
 }
 
+/// Aborts the test binary when it is not dropped within `limit`, after
+/// writing what `phase` last said straight to stderr (libtest captures
+/// only the print macros): a stuck test then fails in minutes and says
+/// where it stopped, in place of holding a CI job until its own timeout.
+struct Watchdog {
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watchdog {
+    fn new(name: &'static str, limit: Duration, phase: Arc<Mutex<String>>) -> Self {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = Arc::clone(&done);
+        let _ = std::thread::spawn(move || {
+            let started = Instant::now();
+            while started.elapsed() < limit {
+                if watching.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let at = phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let _ = writeln!(
+                std::io::stderr(),
+                "{name}: no progress for {limit:?}; last phase: {at}"
+            );
+            std::process::abort();
+        });
+        Watchdog { done }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn test_a_rekey_under_steady_writes_finishes_at_its_checkpoint() {
     // Sessions change nothing in the account store: a commit staged under
     // the previous keys and applied after the switch must still let the
     // previous keys go at the checkpoint the call ends with.
+    let phase = Arc::new(Mutex::new(String::from("opening")));
+    let note = |text: String| *phase.lock().unwrap() = text;
+    let _watchdog = Watchdog::new(
+        "test_a_rekey_under_steady_writes_finishes_at_its_checkpoint",
+        Duration::from_secs(120),
+        Arc::clone(&phase),
+    );
     let t = TempDir::new("writes");
     let db = Arc::new(
         Database::builder(t.at("db"))
@@ -193,29 +239,52 @@ fn test_a_rekey_under_steady_writes_finishes_at_its_checkpoint() {
     let account = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let issued = Arc::new(AtomicUsize::new(0));
+    // The writer returns its first error in place of panicking, so a
+    // failure is reported, and the loop below stops waiting for it.
     let writer = {
         let (db, stop, issued) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&issued));
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> Result<usize, String> {
             while !stop.load(Ordering::Relaxed) {
+                let n = issued.load(Ordering::Relaxed);
                 let token = db
                     .auth()
                     .issue_session(account, SessionSpec::web())
-                    .unwrap();
-                assert!(db.auth().revoke(token.as_str()).unwrap());
+                    .map_err(|e| format!("issue {n}: {e}"))?;
+                if !db
+                    .auth()
+                    .revoke(token.as_str())
+                    .map_err(|e| format!("revoke {n}: {e}"))?
+                {
+                    return Err(format!("revoke {n}: the session was not live"));
+                }
                 let _ = issued.fetch_add(1, Ordering::Relaxed);
             }
+            Ok(issued.load(Ordering::Relaxed))
         })
     };
     for (n, key) in ["b", "c", "d"].into_iter().enumerate() {
         let before = issued.load(Ordering::Relaxed);
-        while issued.load(Ordering::Relaxed) < before + 3 {
+        note(format!("re-key {n}: waiting for writes past {before}"));
+        while issued.load(Ordering::Relaxed) < before + 3 && !writer.is_finished() {
             std::thread::yield_now();
         }
+        if writer.is_finished() {
+            break;
+        }
+        note(format!(
+            "re-key {n}: in rekey, writes at {}",
+            issued.load(Ordering::Relaxed)
+        ));
         db.rekey(t.key(key)).unwrap();
         assert_eq!(generation(&db), Some((n as u32 + 1, false)));
     }
+    note(format!(
+        "stopping the writer, writes at {}",
+        issued.load(Ordering::Relaxed)
+    ));
     stop.store(true, Ordering::Relaxed);
-    writer.join().unwrap();
+    let writes = writer.join().unwrap().unwrap();
+    assert!(writes >= 9);
 }
 
 #[test]

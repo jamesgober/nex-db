@@ -6,6 +6,19 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.24] - 2026-12-08
+
+Previews resolve drafts at their own paths.
+
+### Added
+
+- `Content::resolve_draft(site, path) -> Result<Option<RouteEntry>>`: the route a preview serves, as if every entity being written, waiting for review, or published were published from its working drafts. A page stays its entity's while one of the entity's drafts keeps the path; a draft takes the place of a redirect, a gone marker, or a canary, as its publish would; a page whose entity's drafts all moved away answers a 301 redirect to the entity; when the drafts of several entities set the path, the entity created first answers. Archived and trashed entities are left out. `resolve` is unchanged and never answers a draft.
+- Draft route rows in each content store (`D`, keyed digests of the site and path, then the entity), written in the same batch as the head, so they hold no memory. A store without them (0.9.23 and earlier, or one such a build wrote to) builds them from the heads at its next open (`\0meta/drafts`).
+
+### Changed
+
+- A head write whose draft paths change deletes and puts their rows in its batch: one keyed BLAKE3 digest per draft path of the old and the new head.
+
 ## [0.9.23] - 2026-12-08
 
 A database says when a compaction is due after a conversion.
@@ -646,7 +659,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.23...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.24...HEAD
+[0.9.24]: https://github.com/jamesgober/nex-db/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/jamesgober/nex-db/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/jamesgober/nex-db/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/jamesgober/nex-db/compare/v0.9.20...v0.9.21

@@ -649,6 +649,15 @@ fn test_compact_due_from_0_9_17_until_compact() {
     let db = Database::open(&path).unwrap();
     let due = db.compact_due();
     assert!(due.sealed() && due.keyed() && due.any(), "{due:?}");
+    // Its draft routes are built at that open: a published page's draft is
+    // at its path.
+    let route = db
+        .content()
+        .resolve_draft(nex_db::DEFAULT_SITE, "/p-5")
+        .unwrap()
+        .unwrap();
+    let public = db.content().resolve(nex_db::DEFAULT_SITE, "/p-5").unwrap();
+    assert_eq!(Some(route.entity()), public.map(|r| r.entity()));
     // A crash right after the open: what the files hold says the same.
     crash_copy(&path, &dir.at("crashed"));
     let crashed = Database::open(dir.at("crashed")).unwrap();

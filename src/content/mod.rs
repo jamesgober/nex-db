@@ -11,6 +11,7 @@
 //! `apply` stores them as they are, so a replay writes the same bytes.
 
 mod cache;
+mod drafts;
 pub(crate) mod entity;
 pub(crate) mod keyed;
 #[cfg(all(test, nex_latency))]
@@ -134,6 +135,12 @@ const META_LISTS: &[u8] = b"\0meta/lists";
 /// every head. A store from before them, or one a build without them wrote
 /// to, has another value or none, and its rows are built again at open.
 const META_INDEXES: &[u8] = b"\0meta/indexes";
+
+/// Key of the sequence number the draft route rows were last written at:
+/// equal to [`META_APPLIED`] when they follow every head. A store from
+/// before them (0.9.23 and earlier), or one such a build wrote to, has
+/// another value or none, and its rows are built again at open.
+const META_DRAFTS: &[u8] = b"\0meta/drafts";
 
 /// Heads read at a time when a store opens, and listing rows written at a
 /// time when they are built.
@@ -588,6 +595,12 @@ impl ContentEngine {
             drop_rows(&store, &types::unique_prefix(collection, false))?;
             drop_rows(&store, &types::unique_prefix(collection, true))?;
         }
+        // The same for the draft route rows.
+        let redraft = convert || read_mark(&store, META_DRAFTS)? != Some(applied);
+        if redraft {
+            drop_rows(&store, &drafts::prefix(collection, false))?;
+            drop_rows(&store, &drafts::prefix(collection, true))?;
+        }
         let mut rows = Batch::new();
         let mut pending = 0;
         // Entities stored by 0.1 to 0.3 have no route records, and they and
@@ -631,7 +644,10 @@ impl ContentEngine {
                         }
                     }
                 }
-                if rebuild || reindex {
+                if redraft {
+                    let _ = drafts::put(&mut rows, store.index(), collection, &head);
+                }
+                if rebuild || reindex || redraft {
                     pending += 1;
                     if pending == OPEN_PAGE {
                         store.write(std::mem::take(&mut rows))?;
@@ -674,10 +690,13 @@ impl ContentEngine {
         if reindex {
             rows.put(META_INDEXES, applied.to_le_bytes());
         }
+        if redraft {
+            rows.put(META_DRAFTS, applied.to_le_bytes());
+        }
         if convert {
             rows.put(META_KEYED, [1]);
         }
-        if rebuild || reindex {
+        if rebuild || reindex || redraft {
             store.write(rows)?;
         }
         schedules.refresh(&store, collection)?;
@@ -782,8 +801,7 @@ impl ContentEngine {
     }
 
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
-    /// The space's keys, when this process holds them: `None` with split
-    /// auth, where the space is stored in plaintext.
+    /// The space's keys: `None` only for a store opened without them.
     pub(crate) fn space_keys(&self) -> Option<Arc<seal::SpaceKeys>> {
         self.store.keys()
     }
@@ -984,6 +1002,52 @@ impl ContentEngine {
         Ok(found.map(|(entry, _)| entry))
     }
 
+    /// The route a preview serves at `path` on `site` as a snapshot at `at`
+    /// sees it: the site as if every entity being written, waiting for
+    /// review, or published were published from its drafts. A page stays
+    /// its entity's while one of the entity's drafts keeps the path; a
+    /// draft takes the place of any other route (a redirect, a gone marker,
+    /// a canary), as its publish would; a page whose entity's drafts all
+    /// left the path redirects to the entity with 301. When the drafts of
+    /// several entities set the path, the entity created first answers.
+    fn preview_route(&self, site: &str, path: &str, at: Seq) -> Result<Option<RouteEntry>> {
+        let route = self.route_at(site, path, at)?;
+        let mut moved = None;
+        if let Some(
+            route @ RouteEntry {
+                entity,
+                kind: RouteKind::Page,
+                canary: false,
+                ..
+            },
+        ) = route
+        {
+            if let Some(head) = self.head_at(entity, at)? {
+                if let Some(entry) = draft_page(&head, site, path, Some(route.locale)) {
+                    return Ok(Some(entry));
+                }
+                if drafts::previewed(head.status) {
+                    moved = Some(RouteEntry {
+                        kind: RouteKind::Redirect {
+                            to: entity,
+                            status: MOVED,
+                        },
+                        ..route
+                    });
+                }
+            }
+        }
+        for rid in drafts::at(&self.store, self.collection, site, path)? {
+            if let Some(entry) = self
+                .head_at(rid, at)?
+                .and_then(|head| draft_page(&head, site, path, None))
+            {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(moved.or(route))
+    }
+
     /// The space's default locale, without copying the settings.
     fn default_locale(&self) -> Locale {
         self.space
@@ -1059,7 +1123,7 @@ impl ContentEngine {
     /// to 0.3.
     /// Write into `batch` the rows derived from the head at `key` changing
     /// to `new` (`None`: deleted; with whether its bodies are its drafts):
-    /// listing, page tree, and schedule rows; and note in `derived` the
+    /// listing, page tree, schedule, and draft route rows; and note in `derived` the
     /// unique values it releases and claims. `prior` is what the versions
     /// held before the write; without it (a replay of a commit recorded
     /// already) the store's head is the one replaced. Returns whether the
@@ -1088,6 +1152,13 @@ impl ContentEngine {
             head,
         )?;
         let _ = tree::change(batch, self.collection, old.as_ref(), head);
+        drafts::change(
+            batch,
+            self.store.index(),
+            self.collection,
+            old.as_ref(),
+            head,
+        );
         derived.schedules |= schedule::change(batch, self.collection, old.as_ref(), head);
         self.unique_change(derived, old.as_ref().map(|h| (h, legacy)), new)?;
         Ok(created)
@@ -1429,6 +1500,22 @@ fn served(observers: &crate::observe::Observers, route: Option<RouteEntry>) -> O
     }
 }
 
+/// The page a preview serves at `path` on `site` for `head`: its draft in
+/// `locale` when that draft sets the path, else its first draft that does
+/// (its own locale first). `None` when no draft sets it, or the entity is
+/// archived or trashed.
+fn draft_page(head: &Head, site: &str, path: &str, locale: Option<Locale>) -> Option<RouteEntry> {
+    if !drafts::previewed(head.status) || head.site != site {
+        return None;
+    }
+    let sets = |v: &&entity::Variant| v.draft.path.as_deref() == Some(path);
+    let variant = locale
+        .and_then(|l| head.variant(l))
+        .filter(sets)
+        .or_else(|| head.variants.iter().find(sets))?;
+    Some(page(head, variant.locale, head.last_revision))
+}
+
 /// The page route of `head` in `locale` at `revision`.
 fn page(head: &Head, locale: Locale, revision: u32) -> RouteEntry {
     RouteEntry {
@@ -1711,6 +1798,7 @@ impl Engine for ContentEngine {
         }
         put_applied(&mut batch, self.store.index().is_some(), seq);
         batch.put(META_LISTS, seq.to_le_bytes());
+        batch.put(META_DRAFTS, seq.to_le_bytes());
         if !changes_types {
             batch.put(META_INDEXES, seq.to_le_bytes());
         }
@@ -1844,6 +1932,7 @@ impl Engine for ContentEngine {
             put_applied(&mut batch, self.store.index().is_some(), mark);
             // No head changes here: the rows still follow every head.
             batch.put(META_LISTS, mark.to_le_bytes());
+            batch.put(META_DRAFTS, mark.to_le_bytes());
             if self.indexes_follow.load(Ordering::Acquire) {
                 batch.put(META_INDEXES, mark.to_le_bytes());
             }
@@ -3565,6 +3654,56 @@ impl Content<'_> {
         Ok(served(self.db.observers(), route))
     }
 
+    /// The route at `path` on `site` for a preview: the site as it would
+    /// be if every entity being written, waiting for review, or published
+    /// were published from its working drafts. For editors, behind a check
+    /// the application makes (a preview token, a session); never for the
+    /// public, who use [`resolve`](Self::resolve), which never answers a
+    /// draft.
+    ///
+    /// A page stays its entity's while one of the entity's drafts keeps the
+    /// path. A draft takes the place of a redirect, a gone marker, or a
+    /// canary there, as its publish would, and a page whose entity's drafts
+    /// all moved away answers a 301 redirect to the entity. When the drafts
+    /// of several entities set the path, the entity created first answers.
+    /// Archived and trashed entities are left out. A draft page's
+    /// [`revision`](RouteEntry::revision) is the entity's newest; read the
+    /// draft itself with [`draft_in`](Self::draft_in) and the route's
+    /// [`locale`](RouteEntry::locale).
+    ///
+    /// ```
+    /// # #[cfg(feature = "content")]
+    /// # fn main() -> nex_db::Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-preview-doc-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// use nex_db::{Entity, RouteKind, DEFAULT_SITE};
+    /// let db = nex_db::open(&dir)?;
+    /// let rid = db.content().create(Entity::new("page").path("/soon"))?;
+    /// assert!(db.content().resolve(DEFAULT_SITE, "/soon")?.is_none());
+    /// let route = db.content().resolve_draft(DEFAULT_SITE, "/soon")?.unwrap();
+    /// assert_eq!((route.entity(), route.kind()), (rid, RouteKind::Page));
+    /// let draft = db.content().draft_in(rid, route.locale())?;
+    /// # let _ = draft;
+    /// # drop(db);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "content"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// Reads the last visible commit, as `resolve` does; the rows that say
+    /// which drafts set a path are read from the store, one range of up to
+    /// 16 keys, then each candidate's head.
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve`](Self::resolve), and when reading a head fails.
+    pub fn resolve_draft(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
+        let route = self.engine().preview_route(site, path, self.db.visible())?;
+        Ok(served(self.db.observers(), route))
+    }
+
     /// The first page of `listing`: published entities only, read from an
     /// index, never by scanning.
     ///
@@ -5101,6 +5240,54 @@ mod tests {
         db.encrypt_content().unwrap();
         db.compact().unwrap();
         assert_eq!(db.content().engine().compact_due(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Draft route rows a store lacks (one no version from 0.9.24 on has
+    /// written to) are built from the heads at open.
+    #[test]
+    fn test_draft_routes_missing_from_a_store_are_built_at_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-drafts-open-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (rid, collection) = {
+            let db = crate::Database::open(&dir).unwrap();
+            let rid = db.content().create(Entity::new("page").path("/d")).unwrap();
+            assert!(
+                db.content()
+                    .resolve_draft(crate::DEFAULT_SITE, "/d")
+                    .unwrap()
+                    .is_some()
+            );
+            (rid, db.content().engine().collection())
+        };
+        {
+            let store = Lsm::open(dir.join("content").join("store")).unwrap();
+            let mut batch = lsm_db::Batch::new();
+            let mut rows = 0;
+            for prefix in [
+                drafts::prefix(collection, true),
+                drafts::prefix(collection, false),
+            ] {
+                for (key, _) in store.scan_prefix(&prefix).unwrap() {
+                    batch.delete(key);
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, 1);
+            batch.delete(META_DRAFTS);
+            store.write(batch).unwrap();
+            store.flush().unwrap();
+        }
+        let db = crate::Database::open(&dir).unwrap();
+        let route = db
+            .content()
+            .resolve_draft(crate::DEFAULT_SITE, "/d")
+            .unwrap();
+        assert_eq!(route.map(|r| r.entity()), Some(rid));
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1244,13 +1244,13 @@ redirects again is shortened, so a chain is never followed.
 | `add_redirect(site, from, to: EntityId, status) -> Result<()>` (tx), `remove_route(site, path) -> Result<bool>` (tx) | P1 | 0.5; a redirect to an entity, never over a page; it stays when its target is deleted; `remove_route` takes away a redirect, gone marker, or canary, not a page. Redirects to other sites are the application's |
 | `add_canary(site, path) -> Result<()>` (tx) | defence | 0.6; a path nothing is served at: `resolve` answers `None` for it, as for any unknown path, and raises `SecurityEvent::CanaryRequested`; never over a page; a page published there later takes it over |
 | `routes(id) -> Result<Vec<(String, String)>>` | P2 | planned; every path of an entity |
-| `resolve_draft(site, path) -> Result<Option<RouteEntry>>` | P2 | planned; drafts at their real paths, for previews |
+| `resolve_draft(site, path) -> Result<Option<RouteEntry>>` | P2 | 0.9.24; the route a preview serves, as if every entity being written, waiting for review, or published were published from its drafts: a page stays its entity's while a draft of it keeps the path, a draft takes the place of a redirect, gone marker, or canary, a page whose entity's drafts moved away redirects with 301, and among drafts of several entities at one path the entity created first answers; archived and trashed entities are left out; a draft page's `revision()` is the entity's newest. For editors only: `resolve` never answers a draft |
 
 Only published entities are routed. `RouteEntry::visibility()` tells the
 application when it must check the session before serving a page. For a
 preview link, the application redeems a single-use token
 (`db.auth().redeem(token, Purpose::Preview)`) and then reads the draft
-(`draft(id)`, or `resolve_draft` once it is built);
+(`resolve_draft`, then `draft_in(id, locale)`);
 the content engine never checks auth data itself.
 
 ### Page tree and authors (0.4)

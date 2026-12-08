@@ -242,6 +242,7 @@ keys sort together), then a one-byte tag.
 | `collection, 'K', key id [16]` | the key's digest [32] |
 | `collection, 'r', account [16]` | the account's unused recovery codes (0.4), sealed: `format u8 (1)`, `count u8`, `digest [32]` each |
 | `collection, 'w', credential digest [32]` | a passkey (0.5), sealed: `format u8 (1)`, `account [16]`, `sign count u32`, `created ms u64`, `last used ms u64`, then the COSE public key; the digest is keyed BLAKE3 (label `nex-db 2026 auth passkey credential digest`) of the credential id |
+| `collection, 'd', account [16], device [16]` | a device key (0.9.25), sealed as an account record is: `format u8 (1)`, `algorithm u8` (1 P-256, 2 Ed25519), `key length u8`, the key (65 uncompressed SEC1 bytes, or 32), `created ms u64` |
 | `collection, 'W', account [16], credential digest [32]` | empty: the account's passkeys, read by a prefix scan |
 | `collection, 't', account [16]` | the account's TOTP record (0.5), sealed: `format u8 (1)`, `confirmed u8`, `last step u64` (the step of the last code accepted), `secret [20]` |
 | `collection, 'p'` | the realm's roles (0.4), plain: `format u8 (1)`, `role count u16`, then per role `name str16`, `permission count u16`, `permission str16` each, `inherited count u16`, `role id u32` each. A role's id is its position |
@@ -328,7 +329,7 @@ whole, with the sequence number they hold through; at open they are loaded
 and the log after that number is replayed.
 
 ```text
-format u16                1
+format u16                2; 3 (0.9.25) when a live session is bound
 through u64               the checkpoint holds every commit up to this one
 sealed bytes32            as a sealed account record (marker, key id, nonce,
                           ciphertext, tag) under the file key, with
@@ -346,12 +347,19 @@ slot count u32
 slot count times:         token digest [32], kind u8, then by kind:
     1 live session        account [16], created ms u64, expires ms u64, epoch u32,
                           idle ms u64, recheck ms u64, payload bytes16,
-                          last used ms u64
+                          last used ms u64, then in format 3: bound u8,
+                          and when 1, device [16], proof interval ms u64
     2 revoked             kept until ms u64, reason u8 (1 revoked, 2 rotated,
                           3 signed out everywhere, 4 erased,
                           5 displaced (0.9.16))
     3 decoy (0.7)         nothing more
 ```
+
+Format 2 adds the lock-outs after the slots (`count u32`, then `account [16]`,
+`until ms u64` each); format 1 (0.1 to 0.7) has none. Format 3 is written only
+while a live session is bound to a device, so a database that binds none
+keeps format 2, which 0.9.24 reads. A proof of a device key is never saved:
+after a restart every bound session needs a new one.
 
 Each checkpoint first drops sessions that have expired and tombstones whose
 session would have expired (a tombstone of a session whose expiry is unknown

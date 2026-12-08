@@ -537,6 +537,23 @@ impl<'h> State<'h> {
             op::PASSKEYS => {
                 wire::passkey::put_passkey_infos(w, &engine.passkey_list(wire::get_account(r)?)?)?;
             }
+            #[cfg(feature = "device")]
+            op::DEVICES => {
+                wire::device::put_infos(w, &engine.device_list(wire::get_account(r)?)?)?;
+            }
+            #[cfg(feature = "device")]
+            op::DEVICE_CHALLENGE => {
+                let (challenge, decoy) = engine.device_challenge(get_str(r)?)?;
+                wire::device::put_challenge(w, challenge.as_ref(), decoy);
+            }
+            #[cfg(feature = "device")]
+            op::PROVE_DEVICE => {
+                let token = get_str(r)?;
+                let challenge = r.fixed::<32>()?;
+                let signature = r.bytes32()?;
+                let (validation, event) = engine.prove_device(token, &challenge, signature)?;
+                wire::device::put_proof(w, &validation, event)?;
+            }
             op::POLICY => {
                 let policy: Arc<Policy> = engine.policy();
                 w.bytes32(&policy.encode()?)?;
@@ -795,6 +812,17 @@ impl<'h> State<'h> {
             }
             op::REVOKE => wire::put_bool(w, tx.revoke(get_str(r)?)?),
             op::RETIRE_DECOY => wire::put_bool(w, tx.retire_decoy(get_str(r)?)?),
+            #[cfg(feature = "device")]
+            op::BIND_DEVICE => {
+                let account = wire::get_account(r)?;
+                let key = wire::device::get_key(r)?;
+                w.bytes(&tx.bind_device(account, &key)?.0);
+            }
+            #[cfg(feature = "device")]
+            op::REMOVE_DEVICE => {
+                let account = wire::get_account(r)?;
+                wire::put_bool(w, tx.remove_device(account, r.fixed()?)?);
+            }
             #[cfg(any(feature = "totp", feature = "passkey"))]
             _ => return mfa_op(op, r, tx, w),
             #[cfg(not(any(feature = "totp", feature = "passkey")))]

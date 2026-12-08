@@ -16,10 +16,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{
+        Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use super::types::{MAX_PAYLOAD, Payload, RevokeReason, Session, SessionId};
+use super::types::{Bound, MAX_PAYLOAD, Payload, RevokeReason, Session, SessionId};
 use crate::{
     ids::AccountId,
     table::{At, Refused, Table},
@@ -41,6 +44,16 @@ const _: () = assert!(INLINE + EXT * 8 == MAX_PAYLOAD);
 const KIND_LIVE: u64 = 1;
 const KIND_REVOKED: u64 = 2;
 const KIND_DECOY: u64 = 3;
+/// Set in a live session's meta word when the session is bound to a
+/// device; its binding is in the table's side map. Bits 8 to 15 hold a
+/// tombstone's reason, and are free in a live slot.
+const FLAG_BOUND: u64 = 1 << 8;
+/// What a bound session reads as when its binding is missing: a device no
+/// record has, and no proof. Never valid.
+const NO_BINDING: Bound = Bound {
+    device: [0; 16],
+    every_ms: 0,
+};
 
 /// How long a tombstone of a session whose expiry is unknown is kept.
 const TOMBSTONE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -132,6 +145,9 @@ fn encode_live(session: &Session) -> (Words, Option<ExtWords>) {
     words[4] = session.idle_ms;
     words[5] = session.recheck_ms;
     words[6] = KIND_LIVE | ((payload.len() as u64) << 16) | (u64::from(session.epoch) << 32);
+    if session.bound.is_some() {
+        words[6] |= FLAG_BOUND;
+    }
     words[7] = word(&session.id.0[..8]);
     words[8] = word(&session.id.0[8..]);
     let mut bytes = [0; MAX_PAYLOAD];
@@ -193,6 +209,8 @@ fn decode(words: &Words, ext: Option<&ExtWords>) -> Option<Slot> {
                 idle_ms: words[4],
                 recheck_ms: words[5],
                 payload: Payload::from_array(len, bytes)?,
+                // The binding itself is in the side map: see `fill`.
+                bound: (words[6] & FLAG_BOUND != 0).then_some(NO_BINDING),
             }))
         }
         KIND_REVOKED => reason_of((words[6] >> 8) & 0xFF).map(Slot::Revoked),
@@ -234,11 +252,26 @@ impl Writer {
     }
 }
 
+/// A bound session's binding, and the state of its proofs. The proof state
+/// is held in this process only: never logged, never checkpointed, so
+/// after a restart every bound session needs a new proof.
+#[derive(Debug)]
+struct Binding {
+    bound: Bound,
+    /// Until when the last proof holds, in ms; 0 for never proven.
+    proven_until: AtomicU64,
+    /// When the challenge of the last proof accepted was made, in ms.
+    last_challenge: AtomicU64,
+}
+
 /// Sessions by token digest.
 #[derive(Debug)]
 pub(crate) struct SessionTable {
     table: Table<WORDS, EXT>,
     writer: Mutex<Writer>,
+    /// The bindings of bound sessions, by token digest: one entry for each
+    /// live slot with [`FLAG_BOUND`]. Written under the writer's lock.
+    bindings: RwLock<HashMap<[u8; 32], Binding>>,
 }
 
 impl SessionTable {
@@ -250,6 +283,7 @@ impl SessionTable {
                 wheel: Wheel::new(TICK_MS, now_ms),
                 accounts: HashMap::new(),
             }),
+            bindings: RwLock::new(HashMap::new()),
         }
     }
 
@@ -257,12 +291,102 @@ impl SessionTable {
         self.writer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn bindings(&self) -> std::sync::RwLockReadGuard<'_, HashMap<[u8; 32], Binding>> {
+        self.bindings.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drop the binding of `digest`, when the slot `words` was a bound
+    /// session's. Called under the writer's lock.
+    fn unbind(&self, digest: &[u8; 32], words: &Words) {
+        if kind(words) == KIND_LIVE && words[6] & FLAG_BOUND != 0 {
+            let _ = self
+                .bindings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(digest);
+        }
+    }
+
+    /// `slot` with a bound session's binding read from the side map. A
+    /// bound session whose binding is missing keeps [`NO_BINDING`].
+    fn fill(&self, digest: &[u8; 32], mut slot: Slot) -> Slot {
+        if let Slot::Live(session) = &mut slot {
+            if session.bound.is_some() {
+                session.bound = Some(
+                    self.bindings()
+                        .get(digest)
+                        .map_or(NO_BINDING, |binding| binding.bound),
+                );
+            }
+        }
+        slot
+    }
+
     /// The slot for `digest`, when a live session was last used, and where
-    /// it is. Takes no lock and allocates nothing.
+    /// it is. Takes no lock and allocates nothing; a bound session reads
+    /// its binding under the side map's read lock.
     pub(crate) fn get_seen(&self, digest: &[u8; 32]) -> Option<(Slot, u64, Place)> {
         let found = self.table.get(digest)?;
         let slot = decode(&found.words, found.ext.as_ref())?;
-        Some((slot, found.aux, Place(found.at)))
+        Some((self.fill(digest, slot), found.aux, Place(found.at)))
+    }
+
+    /// True when the bound session `digest` has a proof that holds at
+    /// `now_ms`.
+    pub(crate) fn proven(&self, digest: &[u8; 32], now_ms: u64) -> bool {
+        self.bindings()
+            .get(digest)
+            .is_some_and(|binding| now_ms < binding.proven_until.load(Ordering::Acquire))
+    }
+
+    /// The proof state of the bound session `digest`: until when its last
+    /// proof holds, and when the challenge of the last proof accepted was
+    /// made.
+    pub(crate) fn proof_of(&self, digest: &[u8; 32]) -> Option<(u64, u64)> {
+        self.bindings().get(digest).map(|binding| {
+            (
+                binding.proven_until.load(Ordering::Acquire),
+                binding.last_challenge.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    /// Give the bound session `digest` the proof state `state` (see
+    /// [`proof_of`](Self::proof_of)): a rotated session's, for the session
+    /// that replaces it. A state never goes back.
+    pub(crate) fn carry_proof(&self, digest: &[u8; 32], state: (u64, u64)) {
+        if let Some(binding) = self.bindings().get(digest) {
+            let _ = binding.proven_until.fetch_max(state.0, Ordering::AcqRel);
+            let _ = binding.last_challenge.fetch_max(state.1, Ordering::AcqRel);
+        }
+    }
+
+    /// Accept a proof of the bound session `digest` whose challenge was
+    /// made at `issued_ms`, holding until `until_ms`. False when the
+    /// session has no binding, or a proof whose challenge was made at
+    /// `issued_ms` or later was accepted already: a challenge works once,
+    /// and never after a newer one.
+    #[cfg(feature = "device")]
+    pub(crate) fn accept_proof(&self, digest: &[u8; 32], issued_ms: u64, until_ms: u64) -> bool {
+        let bindings = self.bindings();
+        let Some(binding) = bindings.get(digest) else {
+            return false;
+        };
+        if binding
+            .last_challenge
+            .fetch_max(issued_ms, Ordering::AcqRel)
+            >= issued_ms
+        {
+            return false;
+        }
+        let _ = binding.proven_until.fetch_max(until_ms, Ordering::AcqRel);
+        true
+    }
+
+    /// How many bindings the side map holds.
+    #[cfg(test)]
+    pub(crate) fn bindings_len(&self) -> usize {
+        self.bindings().len()
     }
 
     /// The slot for `digest`. Takes no lock and allocates nothing.
@@ -307,6 +431,20 @@ impl SessionTable {
                 let _ = w.wheel.insert(deadline(&words, seen), at.to_u64());
                 if live {
                     w.index(session.account, at);
+                    if let Some(bound) = session.bound {
+                        let _ = self
+                            .bindings
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(
+                                digest,
+                                Binding {
+                                    bound,
+                                    proven_until: AtomicU64::new(0),
+                                    last_challenge: AtomicU64::new(0),
+                                },
+                            );
+                    }
                 }
                 Ok(())
             }
@@ -366,6 +504,7 @@ impl SessionTable {
                 let account = account_of(&found.words);
                 if kind(&found.words) == KIND_LIVE {
                     w.unindex(account, found.at);
+                    self.unbind(&digest, &found.words);
                 }
                 // The wheel's timer for the slot is no later than the
                 // session's expiry; it is set again when it fires.
@@ -387,13 +526,14 @@ impl SessionTable {
         let mut kept = Vec::new();
         for place in places {
             let at = At::from_u64(place);
-            let Some((_, found)) = self.table.read_at(at) else {
+            let Some((digest, found)) = self.table.read_at(at) else {
                 continue;
             };
             match decode(&found.words, found.ext.as_ref()) {
                 Some(Slot::Live(session)) if session.epoch < epoch => {
                     let words = encode_revoked(account, ended_by(epoch), session.expires_ms);
                     let _ = self.table.update(at, &words, None);
+                    self.unbind(&digest, &found.words);
                 }
                 Some(Slot::Live(_)) => kept.push(place),
                 _ => {}
@@ -415,7 +555,7 @@ impl SessionTable {
         let mut reclaimed = 0;
         for place in due {
             let at = At::from_u64(place);
-            let Some((_, found)) = self.table.read_at(at) else {
+            let Some((digest, found)) = self.table.read_at(at) else {
                 continue;
             };
             let when = deadline(&found.words, found.aux);
@@ -426,6 +566,7 @@ impl SessionTable {
                 if self.table.remove(at) {
                     reclaimed += 1;
                 }
+                self.unbind(&digest, &found.words);
             } else {
                 // Used since the timer was set, or a tombstone now: later.
                 let _ = w.wheel.insert(when, place);
@@ -471,6 +612,7 @@ impl SessionTable {
             if kind(&found.words) == KIND_LIVE {
                 w.unindex(account_of(&found.words), found.at);
                 let _ = self.table.remove(found.at);
+                self.unbind(&digest, &found.words);
             }
         }
     }
@@ -500,7 +642,7 @@ impl SessionTable {
                 if deadline(&found.words, found.aux) <= now_ms {
                     return None;
                 }
-                match decode(&found.words, found.ext.as_ref())? {
+                match self.fill(&digest, decode(&found.words, found.ext.as_ref())?) {
                     Slot::Live(s)
                         if s.account == account
                             && s.epoch == epoch
@@ -527,6 +669,7 @@ impl SessionTable {
         let mut out = Vec::with_capacity(self.table.len());
         self.table.for_each(|digest, found| {
             if let Some(slot) = decode(&found.words, found.ext.as_ref()) {
+                let slot = self.fill(&digest, slot);
                 let time = match slot {
                     Slot::Live(_) => found.aux,
                     Slot::Revoked(_) => found.words[3],
@@ -606,6 +749,7 @@ mod tests {
             idle_ms: 0,
             recheck_ms: 0,
             payload: Payload::EMPTY,
+            bound: None,
         }
     }
 
@@ -758,6 +902,83 @@ mod tests {
         assert_eq!(table.get(&digest(1)), Some(Slot::Live(session())));
         assert_eq!(table.get(&digest(2)), None);
         assert_eq!(table.len(), 1);
+    }
+
+    fn bound(device: u8) -> Session {
+        Session {
+            bound: Some(Bound {
+                device: [device; 16],
+                every_ms: 60_000,
+            }),
+            ..session()
+        }
+    }
+
+    /// Every way a bound session leaves the table drops its binding: a
+    /// revocation, a sign-out everywhere, an eviction, and the wheel.
+    #[test]
+    fn test_bindings_do_not_outlive_their_sessions() {
+        let table = table();
+        for n in 1..=4 {
+            table.insert(digest(n), bound(n), 0).unwrap();
+        }
+        let other = Session {
+            account: AccountId::from_bytes([8; 16]),
+            ..bound(5)
+        };
+        table.insert(digest(5), other, 0).unwrap();
+        table.insert(digest(6), session(), 0).unwrap();
+        assert_eq!(table.bindings_len(), 5);
+        let Some(Slot::Live(read)) = table.get(&digest(2)) else {
+            panic!("not live");
+        };
+        assert_eq!(read.bound, bound(2).bound);
+        table.revoke(digest(1), RevokeReason::Rotated, 5).unwrap();
+        table.evict(digest(2));
+        assert_eq!(table.bindings_len(), 3);
+        // Signed out everywhere: both of the account's.
+        table.raise(AccountId::from_bytes([7; 16]), 1);
+        assert_eq!(table.bindings_len(), 1);
+        // Expired: the wheel takes the last.
+        assert_eq!(table.reclaim(20_000), 5);
+        assert_eq!(table.bindings_len(), 0);
+        // A tombstone revoked again, and an unbound session: nothing to drop.
+        table.insert(digest(7), session(), 0).unwrap();
+        table.revoke(digest(7), RevokeReason::Revoked, 5).unwrap();
+        assert_eq!(table.bindings_len(), 0);
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    fn test_a_proof_holds_for_its_window_and_a_challenge_works_once() {
+        let table = table();
+        table.insert(digest(1), bound(1), 0).unwrap();
+        assert!(!table.proven(&digest(1), 1_000));
+        assert!(table.accept_proof(&digest(1), 900, 61_000));
+        assert!(table.proven(&digest(1), 1_000));
+        assert!(table.proven(&digest(1), 60_999));
+        assert!(!table.proven(&digest(1), 61_000));
+        // The same challenge again, or an older one: refused.
+        assert!(!table.accept_proof(&digest(1), 900, 70_000));
+        assert!(!table.accept_proof(&digest(1), 800, 70_000));
+        assert!(table.accept_proof(&digest(1), 901, 70_000));
+        assert!(table.proven(&digest(1), 69_999));
+        // No binding: no proof.
+        table.insert(digest(2), session(), 0).unwrap();
+        assert!(!table.accept_proof(&digest(2), 900, 70_000));
+        assert!(!table.proven(&digest(2), 1));
+        // Carried to a successor, and kept by a snapshot's restore only as
+        // a binding: the proof is this process's.
+        table.insert(digest(3), bound(1), 0).unwrap();
+        table.carry_proof(&digest(3), table.proof_of(&digest(1)).unwrap());
+        assert!(table.proven(&digest(3), 69_999));
+        assert!(!table.accept_proof(&digest(3), 901, 80_000));
+        let other = SessionTable::new(10_000, 0);
+        for (digest, slot, seen) in table.snapshot() {
+            other.restore(digest, slot, seen, 0).unwrap();
+        }
+        assert_eq!(other.get(&digest(3)), table.get(&digest(3)));
+        assert!(!other.proven(&digest(3), 1));
     }
 
     #[test]

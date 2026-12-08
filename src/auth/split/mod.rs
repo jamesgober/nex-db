@@ -83,6 +83,12 @@ pub(crate) mod op {
     pub(crate) const POLICY: u16 = 22;
     pub(crate) const LOCKED_UNTIL: u16 = 23;
     pub(crate) const API_KEYS: u16 = 24;
+    #[cfg(feature = "device")]
+    pub(crate) const DEVICES: u16 = 33;
+    #[cfg(feature = "device")]
+    pub(crate) const DEVICE_CHALLENGE: u16 = 34;
+    #[cfg(feature = "device")]
+    pub(crate) const PROVE_DEVICE: u16 = 35;
 
     pub(crate) const TX_VALIDATE_READS: u16 = 40;
     pub(crate) const TX_SEAL: u16 = 41;
@@ -135,6 +141,10 @@ pub(crate) mod op {
     pub(crate) const COMPLETE_PASSKEY: u16 = 88;
     #[cfg(feature = "totp")]
     pub(crate) const COMPLETE_SECOND_FACTOR: u16 = 89;
+    #[cfg(feature = "device")]
+    pub(crate) const BIND_DEVICE: u16 = 90;
+    #[cfg(feature = "device")]
+    pub(crate) const REMOVE_DEVICE: u16 = 91;
 
     /// True for a transaction operation.
     pub(crate) fn is_tx(op: u16) -> bool {

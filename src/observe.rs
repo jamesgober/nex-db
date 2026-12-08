@@ -362,6 +362,11 @@ pub enum SecurityEvent {
     ListingBudgetExhausted,
     /// The database was re-keyed ([`Database::rekey`](crate::Database::rekey)).
     Rekeyed,
+    /// A proof of a device key failed (`Auth::prove_device`, feature
+    /// `device`): a forged, old, used, or misplaced challenge, or a wrong
+    /// signature. Someone may hold a bound session's token without its
+    /// device.
+    DeviceProofFailed,
 }
 
 /// Receives commits, errors, and security events. Every method has an

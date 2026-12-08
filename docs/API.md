@@ -1163,7 +1163,7 @@ assert_eq!(db.content().revisions(id)?.len(), 2);
 | `schedule(id, Action::Publish \| Action::Unpublish, at)` | P1 | fired by the database within moments of `at` (at once when past), in its own commit; `schedule_in(id, locale, ..)`, `cancel_schedule(id)`, `cancel_schedule_in`; one schedule per locale, replaced by a new one; `Entry::scheduled()`; a publish takes the draft as it is then; one that cannot run (its path taken) is dropped and reported to the observer; trashing drops them |
 | `set_status(id, Status)`, `set_visibility(id, Visibility)` | P1 | |
 | `trash(id)`, `restore(id)`, `delete(id)` | P1 | `trash` takes every locale down and leaves its paths `Gone` (410); `restore` brings it back as a draft and frees them; `delete` removes the entity and its revisions for good, its paths `Gone` until another entity takes them; with references, `delete` applies their rules |
-| `revert(id, revision)` | P2 | planned; copies an old revision into the draft |
+| `revert(id, revision) -> Result<()>` | P2 | 0.9.26; copies the revision's fields and path into the working draft of the locale it was recorded in; records no revision, and readers see no change until a publish, which records a new revision with the same contents; refused for an entity in the trash or a revision it does not have |
 | `db.content().revisions(id)`, `revision(id, n)` | P1 | read |
 
 `Status`: `Draft`, `Review`, `Published`, `Archived`, `Trashed`. Workflow

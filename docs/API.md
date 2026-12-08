@@ -893,6 +893,24 @@ value checks, and commits that change a route did not change (1.8 µs,
 4.5 µs, 2.2 ms). The first open with 0.9.20 of a database holding 20,000
 pages took 1.6 s, against 0.16 s for each open after it.
 
+### Compaction due (0.9.23)
+
+| Call | Since | Grade |
+|---|---|---|
+| `db.compact_due() -> CompactDue`: `sealed()` (content was sealed from plaintext, or still is to be), `keyed()` (rows moved to keyed digests), `any()`; each means the old values or names may still be in the stores' older files until `compact` | 0.9.23 | defence |
+
+Each space's store records the reasons in the same write as the first change
+that converts something, and an open writes them before it returns, so the
+answer holds right after `open`, after a crash, and in a backup taken before
+the compaction. `compact` clears them after its merge, and `sealed` only
+once no plaintext is left: run `encrypt_content` first. A store that no
+version from 0.9.23 on has opened carries no record, so at its first open
+one holding content reports `keyed` when it is under keyed digests and
+`sealed` when it is stored under keys, compacted or not. A new or empty
+database reports neither. It reads one atomic per space, and works while the
+database is sealed and with split auth (the application process holds the
+content stores).
+
 ### Transactions
 
 Inside `db.commit`, `tx.auth()` stages:

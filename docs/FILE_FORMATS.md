@@ -418,6 +418,7 @@ catalog (collection names and space settings).
 |---|---|
 | `\0meta/applied` | in a store under keyed digests (0.9.20), 9 bytes: the `u64`, then `1`. Versions before 0.9.20 read this mark first at every open and refuse anything but 8 bytes as damage, so they do not open such a store |
 | `\0meta/keyed` | `1`: every route, unique value, and listing row is under keyed digests (0.9.20). Written by the open that moves them, after the rows |
+| `\0meta/due` | one byte (0.9.23): bit 0, rows were moved to keyed digests or dropped under their names; bit 1, plaintext values were sealed or are still to be. Written in the first batch of the move, in the pass's batch that seals plaintext, by an open that finds plaintext, and by the first open from 0.9.23 on (both bits for a store holding content that is keyed and under keys, as nothing records what an earlier version converted); cleared by `compact` after its merge, bit 1 only once the store is marked sealed on disk. Absent before 0.9.23; other bits are damage |
 | `\0meta/sealed` | sealed under the file key as above, its key as associated data: `u64`, the sequence number from which every content section is sealed. Written by the checkpoint after a pass finds no plaintext value left and the store's mark is past every plaintext section; from then on a plaintext value in a sealed row, or a plaintext section after that sequence number, is damage |
 
 A store written before 0.9.18 holds plaintext values until a pass seals

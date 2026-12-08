@@ -6,6 +6,14 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.23] - 2026-12-08
+
+A database says when a compaction is due after a conversion.
+
+### Added
+
+- `Database::compact_due() -> CompactDue`: whether `compact` is due because content was sealed from plaintext (`sealed()`) or route, unique value, and listing rows moved to keyed digests (`keyed()`), whose old values or names stay in the stores' older files until a compaction. Each content store records the reasons (`\0meta/due`) in the same write as the first change that converts something, and the open writes them before it returns, so the answer holds right after `open` and after a crash, and a backup carries them as they were. `compact` clears them after its merge, and the sealed reason only once no plaintext is left, so call `encrypt_content` first. A store no version from 0.9.23 on has opened has no record: at its first open one that holds content reports `keyed` when it is under keyed digests and `sealed` when it is stored under keys, compacted or not. A new database reports neither.
+
 ## [0.9.22] - 2026-12-08
 
 Files written whole survive a crash on FAT and exFAT.
@@ -638,7 +646,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.22...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.23...HEAD
+[0.9.23]: https://github.com/jamesgober/nex-db/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/jamesgober/nex-db/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/jamesgober/nex-db/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/jamesgober/nex-db/compare/v0.9.19...v0.9.20

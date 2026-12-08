@@ -1664,6 +1664,44 @@ impl Database {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Whether [`compact`](Self::compact) is due because content was
+    /// converted in place: sealed from plaintext
+    /// ([`CompactDue::sealed`](crate::CompactDue::sealed)), or its store
+    /// keys moved to keyed digests
+    /// ([`CompactDue::keyed`](crate::CompactDue::keyed)). The old values or
+    /// names stay in the stores' older files, and in backups taken before,
+    /// until a compaction merges them away.
+    ///
+    /// Each space's store records the reasons in the same write as the
+    /// first change that converts something, and the open writes them
+    /// before it returns, so the answer is right as soon as
+    /// [`open`](crate::open) returns and after a crash. A space that still
+    /// holds plaintext reports `sealed` from its open on: call
+    /// [`encrypt_content`](Self::encrypt_content) before `compact`, or the
+    /// reason stays. `compact` clears a reason only after its merge, and
+    /// `sealed` only once no plaintext is left. A backup carries the
+    /// reasons as they were when it was taken.
+    ///
+    /// A space a version before 0.9.23 converted carries no record, so at
+    /// its first open from 0.9.23 on a space holding content reports
+    /// `keyed` when its keys are keyed digests and `sealed` when it is
+    /// stored under keys, whether or not a compaction followed. A new or
+    /// empty database reports neither. With split auth the application
+    /// process holds the content stores and answers.
+    ///
+    /// Cheap: one atomic read per space. Works while the database is
+    /// sealed.
+    #[cfg(feature = "content")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "content")))]
+    #[must_use]
+    pub fn compact_due(&self) -> crate::CompactDue {
+        let mut due = 0;
+        self.inner
+            .engines
+            .local_spaces(&mut |engine| due |= engine.compact_due());
+        crate::CompactDue::from_record(due)
+    }
+
     /// Where the database's keys stand: the number of re-keys, whether the
     /// last one is still finishing, and how many values it has sealed
     /// again. `None` while sealed, and with split auth (the auth process

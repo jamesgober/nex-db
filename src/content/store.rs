@@ -16,12 +16,17 @@
 //! and the log holds no plaintext section above the store's mark, the store
 //! records it ([`META_SEALED`], itself sealed), and from then on a
 //! plaintext value where a sealed one belongs is damage.
+//!
+//! Both conversions leave the old rows and values in the store's older
+//! files until a compaction merges them away. [`META_DUE`] records that a
+//! compaction is due for either reason, from the first write that converts
+//! something until a compaction after the conversion is done.
 
 use std::{
     ops::{Bound, RangeBounds},
     sync::{
         Arc, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -44,6 +49,18 @@ pub(crate) const META_SEALED: &[u8] = b"\0meta/sealed";
 /// and listing row is stored under keyed digests. Its value is the format,
 /// 1.
 pub(crate) const META_KEYED: &[u8] = b"\0meta/keyed";
+
+/// Key of the store's compaction record: one byte, [`DUE_KEYED`] and
+/// [`DUE_SEALED`] for the conversions whose old rows or values may still be
+/// in the store's files. Absent in a store no version from 0.9.23 on has
+/// opened.
+pub(crate) const META_DUE: &[u8] = b"\0meta/due";
+
+/// Rows were moved to keyed digests, or dropped under their names.
+pub(crate) const DUE_KEYED: u8 = 1;
+
+/// Plaintext values were sealed, or the store still holds some.
+pub(crate) const DUE_SEALED: u8 = 2;
 
 /// Tags of the rows whose values are sealed: entity heads, revisions,
 /// routes (before and under keyed digests), the space's settings, and its
@@ -98,6 +115,11 @@ pub(crate) struct Store {
     /// The sequence number from which every content section is sealed:
     /// `u64::MAX` until the store is sealed.
     sealed_from: AtomicU64,
+    /// The compaction record as last written ([`META_DUE`]).
+    due: AtomicU8,
+    /// True once a read in this process found a plaintext value where the
+    /// store seals one.
+    plain_read: AtomicBool,
 }
 
 impl Store {
@@ -116,6 +138,8 @@ impl Store {
             keys: RwLock::new(keys.map(Arc::new)),
             sealed: AtomicBool::new(false),
             sealed_from: AtomicU64::new(u64::MAX),
+            due: AtomicU8::new(0),
+            plain_read: AtomicBool::new(false),
         };
         if let Some(mark) = store.lsm.get(META_SEALED)? {
             let keys = store.keys().ok_or(Error::KeyUnavailable)?;
@@ -132,7 +156,43 @@ impl Store {
         if store.index.is_none() && store.lsm.get(META_KEYED)?.is_some() {
             return Err(Error::KeyUnavailable);
         }
+        if let Some(due) = store.recorded_due()? {
+            store.due.store(due, Ordering::Release);
+        }
         Ok(store)
+    }
+
+    /// The compaction record as stored, `None` when there is none.
+    pub(crate) fn recorded_due(&self) -> Result<Option<u8>> {
+        self.lsm
+            .get(META_DUE)?
+            .map(|value| match value.as_slice() {
+                [due] if due & !(DUE_KEYED | DUE_SEALED) == 0 => Ok(*due),
+                _ => Err(Error::corrupt("the content store's compaction record", 0)),
+            })
+            .transpose()
+    }
+
+    /// The compaction record: [`DUE_KEYED`] and [`DUE_SEALED`].
+    pub(crate) fn due(&self) -> u8 {
+        self.due.load(Ordering::Acquire)
+    }
+
+    /// Put the compaction record `due` into `batch`; call
+    /// [`took_due`](Self::took_due) once the batch is written.
+    pub(crate) fn put_due(batch: &mut Batch, due: u8) {
+        batch.put(META_DUE, [due]);
+    }
+
+    /// The compaction record `due` was written.
+    pub(crate) fn took_due(&self, due: u8) {
+        self.due.store(due, Ordering::Release);
+    }
+
+    /// True once a read in this process found a plaintext value where the
+    /// store seals one.
+    pub(crate) fn read_plaintext(&self) -> bool {
+        self.plain_read.load(Ordering::Acquire)
     }
 
     /// The space's index key, when this process holds the space's keys.
@@ -218,6 +278,9 @@ impl Store {
         }
         if self.is_sealed() {
             return Err(Error::corrupt("a content value stored in plaintext", 0));
+        }
+        if !self.plain_read.load(Ordering::Relaxed) {
+            self.plain_read.store(true, Ordering::Release);
         }
         Ok(value)
     }
@@ -318,6 +381,7 @@ impl Store {
         let keys = self.keys().ok_or(Error::KeyUnavailable)?;
         let mut out = lsm_db::Batch::new();
         let mut count = 0;
+        let mut plain = false;
         for key in stale {
             let Some(value) = self.lsm.get(&key)? else {
                 continue;
@@ -325,17 +389,28 @@ impl Store {
             if keys.is_current(&value) {
                 continue;
             }
-            let plain = if seal::is_sealed(&value) {
+            let value = if seal::is_sealed(&value) {
                 keys.open_value(&key, &value)?
             } else {
+                plain = true;
                 value
             };
-            out.put(&key, keys.seal_value(&key, &plain)?);
+            out.put(&key, keys.seal_value(&key, &value)?);
             count += 1;
+        }
+        // Sealing plaintext leaves it in the older files: the compaction
+        // record says so in the same batch.
+        let due = self.due() | DUE_SEALED;
+        let record = plain && due != self.due();
+        if record {
+            out.put(META_DUE, [due]);
         }
         if count > 0 {
             crash_point!();
             self.lsm.write(out)?;
+            if record {
+                self.took_due(due);
+            }
             crash_point!();
         }
         Ok((next, count))

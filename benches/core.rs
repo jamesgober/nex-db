@@ -529,6 +529,40 @@ fn core(c: &mut Criterion) {
         });
     });
 
+    // A one-entity commit, plain and with a new idempotency key each time
+    // (one point read before the closure, one more section and row).
+    let t = TempDb::new("keyed");
+    let db = t.db();
+    db.enable_commit_keys().unwrap();
+    let put = |tx: &mut nex_db::Transaction<'_>, i: u64| {
+        tx.content()
+            .put(Entity::new("page").path(format!("/k/{i}")))
+    };
+    c.bench_function("core/commit_plain", |b| {
+        b.iter(|| {
+            let i = unique();
+            db.commit(|tx| put(tx, i)).unwrap()
+        });
+    });
+    c.bench_function("core/commit_keyed", |b| {
+        b.iter(|| {
+            let i = unique();
+            let key = i.to_le_bytes();
+            db.commit_with(nex_db::CommitOptions::new().idempotency_key(&key), |tx| {
+                put(tx, i)
+            })
+            .unwrap()
+        });
+    });
+    // A request seen before: no closure, no commit.
+    let seen = nex_db::CommitOptions::new().idempotency_key(b"seen");
+    let _ = db
+        .commit_with(seen.clone(), |tx| put(tx, unique()))
+        .unwrap();
+    c.bench_function("core/commit_keyed_duplicate", |b| {
+        b.iter(|| db.commit_with(seen.clone(), |tx| put(tx, 0)).unwrap());
+    });
+
     // Commits per second with 1 to 64 writers: each iteration runs one
     // commit on every writer at once, so group commit can share syncs.
     let t = TempDb::new("throughput");

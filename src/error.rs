@@ -103,6 +103,15 @@ pub enum Error {
         /// The oldest position the primary can ship after.
         oldest: u64,
     },
+    /// The database was written by a newer nex-db, in a format this version
+    /// does not know (0.9.29). The data is not damaged: open it with that
+    /// version or a later one. The database stays closed.
+    NewerFormat {
+        /// What is in the newer format.
+        what: &'static str,
+        /// The format number found.
+        format: u16,
+    },
 }
 
 impl Error {
@@ -128,6 +137,7 @@ impl Error {
             Error::FeedBehind { .. } => "NEX-1012",
             Error::ReadOnlyReplica => "NEX-1013",
             Error::ReplicaBehind { .. } => "NEX-1014",
+            Error::NewerFormat { .. } => "NEX-1015",
         }
     }
 
@@ -210,6 +220,11 @@ impl fmt::Display for Error {
             Error::ReplicaBehind { oldest } => write!(
                 f,
                 "{code}: the primary no longer holds the commits this replica needs (it can                  ship after position {oldest}); seed the replica again from a new backup"
+            ),
+            Error::NewerFormat { what, format } => write!(
+                f,
+                "{code}: {what} was made by a newer nex-db (format {format}); it is not \
+                 damaged. The database stays closed: open it with that version or a later one"
             ),
         }
     }

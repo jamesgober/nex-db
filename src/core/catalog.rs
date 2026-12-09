@@ -34,6 +34,37 @@ pub(crate) const CHECKPOINT: &str = "catalog.ckpt";
 /// collection definition; format 1 was never released.
 const FORMAT: u16 = 2;
 
+/// The format of a catalog that holds the commit keys collection (0.9.29):
+/// laid out as format 2, under a number older versions refuse, so a
+/// database with commit keys enabled does not open in a version that would
+/// commit without recording them. Its define section is written in it too.
+const FORMAT_COMMIT_KEYS: u16 = 3;
+
+/// The format a catalog of `collections` is written in.
+fn format_for<'c>(collections: impl IntoIterator<Item = &'c Collection>) -> u16 {
+    if collections
+        .into_iter()
+        .any(|c| c.engine == EngineId::COMMIT_KEYS)
+    {
+        FORMAT_COMMIT_KEYS
+    } else {
+        FORMAT
+    }
+}
+
+/// Check a catalog format: one this version reads, one a newer version
+/// wrote ([`Error::NewerFormat`]: the data is not damaged), or neither
+/// (corrupt).
+fn check_format(format: u16, what: &'static str, at: u64) -> Result<()> {
+    if format == FORMAT || format == FORMAT_COMMIT_KEYS {
+        Ok(())
+    } else if format > FORMAT_COMMIT_KEYS {
+        Err(Error::NewerFormat { what, format })
+    } else {
+        Err(Error::corrupt(what, at))
+    }
+}
+
 /// The one catalog operation in this version.
 const OP_DEFINE: u8 = 1;
 /// Replace an existing collection's definition (0.4).
@@ -157,7 +188,8 @@ impl Catalog {
 ///
 /// [`Error::Corrupt`] when the section does not decode.
 pub(crate) fn defined_by(seq: Seq, section: &Section<'_>) -> Result<Vec<u32>> {
-    if section.format != FORMAT || section.flags != 0 {
+    check_format(section.format, "a catalog section", seq)?;
+    if section.flags != 0 {
         return Err(Error::corrupt("a catalog section format", seq));
     }
     let mut ids = Vec::new();
@@ -217,7 +249,8 @@ impl Engine for Catalog {
     }
 
     fn apply(&self, seq: Seq, section: &Section<'_>, _changes: &mut Vec<Change>) -> Result<()> {
-        if section.format != FORMAT || section.flags != 0 {
+        check_format(section.format, "a catalog section", seq)?;
+        if section.flags != 0 {
             return Err(Error::corrupt("a catalog section format", seq));
         }
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
@@ -313,6 +346,10 @@ impl Staged for CatalogStaged {
 
     fn reserve(&self, _seq: Seq) {}
 
+    fn format(&self) -> Option<u16> {
+        Some(format_for(&self.defines))
+    }
+
     fn encode(&self, _seq: Seq, out: &mut Vec<u8>) -> Result<()> {
         let mut w = Writer::new(out);
         for c in &self.defines {
@@ -349,7 +386,7 @@ impl Staged for CatalogStaged {
 fn encode_checkpoint(through: Seq, collections: &[Collection]) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut w = Writer::new(&mut buf);
-    w.u16(FORMAT);
+    w.u16(format_for(collections));
     w.u64(through);
     w.u32(u32::try_from(collections.len()).map_err(|_| Error::invalid("catalog", "too large"))?);
     for c in collections {
@@ -371,9 +408,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
         return Err(corrupt());
     }
     let mut r = Reader::new(body, "the catalog checkpoint", 0);
-    if r.u16()? != FORMAT {
-        return Err(corrupt());
-    }
+    check_format(r.u16()?, "the catalog checkpoint", 0)?;
     let through = r.u64()?;
     let count = r.u32()?;
     let mut collections = Vec::new();
@@ -441,6 +476,46 @@ mod tests {
             .encode(1, &mut body)
             .unwrap();
         body
+    }
+
+    /// Re-stamp a checkpoint with `format`, its checksum made good.
+    fn stamped(bytes: &[u8], format: u16) -> Vec<u8> {
+        let mut body = bytes[..bytes.len() - 32].to_vec();
+        body[..2].copy_from_slice(&format.to_le_bytes());
+        let sum = crypt_io::hash::blake3(&body);
+        body.extend_from_slice(&sum[..]);
+        body
+    }
+
+    /// Formats 2 and 3 read; a format above 3 is a newer version's, not
+    /// damage; 0 and 1 are corrupt. A catalog section is checked the same.
+    #[test]
+    fn test_catalog_formats_newer_and_unknown() {
+        let bytes = encode_checkpoint(7, &[]).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT);
+        for format in [FORMAT, FORMAT_COMMIT_KEYS] {
+            assert!(decode_checkpoint(&stamped(&bytes, format)).is_ok());
+        }
+        for format in [4, u16::MAX] {
+            let err = decode_checkpoint(&stamped(&bytes, format)).unwrap_err();
+            assert!(
+                matches!(err, Error::NewerFormat { format: f, .. } if f == format),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("made by a newer nex-db"), "{err}");
+            assert_eq!(err.code(), "NEX-1015");
+        }
+        for format in [0, 1] {
+            let err = decode_checkpoint(&stamped(&bytes, format)).unwrap_err();
+            assert!(matches!(err, Error::Corrupt { .. }), "{err:?}");
+        }
+        let body = bootstrap_body();
+        let mut newer = section(&body);
+        newer.format = 4;
+        assert!(matches!(
+            defined_by(1, &newer),
+            Err(Error::NewerFormat { format: 4, .. })
+        ));
     }
 
     #[test]

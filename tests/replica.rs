@@ -450,3 +450,31 @@ fn test_simulated_follower_matches_the_primary_at_every_checked_position() {
     }
     assert!(checked >= 2);
 }
+
+/// Commit keys enabled on the primary reach the replica with the next
+/// shipment: the replica hosts their store, and opens again with it.
+#[test]
+fn test_commit_keys_follow_to_a_replica() {
+    let t = TempDir::new("keys");
+    let (primary, replica) = open_pair(&t);
+    primary.enable_commit_keys().unwrap();
+    let committed = primary
+        .commit_with(
+            nex_db::CommitOptions::new().idempotency_key(b"request-1"),
+            |tx| {
+                tx.content()
+                    .put(Entity::new("page").field("title", "Keyed"))
+            },
+        )
+        .unwrap();
+    let nex_db::Committed::New(page) = committed else {
+        panic!("{committed:?}");
+    };
+    follow(&primary, &replica);
+    assert!(replica.content().get(page).unwrap().is_some());
+    assert!(t.at("replica").join("keys").join("store").is_dir());
+    drop(replica);
+    let replica = nex_db::open_replica(t.at("replica")).unwrap();
+    assert_eq!(replica.position(), primary.position());
+    assert!(replica.content().get(page).unwrap().is_some());
+}

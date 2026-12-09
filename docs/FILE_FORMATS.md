@@ -48,9 +48,12 @@ length, then the bytes).
 │   ├─ accounts/         the account store (lsm-db)
 │   └─ realms/<id>/      each further realm (0.4): its own sessions.ckpt,
 │                        account-keys, audit.chain, and accounts/
-└─ content/
-    ├─ store/            the content store (lsm-db)
-    └─ spaces/<id>/store/  each further space's store (0.4)
+├─ content/
+│   ├─ store/            the content store (lsm-db)
+│   └─ spaces/<id>/store/  each further space's store (0.4)
+└─ keys/
+    └─ store/            the commit keys store (lsm-db), once
+                         `enable_commit_keys` has run (0.9.29)
 ```
 
 A further realm's keys derive from the root key with the label `nex-db 2026
@@ -111,7 +114,8 @@ unsealed.
 The whole catalog, rewritten after each change.
 
 ```text
-format u16                2
+format u16                2, or 3 when the catalog holds the commit keys
+                          collection (0.9.29)
 through u64               the sequence number of the last catalog change it holds
 count u32
 count times:
@@ -123,7 +127,9 @@ checksum [32]             BLAKE3 of every byte before it
 ```
 
 A checkpoint whose checksum fails, or whose format is unknown, keeps the
-database closed. A checkpoint with an empty log means the log was lost and
+database closed. A format above 3 is reported as made by a newer nex-db
+(`NewerFormat`, from 0.9.29); 0 and 1 as corrupt. Format 3 is laid out as format 2; its number is what keeps
+versions before 0.9.29 from opening a database with commit keys enabled. A checkpoint with an empty log means the log was lost and
 also keeps it closed.
 
 ## auth/keys
@@ -595,6 +601,22 @@ field count times:
         6 list            count u16 (at most 1,000), then each value
                           as tag and value, none a list (0.4)
 ```
+
+### Commit keys store (`keys/store/`, 0.9.29)
+
+The idempotency keys of `commit_with`, in the store of the commit keys
+collection (`.commit-keys`, engine 6). Its keys carry no collection id.
+
+| Key | Value |
+|---|---|
+| `'k'`, digest [32] | `seq u64`, `time ms u64`: the commit that used the key, and when |
+| `'x'`, time ms `u64` (big endian), digest [32] | empty: the keys in time order, for expiry |
+| `\0meta/applied` | as for every store |
+
+The digest is BLAKE3 over `nex-db 2026 commit key`, a zero byte, and the key
+as the application gave it. A key is used when its `'k'` row is younger than
+the idempotency window. A checkpoint deletes the rows of keys older than the
+window, at most 4,096 a checkpoint, in time order.
 
 ## Backups
 

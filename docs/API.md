@@ -210,7 +210,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes | 0.3 | 64 MiB |
 | `.max_sessions(n)`: sessions and revocations held at once; past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | planned (fixed at the defaults until then) | 4,096; one per CPU |
-| `.idempotency_window(Duration)` | planned, with `commit_with` | 24 hours |
+| `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |
 | `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
 | `.observer(impl Observer)` | 0.4 | none |
 | `.open() -> Result<Database>` | 0.3 | |
@@ -386,12 +386,39 @@ Rules:
 | `db.commit(\|tx\| ..) -> Result<T>` | 0.1 | P0 |
 | `tx.auth() -> AuthTx`, `tx.content() -> ContentTx` | 0.1 | P0 |
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
-| `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>` (retries, idempotency key) | planned | P2 |
+| `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
+| `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
-nothing and returns `Committed::Duplicate { position }`; a new one returns
-`Committed::New(value)`.
+nothing and returns `Committed::Duplicate { position }`, the position of the
+commit that used it; a new one returns `Committed::New(value)`.
+
+- The key (1 to 128 bytes, such as a request id) is recorded in the same log
+  record as the commit's writes, so both land or neither does. Only a BLAKE3
+  digest of it is stored.
+- Two commits racing with one key: one commits; the other conflicts, runs
+  again, and finds the key used.
+- A closure that fails or stages nothing records no key.
+- `attempts(n)` (1 to 16, default 4) is how many times the closure runs when
+  commits conflict; `serializable(true)` checks what it read, as
+  `commit_serializable` does.
+- Keys need `enable_commit_keys()` first. Until then a keyed `commit_with` is
+  refused (`Error::Invalid`, field `commit keys`) and runs nothing; one
+  without a key commits as `commit` does.
+- `enable_commit_keys()` is a one-way step for older versions. A database
+  where it has not run opens in any version. Once it has run, the catalog is
+  written in format 3, and versions before 0.9.29 refuse to open the
+  database, so no older version commits without recording keys. nex-db
+  never runs it on its own.
+- After `enable_commit_keys()`, 0.9.28 and older report the database as
+  corrupt (`NEX-1007`, "the catalog checkpoint failed a check"). It is not
+  corrupt: it needs 0.9.29 or later. Do not restore it from a backup; open
+  it with 0.9.29 or later. From 0.9.29 on, a catalog format newer than the
+  version knows is reported as `NewerFormat` (NEX-1015) instead.
+- Keys are kept in a store of their own (`keys/store/`), backed up, restored,
+  and shipped to replicas with everything else. A checkpoint drops the keys
+  older than the window; a compaction wipes them from the files.
 
 ## The auth engine
 
@@ -1431,7 +1458,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
 | `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
-| `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code to NEX-1014 is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
+| `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
 
 Security events (repeated failures, a lock-out, a revoked session presented
 again) always reach the observer, with ids and kinds only, never an
@@ -1567,6 +1594,7 @@ ever contains a token, password, hash, or key.
 | `FeedBehind { oldest }` | NEX-1012 | 0.4 | a change feed was asked for changes older than it keeps | drop what was built from the feed; start again from `db.position()` |
 | `ReadOnlyReplica` | NEX-1013 | 0.8 | a write was asked of a read replica | send it to the primary |
 | `ReplicaBehind { oldest }` | NEX-1014 | 0.8 | the primary no longer holds the commits a replica needs | seed the replica again from a new backup |
+| `NewerFormat { what, format }` | NEX-1015 | 0.9.29 | the catalog was written by a newer nex-db, in a format this version does not know; the data is not damaged | open the database with that version or a later one |
 
 `error.code()` returns the code. `Display` gives the message; `source()` gives
 the operating-system error for `Storage`.

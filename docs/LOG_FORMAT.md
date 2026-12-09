@@ -128,7 +128,8 @@ offset  size  field
 | 1 | auth |
 | 2 | content |
 | 3, 4, 5 | reserved: log, blob, hot engines |
-| 6 to 63 | reserved for later engines |
+| 6 | commit keys (0.9.29) |
+| 7 to 63 | reserved for later engines |
 | 64 to 127 | reserved |
 
 ## Section bodies
@@ -154,6 +155,16 @@ definition) was never released.
 
 The first record of a new database is a Catalog record that defines the
 realm `users` (id 1, auth) and the space `site` (id 2, content).
+
+Format 3 (0.9.29) has the same operations. It is the format of a catalog
+section that defines the commit keys collection, so versions before 0.9.29
+refuse to replay it; every other catalog section stays format 2.
+
+### Commit keys (engine 6), format 1 (0.9.29)
+
+One section in a commit made with an idempotency key, not sealed: `digest
+[32]`, `time ms u64`. The digest is the one the store keys the row by
+(`FILE_FORMATS.md`).
 
 ### Auth (engine 1)
 

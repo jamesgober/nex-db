@@ -131,6 +131,8 @@ mod auth;
 mod backup;
 #[cfg(any(feature = "auth", feature = "content"))]
 mod budget;
+#[cfg(any(feature = "auth", feature = "content"))]
+mod commit_keys;
 #[cfg(feature = "content")]
 mod content;
 mod core;
@@ -204,7 +206,10 @@ pub use crate::core::keys::root_keys_loaded;
 pub use crate::{
     backup::{BackupInfo, RestorePoint, restore},
     core::keys::Keys,
-    db::{Builder, CollectionInfo, CollectionKind, Database, Read, Transaction, open},
+    db::{
+        Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database, Read,
+        Transaction, open,
+    },
     error::{Error, Result},
     feed::{Change, Feed, Position},
     ids::{AccountId, EntityId},

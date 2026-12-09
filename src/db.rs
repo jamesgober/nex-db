@@ -16,6 +16,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 #[cfg(feature = "auth")]
@@ -125,6 +126,12 @@ struct Engines {
     /// The memory budget, and the block cache every store shares.
     #[cfg(any(feature = "auth", feature = "content"))]
     budget: crate::budget::Budget,
+    /// The commit keys engine, once `enable_commit_keys` defined it.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    commit_keys: std::sync::OnceLock<crate::commit_keys::CommitKeys>,
+    /// How long a commit key is kept, in ms.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    idempotency_window_ms: u64,
     /// The key shipments to and from read replicas are sealed with;
     /// `None` with split auth, where this process holds no root key.
     ship_key: Option<crypt_io::Zeroizing<[u8; 32]>>,
@@ -536,6 +543,12 @@ impl Registry for Engines {
             EngineId::AUTH => self.realm(collection).map(AuthSlot::engine),
             #[cfg(feature = "content")]
             EngineId::CONTENT => self.space(collection).map(|e| e as &dyn Engine),
+            #[cfg(any(feature = "auth", feature = "content"))]
+            EngineId::COMMIT_KEYS => self
+                .commit_keys
+                .get()
+                .filter(|e| e.collection() == collection)
+                .map(|e| e as &dyn Engine),
             _ => None,
         }
     }
@@ -607,6 +620,27 @@ impl Registry for Engines {
                 place(&self.spaces, engine)?;
                 self.rebalance()
             }
+            #[cfg(any(feature = "auth", feature = "content"))]
+            EngineId::COMMIT_KEYS => {
+                if let Some(engine) = self.commit_keys.get() {
+                    if engine.collection() != collection.id {
+                        return Err(Error::corrupt("the catalog (commit keys)", 0));
+                    }
+                    return engine.define(&collection.definition);
+                }
+                let engine = crate::commit_keys::CommitKeys::open(
+                    &self.dir.join("keys").join("store"),
+                    collection.id,
+                    self.idempotency_window_ms,
+                    self.budget.store_config(self.next_shares(false)),
+                )?;
+                engine.define(&collection.definition)?;
+                crash_point!();
+                self.commit_keys
+                    .set(engine)
+                    .map_err(|_| Error::invalid("commit keys", "hosted twice"))?;
+                self.rebalance()
+            }
             _ => Ok(()),
         }
     }
@@ -625,6 +659,10 @@ impl Registry for Engines {
             for engine in self.spaces.iter().filter_map(std::sync::OnceLock::get) {
                 f(engine);
             }
+        }
+        #[cfg(any(feature = "auth", feature = "content"))]
+        if let Some(engine) = self.commit_keys.get() {
+            f(engine);
         }
         let _ = f;
     }
@@ -736,6 +774,8 @@ pub struct Builder {
     replica: bool,
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     memory_budget: usize,
+    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+    idempotency_window: Duration,
 }
 
 impl Builder {
@@ -810,6 +850,18 @@ impl Builder {
         self
     }
 
+    /// How long an idempotency key of
+    /// [`commit_with`](Database::commit_with) is kept (default 24 hours, at
+    /// least 1 second). A key used again within the window commits
+    /// nothing; after it, the key is new again. Since 0.9.29.
+    ///
+    /// Each key held takes about 100 bytes of store (an estimate), so the
+    /// store holds about the keyed commits of one window.
+    pub fn idempotency_window(mut self, window: Duration) -> Self {
+        self.idempotency_window = window.max(Duration::from_secs(1));
+        self
+    }
+
     /// Report commits, errors, and security events to `observer`. See
     /// [`Observer`].
     pub fn observer(mut self, observer: impl Observer) -> Self {
@@ -853,6 +905,9 @@ const DEFAULT_MAX_SESSIONS: usize = 1_000_000;
 /// The memory budget when none is set: 64 MiB. See
 /// [`Builder::memory_budget`].
 pub(crate) const DEFAULT_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
+
+/// How long an idempotency key is kept unless the builder says otherwise.
+const DEFAULT_IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// An open database.
 ///
@@ -910,6 +965,7 @@ impl Database {
             observers: Observers::default(),
             replica: false,
             memory_budget: DEFAULT_MEMORY_BUDGET,
+            idempotency_window: DEFAULT_IDEMPOTENCY_WINDOW,
         }
     }
 
@@ -1061,6 +1117,11 @@ impl Database {
             hosting: Mutex::new(()),
             #[cfg(any(feature = "auth", feature = "content"))]
             budget,
+            #[cfg(any(feature = "auth", feature = "content"))]
+            commit_keys: std::sync::OnceLock::new(),
+            #[cfg(any(feature = "auth", feature = "content"))]
+            idempotency_window_ms: u64::try_from(builder.idempotency_window.as_millis())
+                .unwrap_or(u64::MAX),
             ship_key,
         };
         #[cfg(any(feature = "auth", feature = "content"))]
@@ -1912,6 +1973,7 @@ impl Database {
             .catalog()
             .collections()
             .into_iter()
+            .filter(|c| c.engine != EngineId::COMMIT_KEYS)
             .map(|c| CollectionInfo {
                 name: c.name.into_owned(),
                 kind: match c.engine {
@@ -2015,12 +2077,136 @@ impl Database {
         self.commit_as(true, &mut f)
     }
 
+    /// Run `f` as one atomic commit, as [`commit`](Self::commit) does, with
+    /// `options`: an idempotency key, and how many times to run `f` when a
+    /// commit conflicts.
+    ///
+    /// With a key, a retried request commits at most once. When a commit
+    /// already used the key within the idempotency window (24 hours unless
+    /// [`Builder::idempotency_window`] says otherwise), `f` does not run,
+    /// nothing is written, and the result is [`Committed::Duplicate`] with
+    /// that commit's position. Otherwise `f` runs and commits with the key
+    /// in the same log record, and the result is [`Committed::New`]. Two
+    /// commits racing with one key: one commits, the other conflicts, runs
+    /// again, and finds the key used. A transaction that stages nothing
+    /// records no key, since there is nothing to repeat.
+    ///
+    /// Keys need [`enable_commit_keys`](Self::enable_commit_keys) first, a
+    /// one-way step for older versions; until then a keyed commit is
+    /// refused, and a commit without a key works as `commit` does.
+    ///
+    /// ```
+    /// # #[cfg(feature = "content")]
+    /// # fn main() -> nex_db::Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-commit-with-doc-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// use nex_db::{CommitOptions, Committed, Entity};
+    /// let db = nex_db::open(&dir)?;
+    /// db.enable_commit_keys()?;
+    /// let request = CommitOptions::new().idempotency_key(b"order-7d1c");
+    /// let first = db.commit_with(request.clone(), |tx| {
+    ///     tx.content().create(Entity::new("order").path("/orders/7d1c"))
+    /// })?;
+    /// assert!(matches!(first, Committed::New(_)));
+    /// // The same request again: nothing is created twice.
+    /// let again = db.commit_with(request, |tx| {
+    ///     tx.content().create(Entity::new("order").path("/orders/7d1c"))
+    /// })?;
+    /// assert!(matches!(again, Committed::Duplicate { .. }));
+    /// # drop(db);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "content"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] when the options carry a key and commit keys
+    ///   are not enabled.
+    /// - The errors of [`commit`](Self::commit), with
+    ///   [`Error::Conflict`] after `options`' attempts.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "auth", feature = "content"))))]
+    pub fn commit_with<T, F>(&self, options: CommitOptions, mut f: F) -> Result<Committed<T>>
+    where
+        F: FnMut(&mut Transaction<'_>) -> Result<T>,
+    {
+        if options.invalid {
+            let err = Error::invalid("idempotency key", "must be 1 to 128 bytes");
+            self.inner.observers.error(&err);
+            return Err(err);
+        }
+        let plan = Plan {
+            serializable: options.serializable,
+            attempts: options.attempts,
+            key: options.key,
+        };
+        self.commit_planned(&plan, &mut f)
+    }
+
+    /// Enable the idempotency keys of [`commit_with`](Self::commit_with):
+    /// define the store they are kept in. Calling it again does nothing.
+    ///
+    /// This is a one-way step for older versions. A database where it has
+    /// not run opens in any version; once it has run, a version before
+    /// 0.9.29 refuses to open the database ("uses commit keys, which this
+    /// build does not include"). Nothing in nex-db runs it on its own.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`commit`](Self::commit); [`Error::Invalid`] on a
+    /// read replica.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "auth", feature = "content"))))]
+    pub fn enable_commit_keys(&self) -> Result<()> {
+        if self.commit_keys_enabled() {
+            return Ok(());
+        }
+        match self.inner.core.define_collection(
+            &self.inner.engines,
+            EngineId::COMMIT_KEYS,
+            crate::commit_keys::NAME,
+            crate::commit_keys::DEFINITION,
+        ) {
+            // Enabled by a call racing this one.
+            Ok(_) | Err(Error::AlreadyExists { .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// True once [`enable_commit_keys`](Self::enable_commit_keys) has run
+    /// on this database.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "auth", feature = "content"))))]
+    #[must_use]
+    pub fn commit_keys_enabled(&self) -> bool {
+        self.inner.engines.commit_keys.get().is_some()
+    }
+
     fn commit_as<T, F>(&self, serializable: bool, f: &mut F) -> Result<T>
     where
         F: FnMut(&mut Transaction<'_>) -> Result<T>,
     {
+        let plan = Plan {
+            serializable,
+            attempts: ATTEMPTS,
+            key: None,
+        };
+        match self.commit_planned(&plan, f)? {
+            Committed::New(value) => Ok(value),
+            // No key, so never a duplicate.
+            Committed::Duplicate { .. } => Err(Error::Conflict),
+        }
+    }
+
+    fn commit_planned<T, F>(&self, plan: &Plan, f: &mut F) -> Result<Committed<T>>
+    where
+        F: FnMut(&mut Transaction<'_>) -> Result<T>,
+    {
         let started = std::time::Instant::now();
-        let result = self.commit_attempts(f, started, serializable);
+        let result = self.commit_attempts(f, started, plan);
         if let Err(err) = &result {
             self.inner.observers.error(err);
         }
@@ -2031,21 +2217,56 @@ impl Database {
         &self,
         f: &mut F,
         started: std::time::Instant,
-        serializable: bool,
-    ) -> Result<T>
+        plan: &Plan,
+    ) -> Result<Committed<T>>
     where
         F: FnMut(&mut Transaction<'_>) -> Result<T>,
     {
-        for attempt in 1..=ATTEMPTS {
+        #[cfg(any(feature = "auth", feature = "content"))]
+        let keys = match plan.key {
+            Some(digest) => Some((
+                self.inner.engines.commit_keys.get().ok_or_else(|| {
+                    Error::invalid(
+                        "commit keys",
+                        "are not enabled (Database::enable_commit_keys)",
+                    )
+                })?,
+                digest,
+            )),
+            None => None,
+        };
+        for attempt in 1..=plan.attempts {
             let snapshot = self.inner.core.snapshot();
+            // Looked up after the snapshot is taken: a commit with the key
+            // sequenced before it is in the store, and one after it
+            // conflicts with this one.
+            #[cfg(any(feature = "auth", feature = "content"))]
+            if let Some((engine, digest)) = keys {
+                if let Some(used) = engine.used(&digest, crate::core::now_ms())? {
+                    return Ok(Committed::Duplicate {
+                        position: Position(used.seq),
+                    });
+                }
+            }
             // The transaction ends before the snapshot, and both before a
             // pending reclaim, so neither holds back what it drops.
             let outcome = {
                 #[cfg(feature = "auth")]
                 let _committing = Committing::enter();
-                let mut tx = Transaction::new(self, snapshot.seq(), serializable);
+                let mut tx = Transaction::new(self, snapshot.seq(), plan.serializable);
                 let value = f(&mut tx);
                 value.map(|value| {
+                    // A transaction that staged nothing records no key.
+                    #[cfg(any(feature = "auth", feature = "content"))]
+                    if let Some((engine, digest)) = keys {
+                        if tx.staged().iter().any(|work| !work.is_empty()) {
+                            tx.key = Some(crate::commit_keys::KeyStaged::new(
+                                engine,
+                                digest,
+                                crate::core::now_ms(),
+                            ));
+                        }
+                    }
                     let committed =
                         self.inner
                             .core
@@ -2073,7 +2294,7 @@ impl Database {
                     for event in _security {
                         self.inner.observers.security(event);
                     }
-                    return Ok(value);
+                    return Ok(Committed::New(value));
                 }
                 Err(Attempt::Conflict) => {
                     self.inner.core.wait_for_sequenced();
@@ -2194,6 +2415,124 @@ impl Inner {
     }
 }
 
+/// How [`Database::commit_with`] runs a commit.
+///
+/// ```
+/// use nex_db::CommitOptions;
+/// let options = CommitOptions::new()
+///     .idempotency_key(b"request-0f3a")
+///     .attempts(8);
+/// ```
+#[derive(Clone)]
+pub struct CommitOptions {
+    key: Option<[u8; 32]>,
+    attempts: usize,
+    serializable: bool,
+    invalid: bool,
+}
+
+impl fmt::Debug for CommitOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The key's digest is no secret, but says nothing useful either.
+        f.debug_struct("CommitOptions")
+            .field("keyed", &self.key.is_some())
+            .field("attempts", &self.attempts)
+            .field("serializable", &self.serializable)
+            .finish()
+    }
+}
+
+impl Default for CommitOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommitOptions {
+    /// No key, the attempts of [`Database::commit`] (4), snapshot
+    /// isolation.
+    #[must_use]
+    pub fn new() -> Self {
+        CommitOptions {
+            key: None,
+            attempts: ATTEMPTS,
+            serializable: false,
+            invalid: false,
+        }
+    }
+
+    /// Commit at most once for `key` (1 to 128 bytes, such as a request
+    /// id) within the idempotency window. A key outside that length makes
+    /// [`Database::commit_with`] fail with [`Error::Invalid`]. Only a
+    /// digest of the key is stored.
+    #[must_use]
+    pub fn idempotency_key(mut self, key: &[u8]) -> Self {
+        match commit_key_digest(key) {
+            Ok(digest) => {
+                self.key = Some(digest);
+                self.invalid = false;
+            }
+            Err(_) => {
+                self.key = None;
+                self.invalid = true;
+            }
+        }
+        self
+    }
+
+    /// Run the closure at most `n` times when commits conflict (1 to 16;
+    /// default 4).
+    #[must_use]
+    pub fn attempts(mut self, n: usize) -> Self {
+        self.attempts = n.clamp(1, 16);
+        self
+    }
+
+    /// Check what the closure read too, as
+    /// [`Database::commit_serializable`] does.
+    #[must_use]
+    pub fn serializable(mut self, on: bool) -> Self {
+        self.serializable = on;
+        self
+    }
+}
+
+/// Longest idempotency key, in bytes.
+const MAX_COMMIT_KEY: usize = 128;
+
+/// The digest of an idempotency key.
+fn commit_key_digest(key: &[u8]) -> Result<[u8; 32]> {
+    if key.is_empty() || key.len() > MAX_COMMIT_KEY {
+        return Err(Error::invalid("idempotency key", "must be 1 to 128 bytes"));
+    }
+    let mut input = Vec::with_capacity(24 + key.len());
+    input.extend_from_slice(b"nex-db 2026 commit key\0");
+    input.extend_from_slice(key);
+    Ok(crypt_io::hash::blake3(&input))
+}
+
+/// What [`Database::commit_with`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Committed<T> {
+    /// The closure ran and its work committed (or it staged nothing), with
+    /// the closure's value.
+    New(T),
+    /// A commit already used the idempotency key within the window: the
+    /// closure did not run and nothing was written.
+    Duplicate {
+        /// The commit that used the key.
+        position: Position,
+    },
+}
+
+/// The settings of one call that commits.
+struct Plan {
+    serializable: bool,
+    attempts: usize,
+    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+    key: Option<[u8; 32]>,
+}
+
 /// One commit in progress, handed to the closure of [`Database::commit`].
 ///
 /// Each engine's operations are reached through its method
@@ -2212,6 +2551,9 @@ pub struct Transaction<'db> {
     /// Security events to raise once the commit lands.
     #[cfg(feature = "auth")]
     security: Vec<crate::SecurityEvent>,
+    /// The idempotency key of `commit_with`, once the closure staged work.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    key: Option<crate::commit_keys::KeyStaged<'db>>,
     /// One part per space touched.
     #[cfg(feature = "content")]
     content: Vec<ContentStaged<'db>>,
@@ -2235,6 +2577,8 @@ impl<'db> Transaction<'db> {
             auth: Vec::new(),
             #[cfg(feature = "auth")]
             security: Vec::new(),
+            #[cfg(any(feature = "auth", feature = "content"))]
+            key: None,
             #[cfg(feature = "content")]
             content: Vec::new(),
         }
@@ -2331,6 +2675,10 @@ impl<'db> Transaction<'db> {
         #[cfg(feature = "content")]
         for work in &self.content {
             staged.push(work);
+        }
+        #[cfg(any(feature = "auth", feature = "content"))]
+        if let Some(key) = &self.key {
+            staged.push(key);
         }
         staged
     }

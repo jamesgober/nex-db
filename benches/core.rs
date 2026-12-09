@@ -400,6 +400,46 @@ fn content(c: &mut Criterion) {
             assert!(found.is_empty());
         });
     });
+    // 1,000 posts, each with three of 20 tags (about 150 posts per tag); a
+    // post declaring two and sharing three tags with the rest.
+    db.content()
+        .define(nex_db::Type::new("post").terms("tags", "tag"))
+        .unwrap();
+    let tags: Vec<nex_db::EntityId> = db
+        .commit(|tx| {
+            (0..20)
+                .map(|_| tx.content().create(Entity::new("tag")))
+                .collect()
+        })
+        .unwrap();
+    let posts: Vec<nex_db::EntityId> = db
+        .commit(|tx| {
+            let mut content = tx.content();
+            (0..1_000usize)
+                .map(|i| {
+                    let own = [tags[i % 20], tags[(i / 20) % 20], tags[(i * 7 + 3) % 20]];
+                    content.put(Entity::new("post").field("tags", nex_db::Value::from(&own[..])))
+                })
+                .collect()
+        })
+        .unwrap();
+    let source = db
+        .content()
+        .put(
+            Entity::new("post")
+                .field(
+                    "tags",
+                    nex_db::Value::from(&[tags[1], tags[2], tags[3]][..]),
+                )
+                .field("related", nex_db::Value::from(&[posts[10], posts[20]][..])),
+        )
+        .unwrap();
+    c.bench_function("content/related_10", |b| {
+        b.iter(|| {
+            let found = db.content().related(black_box(source), 10).unwrap();
+            assert_eq!(found.len(), 10);
+        });
+    });
     let route_entity = route.entity();
     c.bench_function("content/get_warm", |b| {
         b.iter(|| db.content().get(black_box(route.entity())).unwrap());

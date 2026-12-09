@@ -374,15 +374,20 @@ impl Types {
 
     /// What deleting an entity does to field `field` of an entity of
     /// `kind` that refers to it: the declared rule, else
-    /// [`Rule::Restrict`].
+    /// [`Rule::Detach`] for the `related` field, else [`Rule::Restrict`].
     pub(crate) fn rule(&self, kind: &str, field: &str) -> Rule {
         // A variant goes with its original.
         if kind == super::assets::KIND && field == super::assets::VARIANT_OF {
             return Rule::Cascade;
         }
+        let fallback = if field == super::related::FIELD {
+            Rule::Detach
+        } else {
+            Rule::Restrict
+        };
         self.get(kind)
             .and_then(|t| t.rule(field))
-            .unwrap_or(Rule::Restrict)
+            .unwrap_or(fallback)
     }
 
     /// Refuse a declared field of `kind` holding a value of another kind.

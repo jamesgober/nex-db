@@ -6,6 +6,22 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-08
+
+An entity's routes can be listed, and moving a page moves the pages under it.
+
+### Added
+
+- `Content::routes(id) -> Vec<(site, path, RouteEntry)>`: every route that names the entity, sorted by site and path: its pages in each locale, the redirects to it (the 301s its moves left and those added with `add_redirect`), and the paths its trash or delete left gone. Never a canary, a draft path, or a path another entity has taken since. After an older version wrote, the open rebuilds the rows from the paths entities hold and the paths their revisions were published at; redirects added with `add_redirect` by a version before 0.9.27, and the 301 left at a path that version served only between two moves with no publish between, are not listed (they still redirect). Route rows hold a digest of the path, so those paths cannot be read back.
+
+### Changed
+
+- `set_path` and `set_path_in` move the entity's descendants in the page tree with it, in the same locale: each draft or published path under the old path moves to the same place under the new one (`/docs/intro` to `/guide/intro`), and each published path that moves leaves a 301. Paths elsewhere stay. When another page is served at a descendant's new path, the whole change is refused and nothing moves.
+
+### Storage
+
+- Content stores gain path rows (`H`, or `h` without an index key), sealed like routes, written with each route write, and the mark `\0meta/paths`. A store an older version wrote to, detected by the mark at open, gets rows for its heads' paths and its revisions' paths; rows a re-key by an older version left under a retired key are dropped first. 0.9.26 opens a database 0.9.27 has written and leaves the rows alone.
+
 ## [0.9.26] - 2026-12-08
 
 Old revisions can be brought back.
@@ -688,7 +704,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.26...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.27...HEAD
+[0.9.27]: https://github.com/jamesgober/nex-db/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/jamesgober/nex-db/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/jamesgober/nex-db/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/jamesgober/nex-db/compare/v0.9.23...v0.9.24

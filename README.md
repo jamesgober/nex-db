@@ -77,6 +77,8 @@ cargo run --example site
 
 Version 0.8, before 1.0: file formats and the API may still change, each change recorded in [`CHANGELOG.md`](./CHANGELOG.md) with how to migrate. The API through 1.0 is in [`docs/API.md`](./docs/API.md). The plan is in [`dev/PLAN.md`](./dev/PLAN.md) and the schedule in [`dev/ROADMAP.md`](./dev/ROADMAP.md).
 
+One gap after an upgrade to 0.9.27, or a return to it after running an older version: `routes(id)` finds a route through rows written with it, and rebuilds them at open from the paths entities hold now and the paths their revisions were published at. A redirect an older version added with `add_redirect`, or the 301 it left at a path served only between two moves with no publish between, is in neither, so `routes(id)` does not list it; the redirect itself still works. The route rows hold a digest of the path, not the path, so it cannot be read back from them.
+
 ## Documentation
 
 - [`docs/API.md`](./docs/API.md): the public API through 1.0, with the version each item arrives in.

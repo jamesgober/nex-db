@@ -1279,7 +1279,7 @@ redirects again is shortened, so a chain is never followed.
 | `set_path(id, path)`, `set_path_in(id, locale, path)` (tx) | P0 | the old path redirects with 301 |
 | `add_redirect(site, from, to: EntityId, status) -> Result<()>` (tx), `remove_route(site, path) -> Result<bool>` (tx) | P1 | 0.5; a redirect to an entity, never over a page; it stays when its target is deleted; `remove_route` takes away a redirect, gone marker, or canary, not a page. Redirects to other sites are the application's |
 | `add_canary(site, path) -> Result<()>` (tx) | defence | 0.6; a path nothing is served at: `resolve` answers `None` for it, as for any unknown path, and raises `SecurityEvent::CanaryRequested`; never over a page; a page published there later takes it over |
-| `routes(id) -> Result<Vec<(String, String)>>` | P2 | planned; every path of an entity |
+| `routes(id) -> Result<Vec<(String, String, RouteEntry)>>` | P2 | 0.9.27; every route that names the entity, as `(site, path, route)` sorted by site and path: its pages in each locale, the redirects to it (the 301s its moves left and those added with `add_redirect`), and the paths its trash or delete left gone; never a canary, a draft path, or a path another entity has taken since. After a version before 0.9.27 wrote, the rows are rebuilt at open from the paths entities and their revisions hold; redirects added with `add_redirect` by a version before 0.9.27, and the 301 left at a path that version served only between two moves with no publish between, are not listed (the redirects still work) |
 | `resolve_draft(site, path) -> Result<Option<RouteEntry>>` | P2 | 0.9.24; the route a preview serves, as if every entity being written, waiting for review, or published were published from its drafts: a page stays its entity's while a draft of it keeps the path, a draft takes the place of a redirect, gone marker, or canary, a page whose entity's drafts moved away redirects with 301, and among drafts of several entities at one path the entity created first answers; archived and trashed entities are left out; a draft page's `revision()` is the entity's newest. For editors only: `resolve` never answers a draft |
 
 Only published entities are routed. `RouteEntry::visibility()` tells the
@@ -1299,8 +1299,17 @@ by record id, with one store scan (`children(id)`, deprecated since 0.9.9,
 returns none on a read error);
 `ancestors(id)` gives the parent first and the root last. A parent is a
 reference that restricts: it cannot be deleted while it has children. A
-parent that would make a cycle, or a tree deeper than 64, is `Invalid`. The
-paths of descendants do not yet follow a move of their parent.
+parent that would make a cycle, or a tree deeper than 64, is `Invalid`.
+
+A path change (`set_path`, `set_path_in`) moves, in the same locale, every
+descendant's path that lies under the entity's old path (0.9.27): `/docs`
+to `/guide` takes `/docs/intro` to `/guide/intro`, and each published path
+that moves leaves a 301 as the entity's own does. A draft path and a
+published path move each on its own, so a draft moved elsewhere keeps its
+place; a descendant whose path lies elsewhere keeps it. When another page is
+served at a descendant's new path, the whole change is refused with
+`AlreadyExists` and nothing moves. Only descendants follow: an entity whose
+path lies under the old path but that is not in the subtree keeps it.
 
 Authors are an ordered list of up to 16 accounts shared by every locale:
 `Entity::author(account)`, `set_authors(id, &[AccountId])` (tx), and

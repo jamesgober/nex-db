@@ -20,6 +20,7 @@ pub(crate) mod lists;
 pub(crate) mod locale;
 #[cfg(all(test, nex_measure))]
 mod measure;
+mod paths;
 mod route_cache;
 pub(crate) mod schedule;
 pub(crate) mod seal;
@@ -141,6 +142,13 @@ const META_INDEXES: &[u8] = b"\0meta/indexes";
 /// before them (0.9.23 and earlier), or one such a build wrote to, has
 /// another value or none, and its rows are built again at open.
 const META_DRAFTS: &[u8] = b"\0meta/drafts";
+
+/// Key of the sequence number the path rows (`content::paths`) were last
+/// written at: equal to [`META_APPLIED`] when they follow every route
+/// write. A store from before them (0.9.26 and earlier), or one such a
+/// build wrote to, has another value or none: rows that no longer open are
+/// dropped and rows for the heads' paths are added at open.
+const META_PATHS: &[u8] = b"\0meta/paths";
 
 /// Heads read at a time when a store opens, and listing rows written at a
 /// time when they are built.
@@ -463,6 +471,10 @@ pub(crate) struct ContentEngine {
     /// types: a checkpoint then leaves [`META_INDEXES`] behind, so a crash
     /// before they are done builds them again at open.
     indexes_follow: AtomicBool,
+    /// False when the open could not check the path rows for ones no key
+    /// opens (this process held no keys): [`META_PATHS`] is then left
+    /// behind, so an open that holds the keys checks again.
+    paths_follow: bool,
     /// Entity head versions kept for running snapshots.
     versions: Versions,
     /// Published entries read lately, decoded.
@@ -552,7 +564,8 @@ impl ContentEngine {
             // says so in the first batch, before any of them changes.
             let legacy = any_row(&store, &route_prefix(collection))?
                 || any_row(&store, &lists::prefix(collection, false))?
-                || any_row(&store, &types::unique_prefix(collection, false))?;
+                || any_row(&store, &types::unique_prefix(collection, false))?
+                || any_row(&store, &paths::prefix(collection, false))?;
             let mut batch = Batch::new();
             put_applied(
                 &mut batch,
@@ -566,6 +579,7 @@ impl ContentEngine {
             store.write(batch)?;
             store.took_due(due);
             key_routes(&store, collection)?;
+            paths::key_rows(&store, collection)?;
         }
         let clean = store
             .keys()
@@ -601,6 +615,11 @@ impl ContentEngine {
             drop_rows(&store, &drafts::prefix(collection, false))?;
             drop_rows(&store, &drafts::prefix(collection, true))?;
         }
+        // Path rows cannot be built again whole (a redirect's path is in no
+        // other row): keep them, drop those a re-key by an older version
+        // left unreadable, and add rows for every head's paths.
+        let repath = read_mark(&store, META_PATHS)? != Some(applied);
+        let checked = repath && paths::drop_unreadable(&store, collection)?;
         let mut rows = Batch::new();
         let mut pending = 0;
         // Entities stored by 0.1 to 0.3 have no route records, and they and
@@ -647,7 +666,18 @@ impl ContentEngine {
                 if redraft {
                     let _ = drafts::put(&mut rows, store.index(), collection, &head);
                 }
-                if rebuild || reindex || redraft {
+                if repath {
+                    // The paths revisions were published at: where a move
+                    // made by an older build left a 301.
+                    let mut recorded = Vec::new();
+                    for (_, value) in store.scan_prefix(&revision_prefix(collection, head.rid))? {
+                        if let Some(path) = Revision::decode(&value, applied)?.body.path {
+                            recorded.push(path);
+                        }
+                    }
+                    let _ = paths::put(&mut rows, store.index(), collection, &head, &recorded)?;
+                }
+                if rebuild || reindex || redraft || repath {
                     pending += 1;
                     if pending == OPEN_PAGE {
                         store.write(std::mem::take(&mut rows))?;
@@ -693,10 +723,13 @@ impl ContentEngine {
         if redraft {
             rows.put(META_DRAFTS, applied.to_le_bytes());
         }
+        if checked {
+            rows.put(META_PATHS, applied.to_le_bytes());
+        }
         if convert {
             rows.put(META_KEYED, [1]);
         }
-        if rebuild || reindex || redraft {
+        if rebuild || reindex || redraft || repath {
             store.write(rows)?;
         }
         schedules.refresh(&store, collection)?;
@@ -751,6 +784,7 @@ impl ContentEngine {
             types: RwLock::new(types),
             type_index: Mutex::new(type_index),
             indexes_follow: AtomicBool::new(true),
+            paths_follow: !repath || checked,
             versions: Versions::new(),
             cache: EntryCache::new(shares.entry_cache),
             conflicts: ConflictTable::new(),
@@ -1724,17 +1758,38 @@ impl Engine for ContentEngine {
                 }
                 Op::PutRoute(site, path, value) => {
                     // Refuse a value that would not decode on a read.
-                    let _ = decode_route(value, seq)?;
+                    let entry = decode_route(value, seq)?;
                     let key = stored_route_key(self.store.index(), self.collection, site, path);
+                    let old = self.store.get(&key)?;
                     self.versions
-                        .record(&key, seq, Some(value), || self.store.get(&key))?;
+                        .record(&key, seq, Some(value), || Ok(old.clone()))?;
+                    let old = old.map(|v| decode_route(&v, seq)).transpose()?;
+                    paths::change(
+                        &mut batch,
+                        self.store.index(),
+                        self.collection,
+                        site,
+                        path,
+                        old.as_ref(),
+                        Some(&entry),
+                    )?;
                     batch.put(key, *value);
                     routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
                 Op::DeleteRoute(site, path) => {
                     let key = stored_route_key(self.store.index(), self.collection, site, path);
-                    self.versions
-                        .record(&key, seq, None, || self.store.get(&key))?;
+                    let old = self.store.get(&key)?;
+                    self.versions.record(&key, seq, None, || Ok(old.clone()))?;
+                    let old = old.map(|v| decode_route(&v, seq)).transpose()?;
+                    paths::change(
+                        &mut batch,
+                        self.store.index(),
+                        self.collection,
+                        site,
+                        path,
+                        old.as_ref(),
+                        None,
+                    )?;
                     batch.delete(key);
                     routes.push(((*site).to_owned(), (*path).to_owned()));
                 }
@@ -1799,6 +1854,9 @@ impl Engine for ContentEngine {
         put_applied(&mut batch, self.store.index().is_some(), seq);
         batch.put(META_LISTS, seq.to_le_bytes());
         batch.put(META_DRAFTS, seq.to_le_bytes());
+        if self.paths_follow {
+            batch.put(META_PATHS, seq.to_le_bytes());
+        }
         if !changes_types {
             batch.put(META_INDEXES, seq.to_le_bytes());
         }
@@ -1933,6 +1991,9 @@ impl Engine for ContentEngine {
             // No head changes here: the rows still follow every head.
             batch.put(META_LISTS, mark.to_le_bytes());
             batch.put(META_DRAFTS, mark.to_le_bytes());
+            if self.paths_follow {
+                batch.put(META_PATHS, mark.to_le_bytes());
+            }
             if self.indexes_follow.load(Ordering::Acquire) {
                 batch.put(META_INDEXES, mark.to_le_bytes());
             }
@@ -2881,14 +2942,37 @@ impl ContentTx<'_, '_> {
     /// changes, and when it is published, it moves at once and its old path
     /// becomes a 301 to it.
     ///
+    /// The entity's descendants in the page tree follow in the same locale:
+    /// each draft or published path of theirs under the entity's old path
+    /// moves to the same place under `path` (`/docs/intro` to
+    /// `/guide/intro`), a published one leaving a 301. Paths that lie
+    /// elsewhere stay.
+    ///
+    /// Costs one head read per descendant, and for each that moves a head
+    /// write and two route writes, in this transaction.
+    ///
     /// # Errors
     ///
     /// - [`Error::AlreadyExists`] (`what = "path"`) when another page is
-    ///   served at the path.
+    ///   served at the path, or at a descendant's new path; nothing moves.
     /// - [`Error::Invalid`] when the entity does not exist, has no such
-    ///   translation, or the path breaks its rule.
+    ///   translation, or the path (or a descendant's new one) breaks its
+    ///   rule.
     pub fn set_path_in(&mut self, rid: EntityId, locale: Locale, path: &str) -> Result<()> {
         let mut head = self.head(rid)?;
+        let before: Vec<String> = head
+            .variant(locale)
+            .map(|v| {
+                [
+                    v.draft.path.clone(),
+                    v.published.as_ref().and_then(|p| p.path.clone()),
+                ]
+            })
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|old| old != path)
+            .collect();
         self.patch_variant(&mut head, locale, Patch::new().path(path))?;
         self.check_free(&head.site, path, rid, locale)?;
         let old = head
@@ -2899,6 +2983,65 @@ impl ContentTx<'_, '_> {
             self.route_published(&head, locale, old.as_deref())?;
         }
         self.put_head(head)?;
+        if !before.is_empty() {
+            self.follow_path(rid, locale, &before, path)?;
+        }
+        Ok(())
+    }
+
+    /// Move the paths of `rid`'s descendants in `locale` that lie under one
+    /// of `before` (its old paths) to the same place under `path`: a draft
+    /// path and a published path each on its own, the published one leaving
+    /// a 301 as [`set_path_in`](Self::set_path_in) does. A descendant whose
+    /// path lies elsewhere keeps it, and so do its own descendants unless
+    /// theirs lie under `before`.
+    fn follow_path(
+        &mut self,
+        rid: EntityId,
+        locale: Locale,
+        before: &[String],
+        path: &str,
+    ) -> Result<()> {
+        let base = path.strip_suffix('/').unwrap_or(path);
+        let moved = |old: Option<&str>| -> Option<String> {
+            let old = old?;
+            before.iter().find_map(|from| {
+                let rest = old.strip_prefix(from.as_str())?;
+                rest.starts_with('/').then(|| format!("{base}{rest}"))
+            })
+        };
+        // The tree is at most 64 deep and has no cycle, so the walk ends.
+        let mut parents = vec![rid];
+        while let Some(parent) = parents.pop() {
+            for child in self.referrers(parent)? {
+                let mut head = self.head(child)?;
+                if head.parent != Some(parent) {
+                    continue;
+                }
+                parents.push(child);
+                let Some(variant) = head.variant(locale) else {
+                    continue;
+                };
+                let draft = moved(variant.draft.path.as_deref());
+                let published = moved(variant.published.as_ref().and_then(|p| p.path.as_deref()));
+                if draft.is_none() && published.is_none() {
+                    continue;
+                }
+                if let Some(new) = &draft {
+                    self.patch_variant(&mut head, locale, Patch::new().path(new))?;
+                }
+                if let Some(new) = &published {
+                    entity::check_path(new)?;
+                    self.check_free(&head.site, new, child, locale)?;
+                    let old = head
+                        .variant_mut(locale)
+                        .and_then(|v| v.published.as_mut())
+                        .and_then(|p| p.path.replace(new.clone()));
+                    self.route_published(&head, locale, old.as_deref())?;
+                }
+                self.put_head(head)?;
+            }
+        }
         Ok(())
     }
 
@@ -3676,6 +3819,40 @@ impl Content<'_> {
     pub fn resolve(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
         let route = self.engine().route_at(site, path, self.db.visible())?;
         Ok(served(self.db.observers(), route))
+    }
+
+    /// Every route that names the entity `rid`: the pages it is served at
+    /// in each locale, the redirects to it, and the paths its trash or
+    /// delete left gone, as `(site, path, route)` sorted by site and path.
+    /// Canaries are not listed.
+    ///
+    /// After a version before 0.9.27 wrote to the database, the open
+    /// rebuilds the rows this reads from the paths entities hold and the
+    /// paths their revisions were published at. A redirect that version
+    /// added with `add_redirect`, or left at a path it served only between
+    /// two moves with no publish between, is in neither and is not listed,
+    /// though it still redirects: route rows hold a digest of the path.
+    ///
+    /// Reads the last visible commit: one range of the entity's path rows,
+    /// then the route at each.
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve`](Self::resolve).
+    pub fn routes(&self, rid: EntityId) -> Result<Vec<(String, String, RouteEntry)>> {
+        let engine = self.engine();
+        let at = self.db.visible();
+        let mut out = Vec::new();
+        for (site, path) in paths::candidates(&engine.store, engine.collection, rid)? {
+            if let Some(route) = engine.route_at(&site, &path, at)? {
+                if paths::owner(&route) == Some(rid) {
+                    out.push((site, path, route));
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        Ok(out)
     }
 
     /// The route at `path` on `site` for a preview: the site as it would
@@ -5323,6 +5500,83 @@ mod tests {
             .resolve_draft(crate::DEFAULT_SITE, "/d")
             .unwrap();
         assert_eq!(route.map(|r| r.entity()), Some(rid));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Path rows a store lacks (one a version before 0.9.27 wrote to) are
+    /// added at open for the paths the heads and revisions hold: the page,
+    /// the gone path, and the 301 a move left at a published path come
+    /// back; a redirect added with `add_redirect` is in neither and is not
+    /// listed, and a row no held key opens is dropped.
+    #[test]
+    fn test_path_rows_missing_from_a_store_are_added_at_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-paths-open-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let site = crate::DEFAULT_SITE;
+        let (rid, gone, collection) = {
+            let db = crate::Database::open(&dir).unwrap();
+            let content = db.content();
+            let rid = content.create(Entity::new("page").path("/a")).unwrap();
+            let _ = content.publish(rid).unwrap();
+            content.set_path(rid, "/b").unwrap();
+            content.add_redirect(site, "/r", rid, 301).unwrap();
+            let gone = content.create(Entity::new("page").path("/g")).unwrap();
+            let _ = content.publish(gone).unwrap();
+            content.trash(gone).unwrap();
+            assert_eq!(content.routes(rid).unwrap().len(), 3);
+            assert_eq!(content.routes(gone).unwrap().len(), 1);
+            (rid, gone, content.engine().collection())
+        };
+        {
+            let store = Lsm::open(dir.join("content").join("store")).unwrap();
+            let mut batch = lsm_db::Batch::new();
+            let mut rows = 0;
+            for prefix in [
+                paths::prefix(collection, true),
+                paths::prefix(collection, false),
+            ] {
+                for (key, _) in store.scan_prefix(&prefix).unwrap() {
+                    batch.delete(key);
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, 4);
+            // A row no held key opens, as a re-key by an older version
+            // leaves one: dropped at the open.
+            let mut stale = paths::prefix(collection, true);
+            stale.extend_from_slice(rid.as_bytes());
+            stale.extend_from_slice(&[7; 32]);
+            batch.put(&stale, [1; 64]);
+            batch.delete(META_PATHS);
+            store.write(batch).unwrap();
+            store.flush().unwrap();
+        }
+        let db = crate::Database::open(&dir).unwrap();
+        {
+            let content = db.content();
+            let store = &content.engine().store;
+            let mut stale = paths::prefix(collection, true);
+            stale.extend_from_slice(rid.as_bytes());
+            stale.extend_from_slice(&[7; 32]);
+            assert!(store.lsm().get(&stale).unwrap().is_none());
+        }
+        let listed = |rid| -> Vec<String> {
+            db.content()
+                .routes(rid)
+                .unwrap()
+                .into_iter()
+                .map(|(s, p, _)| {
+                    assert_eq!(s, site);
+                    p
+                })
+                .collect()
+        };
+        assert_eq!(listed(rid), ["/a", "/b"]);
+        assert_eq!(listed(gone), ["/g"]);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

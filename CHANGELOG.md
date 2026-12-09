@@ -12,7 +12,7 @@ An entity's routes can be listed, and moving a page moves the pages under it.
 
 ### Added
 
-- `Content::routes(id) -> Vec<(site, path, RouteEntry)>`: every route that names the entity, sorted by site and path: its pages in each locale, the redirects to it (the 301s its moves left and those added with `add_redirect`), and the paths its trash or delete left gone. Never a canary, a draft path, or a path another entity has taken since. Redirects made by a version before 0.9.27 are not listed.
+- `Content::routes(id) -> Vec<(site, path, RouteEntry)>`: every route that names the entity, sorted by site and path: its pages in each locale, the redirects to it (the 301s its moves left and those added with `add_redirect`), and the paths its trash or delete left gone. Never a canary, a draft path, or a path another entity has taken since. After an older version wrote, the open rebuilds the rows from the paths entities hold and the paths their revisions were published at; redirects added with `add_redirect` by a version before 0.9.27, and the 301 left at a path that version served only between two moves with no publish between, are not listed (they still redirect). Route rows hold a digest of the path, so those paths cannot be read back.
 
 ### Changed
 
@@ -20,7 +20,7 @@ An entity's routes can be listed, and moving a page moves the pages under it.
 
 ### Storage
 
-- Content stores gain path rows (`H`, or `h` without an index key), sealed like routes, written with each route write, and the mark `\0meta/paths`. A store from an older version gets rows for its heads' paths at its first open. 0.9.26 and older open a database 0.9.27 has written and ignore the rows.
+- Content stores gain path rows (`H`, or `h` without an index key), sealed like routes, written with each route write, and the mark `\0meta/paths`. A store an older version wrote to, detected by the mark at open, gets rows for its heads' paths and its revisions' paths; rows a re-key by an older version left under a retired key are dropped first. 0.9.26 opens a database 0.9.27 has written and leaves the rows alone.
 
 ## [0.9.26] - 2026-12-08
 

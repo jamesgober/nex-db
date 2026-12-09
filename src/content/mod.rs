@@ -667,7 +667,15 @@ impl ContentEngine {
                     let _ = drafts::put(&mut rows, store.index(), collection, &head);
                 }
                 if repath {
-                    let _ = paths::put(&mut rows, store.index(), collection, &head)?;
+                    // The paths revisions were published at: where a move
+                    // made by an older build left a 301.
+                    let mut recorded = Vec::new();
+                    for (_, value) in store.scan_prefix(&revision_prefix(collection, head.rid))? {
+                        if let Some(path) = Revision::decode(&value, applied)?.body.path {
+                            recorded.push(path);
+                        }
+                    }
+                    let _ = paths::put(&mut rows, store.index(), collection, &head, &recorded)?;
                 }
                 if rebuild || reindex || redraft || repath {
                     pending += 1;
@@ -3816,9 +3824,14 @@ impl Content<'_> {
     /// Every route that names the entity `rid`: the pages it is served at
     /// in each locale, the redirects to it, and the paths its trash or
     /// delete left gone, as `(site, path, route)` sorted by site and path.
-    /// Canaries are not listed. Redirects made by a version before 0.9.27
-    /// are not listed either: their paths are kept in no row this version
-    /// can read back.
+    /// Canaries are not listed.
+    ///
+    /// After a version before 0.9.27 wrote to the database, the open
+    /// rebuilds the rows this reads from the paths entities hold and the
+    /// paths their revisions were published at. A redirect that version
+    /// added with `add_redirect`, or left at a path it served only between
+    /// two moves with no publish between, is in neither and is not listed,
+    /// though it still redirects: route rows hold a digest of the path.
     ///
     /// Reads the last visible commit: one range of the entity's path rows,
     /// then the route at each.
@@ -5492,9 +5505,10 @@ mod tests {
     }
 
     /// Path rows a store lacks (one a version before 0.9.27 wrote to) are
-    /// added at open for the paths the heads hold: the page and the gone
-    /// paths come back; a redirect made without a row is not listed, and a
-    /// row no held key opens is dropped.
+    /// added at open for the paths the heads and revisions hold: the page,
+    /// the gone path, and the 301 a move left at a published path come
+    /// back; a redirect added with `add_redirect` is in neither and is not
+    /// listed, and a row no held key opens is dropped.
     #[test]
     fn test_path_rows_missing_from_a_store_are_added_at_open() {
         let dir = std::env::temp_dir().join(format!(
@@ -5509,10 +5523,11 @@ mod tests {
             let rid = content.create(Entity::new("page").path("/a")).unwrap();
             let _ = content.publish(rid).unwrap();
             content.set_path(rid, "/b").unwrap();
+            content.add_redirect(site, "/r", rid, 301).unwrap();
             let gone = content.create(Entity::new("page").path("/g")).unwrap();
             let _ = content.publish(gone).unwrap();
             content.trash(gone).unwrap();
-            assert_eq!(content.routes(rid).unwrap().len(), 2);
+            assert_eq!(content.routes(rid).unwrap().len(), 3);
             assert_eq!(content.routes(gone).unwrap().len(), 1);
             (rid, gone, content.engine().collection())
         };
@@ -5529,7 +5544,7 @@ mod tests {
                     rows += 1;
                 }
             }
-            assert_eq!(rows, 3);
+            assert_eq!(rows, 4);
             // A row no held key opens, as a re-key by an older version
             // leaves one: dropped at the open.
             let mut stale = paths::prefix(collection, true);
@@ -5560,7 +5575,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(listed(rid), ["/b"]);
+        assert_eq!(listed(rid), ["/a", "/b"]);
         assert_eq!(listed(gone), ["/g"]);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);

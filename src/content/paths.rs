@@ -13,9 +13,13 @@
 //! the route at its path names the entity now. A route that passes to
 //! another entity drops the old entity's row when the store held it before
 //! the commit; one a single commit wrote twice may leave a row the reader
-//! skips. Rows written by versions before 0.9.27 do not exist: a store opened
-//! after one of them wrote gets rows for its entities' current paths from
-//! their heads, and redirects made by that version are not listed.
+//! skips. Versions before 0.9.27 write no rows: a store opened after one of
+//! them wrote gets rows from its heads (their published, draft, and gone
+//! paths) and their revisions (the paths each was published at, which a
+//! later move leaves as a 301). A redirect that version added with
+//! `add_redirect`, or left at a path it served only between two moves with
+//! no publish between, is in no head or revision, and is not listed: route
+//! rows hold a digest of the path, not the path.
 
 use super::{
     entity::{Head, RouteEntry, RouteKind},
@@ -118,13 +122,15 @@ pub(crate) fn change(
 }
 
 /// Put into `batch` rows for the paths `head` sets, published, in a draft,
-/// or left gone by a trash (a rebuild: the reader keeps only those a route
-/// names). Returns how many.
+/// or left gone by a trash, and for `recorded` (the paths its revisions were
+/// published at, where a move leaves a 301): a rebuild, so the reader keeps
+/// only those a route names. Returns how many.
 pub(crate) fn put(
     batch: &mut Batch,
     index: Option<&IndexKey>,
     collection: u32,
     head: &Head,
+    recorded: &[String],
 ) -> Result<usize> {
     let mut paths: Vec<&str> = head
         .variants
@@ -137,6 +143,7 @@ pub(crate) fn put(
         })
         .flatten()
         .chain(head.gone.iter().map(|(_, path)| path.as_str()))
+        .chain(recorded.iter().map(String::as_str))
         .collect();
     paths.sort_unstable();
     paths.dedup();

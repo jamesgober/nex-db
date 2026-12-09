@@ -10,6 +10,7 @@
 //! Staging computes every record a commit writes (heads, revisions, routes);
 //! `apply` stores them as they are, so a replay writes the same bytes.
 
+pub(crate) mod assets;
 mod cache;
 mod drafts;
 pub(crate) mod entity;
@@ -158,6 +159,11 @@ const META_DRAFTS: &[u8] = b"\0meta/drafts";
 /// build wrote to, has another value or none: rows that no longer open are
 /// dropped and rows for the heads' paths are added at open.
 const META_PATHS: &[u8] = b"\0meta/paths";
+
+/// The applied mark at which the asset hash rows were last written: equal
+/// to [`META_APPLIED`] when they follow every head. A store from before
+/// them, or one an older build wrote to, has them written again at open.
+const META_ASSETS: &[u8] = b"\0meta/assets";
 
 /// Heads read at a time when a store opens, and listing rows written at a
 /// time when they are built.
@@ -624,6 +630,12 @@ impl ContentEngine {
             drop_rows(&store, &drafts::prefix(collection, false))?;
             drop_rows(&store, &drafts::prefix(collection, true))?;
         }
+        // The same for the asset hash rows.
+        let reasset = convert || read_mark(&store, META_ASSETS)? != Some(applied);
+        if reasset {
+            drop_rows(&store, &assets::prefix(collection, false))?;
+            drop_rows(&store, &assets::prefix(collection, true))?;
+        }
         // Path rows cannot be built again whole (a redirect's path is in no
         // other row): keep them, drop those a re-key by an older version
         // left unreadable, and add rows for every head's paths.
@@ -675,6 +687,9 @@ impl ContentEngine {
                 if redraft {
                     let _ = drafts::put(&mut rows, store.index(), collection, &head);
                 }
+                if reasset {
+                    let _ = assets::put(&mut rows, store.index(), collection, &head);
+                }
                 if repath {
                     // The paths revisions were published at: where a move
                     // made by an older build left a 301.
@@ -686,7 +701,7 @@ impl ContentEngine {
                     }
                     let _ = paths::put(&mut rows, store.index(), collection, &head, &recorded)?;
                 }
-                if rebuild || reindex || redraft || repath {
+                if rebuild || reindex || redraft || reasset || repath {
                     pending += 1;
                     if pending == OPEN_PAGE {
                         store.write(std::mem::take(&mut rows))?;
@@ -732,13 +747,16 @@ impl ContentEngine {
         if redraft {
             rows.put(META_DRAFTS, applied.to_le_bytes());
         }
+        if reasset {
+            rows.put(META_ASSETS, applied.to_le_bytes());
+        }
         if checked {
             rows.put(META_PATHS, applied.to_le_bytes());
         }
         if convert {
             rows.put(META_KEYED, [1]);
         }
-        if rebuild || reindex || redraft || repath {
+        if rebuild || reindex || redraft || reasset || repath {
             store.write(rows)?;
         }
         schedules.refresh(&store, collection)?;
@@ -1091,6 +1109,37 @@ impl ContentEngine {
         Ok(moved.or(route))
     }
 
+    /// The assets whose drafts hold `hash` at `at`, oldest first.
+    fn assets_with_hash(&self, hash: &[u8; 32], at: Seq) -> Result<Vec<EntityId>> {
+        let mut out = Vec::new();
+        for rid in assets::with_hash(&self.store, self.collection, hash)? {
+            if self
+                .head_at(rid, at)?
+                .is_some_and(|head| assets::holds(&head, hash))
+            {
+                out.push(rid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The variants of asset `original` at `at`, with their names.
+    fn asset_variants(&self, original: EntityId, at: Seq) -> Result<Vec<(String, EntityId)>> {
+        let mut out = Vec::new();
+        for rid in self.stored_referrers(original)? {
+            if rid == original {
+                continue;
+            }
+            if let Some(name) = self
+                .head_at(rid, at)?
+                .and_then(|head| assets::variant_name(&head, original))
+            {
+                out.push((name, rid));
+            }
+        }
+        Ok(out)
+    }
+
     /// The space's default locale, without copying the settings.
     fn default_locale(&self) -> Locale {
         self.space
@@ -1196,6 +1245,13 @@ impl ContentEngine {
         )?;
         let _ = tree::change(batch, self.collection, old.as_ref(), head);
         drafts::change(
+            batch,
+            self.store.index(),
+            self.collection,
+            old.as_ref(),
+            head,
+        );
+        assets::change(
             batch,
             self.store.index(),
             self.collection,
@@ -1975,6 +2031,7 @@ impl Engine for ContentEngine {
         put_applied(&mut batch, self.store.index().is_some(), seq);
         batch.put(META_LISTS, seq.to_le_bytes());
         batch.put(META_DRAFTS, seq.to_le_bytes());
+        batch.put(META_ASSETS, seq.to_le_bytes());
         if self.paths_follow {
             batch.put(META_PATHS, seq.to_le_bytes());
         }
@@ -2112,6 +2169,7 @@ impl Engine for ContentEngine {
             // No head changes here: the rows still follow every head.
             batch.put(META_LISTS, mark.to_le_bytes());
             batch.put(META_DRAFTS, mark.to_le_bytes());
+            batch.put(META_ASSETS, mark.to_le_bytes());
             if self.paths_follow {
                 batch.put(META_PATHS, mark.to_le_bytes());
             }
@@ -2513,6 +2571,9 @@ impl ContentTx<'_, '_> {
         for variant in &head.variants {
             types.check(&head.kind, &variant.draft)?;
         }
+        if head.kind == assets::KIND {
+            assets::check_head(&head)?;
+        }
         head.updated_ms = now_ms();
         head.status = match head.status {
             Status::Draft | Status::Review if head.is_published() => Status::Published,
@@ -2525,6 +2586,7 @@ impl ContentTx<'_, '_> {
             None => self.stored_refs(head.rid)?,
         };
         self.check_terms(&types, &head, &old)?;
+        self.check_original(&head, &old)?;
         self.link(head.rid, &old, &refs)?;
         let key = entity_key(self.staged.engine.collection, head.rid);
         match self.staged.heads.iter_mut().find(|h| h.rid == head.rid) {
@@ -2557,6 +2619,40 @@ impl ContentTx<'_, '_> {
                         return Err(Error::invalid("field value", "a term of another taxonomy"));
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse an asset that is a variant of itself or of an entity that is
+    /// not an asset. An original already referred to (in `old`) is not
+    /// read again.
+    fn check_original(&self, head: &Head, old: &[EntityId]) -> Result<()> {
+        if head.kind != assets::KIND {
+            return Ok(());
+        }
+        for variant in &head.variants {
+            let Some(original) = assets::original_of(&variant.draft.fields) else {
+                continue;
+            };
+            if original == head.rid {
+                return Err(Error::invalid("asset", "a variant of itself"));
+            }
+            if old.contains(&original) {
+                continue;
+            }
+            self.staged
+                .note(entity_key(self.staged.engine.collection, original));
+            let kind = match self.staged.heads.iter().find(|h| h.rid == original) {
+                Some(h) => Some(h.kind.clone()),
+                None => self.staged.engine.head(original)?.map(|h| h.kind),
+            };
+            // An original that does not exist is refused by `link`.
+            if kind.is_some_and(|k| k != assets::KIND) {
+                return Err(Error::invalid(
+                    "asset",
+                    "a variant of an entity that is not an asset",
+                ));
             }
         }
         Ok(())
@@ -4774,6 +4870,46 @@ impl Content<'_> {
         Ok(out)
     }
 
+    /// The assets whose working drafts hold the media hash `hash`, in any
+    /// locale and status (the trash included), oldest first, at most 64:
+    /// to find a file already stored before storing it again. Reads the
+    /// last visible commit; one range of the hash index, then each
+    /// candidate's head.
+    ///
+    /// ```
+    /// use nex_db::{Asset, Entity};
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-doc-hash-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// # let db = nex_db::open(&dir)?;
+    /// let hash = [3; 32];
+    /// let id = match db.content().assets_with_hash(&hash)?.first() {
+    ///     Some(&stored) => stored,
+    ///     None => db.content().create(Asset::new("application/pdf", 90_112, hash).into())?,
+    /// };
+    /// assert_eq!(db.content().assets_with_hash(&hash)?, vec![id]);
+    /// # drop(db);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok::<(), nex_db::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get).
+    pub fn assets_with_hash(&self, hash: &[u8; 32]) -> Result<Vec<EntityId>> {
+        self.engine().assets_with_hash(hash, self.db.visible())
+    }
+
+    /// The variants of asset `rid`, each with its name: the assets whose
+    /// `variant_of` (in their own locale) is `rid`, sorted by record id.
+    /// Reads the reference records, then each one's head.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get).
+    pub fn variants(&self, rid: EntityId) -> Result<Vec<(String, EntityId)>> {
+        self.engine().asset_variants(rid, self.db.visible())
+    }
+
     /// The children of `rid` in the page tree, in any status, lowest
     /// [`order`](crate::Entry::order) first (ties by record id): for menus
     /// and section pages. One store scan; read each with
@@ -6235,6 +6371,49 @@ mod tests {
             .resolve_draft(crate::DEFAULT_SITE, "/d")
             .unwrap();
         assert_eq!(route.map(|r| r.entity()), Some(rid));
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Asset hash rows a store lacks (one a version before 0.9.32 wrote
+    /// to) are built from the heads at open.
+    #[test]
+    fn test_asset_hash_rows_missing_from_a_store_are_built_at_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-content-assets-open-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let hash = [4; 32];
+        let (rid, collection) = {
+            let db = crate::Database::open(&dir).unwrap();
+            let rid = db
+                .content()
+                .create(assets::Asset::new("image/png", 3, hash).into())
+                .unwrap();
+            assert_eq!(db.content().assets_with_hash(&hash).unwrap(), [rid]);
+            (rid, db.content().engine().collection())
+        };
+        {
+            let store = Lsm::open(dir.join("content").join("store")).unwrap();
+            let mut batch = lsm_db::Batch::new();
+            let mut rows = 0;
+            for prefix in [
+                assets::prefix(collection, true),
+                assets::prefix(collection, false),
+            ] {
+                for (key, _) in store.scan_prefix(&prefix).unwrap() {
+                    batch.delete(key);
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, 1);
+            batch.delete(META_ASSETS);
+            store.write(batch).unwrap();
+            store.flush().unwrap();
+        }
+        let db = crate::Database::open(&dir).unwrap();
+        assert_eq!(db.content().assets_with_hash(&hash).unwrap(), [rid]);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

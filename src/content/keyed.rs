@@ -37,6 +37,9 @@ pub(crate) const LIST_TAG: u8 = b'I';
 /// Store tag of draft route rows under keyed digests (`d` without an
 /// index key).
 pub(crate) const DRAFT_TAG: u8 = b'D';
+/// Store tag of asset hash rows under keyed digests (`a` without an index
+/// key).
+pub(crate) const ASSET_TAG: u8 = b'A';
 
 /// Bytes of a digest.
 pub(crate) const DIGEST: usize = 32;

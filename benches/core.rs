@@ -371,6 +371,35 @@ fn content(c: &mut Criterion) {
                 .unwrap()
         });
     });
+    // Assets found by the hash of their media: one range of the hash
+    // index, then the head. 1,000 assets, each its own file.
+    db.commit(|tx| {
+        let mut content = tx.content();
+        for i in 0..1_000u32 {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&i.to_le_bytes());
+            let _ = content.create(nex_db::Asset::new("image/png", 4_096, hash).into())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut stored = [0; 32];
+    stored[..4].copy_from_slice(&500u32.to_le_bytes());
+    c.bench_function("content/assets_with_hash", |b| {
+        b.iter(|| {
+            let found = db.content().assets_with_hash(black_box(&stored)).unwrap();
+            assert_eq!(found.len(), 1);
+        });
+    });
+    c.bench_function("content/assets_with_hash_missing", |b| {
+        b.iter(|| {
+            let found = db
+                .content()
+                .assets_with_hash(black_box(&[0xEE; 32]))
+                .unwrap();
+            assert!(found.is_empty());
+        });
+    });
     let route_entity = route.entity();
     c.bench_function("content/get_warm", |b| {
         b.iter(|| db.content().get(black_box(route.entity())).unwrap());

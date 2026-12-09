@@ -6,6 +6,29 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.32] - 2026-12-09
+
+Assets: images, video, audio, and documents as entities of type `asset`, found by the hash of their media.
+
+### Upgrading
+
+- An entity of type `asset` stored by an earlier version without the asset fields reads as before (`Entry::asset()` is `None` for it), and its next write must give them: every write of an `asset` entity is now checked.
+- Nothing to enable and no one-way step: 0.9.31 opens a database 0.9.32 wrote, and its changes to assets are picked up when 0.9.32 opens it again.
+
+### Added
+
+- `Asset` builder: `Asset::new(media_type, size, hash)`, `.dimensions`, `.duration`, `.focal_point`, `.alt`, `.caption`, `.credit`, `.variant_of`, made into an `Entity` with `Entity::from`. The media bytes are the application's; the asset holds their 32-byte hash.
+- Every write of an entity of type `asset` checks its fields (`Error::Invalid { field: "asset" }`): a media type, a size, and a hash are needed; dimensions and the focal point come in pairs and in range.
+- `Entry::asset() -> Option<AssetInfo>` reads the fields back, alt text, caption, and credit in the entry's locale.
+- `Content::assets_with_hash(&[u8; 32])`: the assets whose working drafts hold the hash, in any locale and status, oldest first, at most 64, to find a file already stored. From a hash index written with each asset; under the space's index key it holds a keyed digest of the hash, not the hash. A store an earlier version wrote to has the index built at its next open.
+- `Content::variants(id)`: an asset's variants with their names. A variant's `variant_of` reference is deleted with its original (`Rule::Cascade`), whatever the type declares.
+
+### Tests
+
+- `tests/assets.rs`: every field read back and after a reopen; bad assets refused at create, draft save, and translation; alt text per locale; the hash index across a new file, a translation, the trash, a delete, and a reopen; variants listed, refused for a page, a missing entity, and itself, and deleted with the original; two assets each the other's variant deleted together.
+- Unit tests: the field checks, the rows following the hash, a keyed row holding no part of the hash, and rows a store lacks built at open.
+- `tests/commit_keys.rs`: the window test no longer fails on a slow run whose write landed past the window before the reopen.
+
 ## [0.9.31] - 2026-12-09
 
 Sealed audit records: the auth audit chain's events and accounts encrypted at rest.
@@ -781,7 +804,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.31...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.32...HEAD
+[0.9.32]: https://github.com/jamesgober/nex-db/compare/v0.9.31...v0.9.32
 [0.9.31]: https://github.com/jamesgober/nex-db/compare/v0.9.30...v0.9.31
 [0.9.30]: https://github.com/jamesgober/nex-db/compare/v0.9.29...v0.9.30
 [0.9.29]: https://github.com/jamesgober/nex-db/compare/v0.9.28...v0.9.29

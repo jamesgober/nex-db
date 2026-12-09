@@ -191,6 +191,7 @@ pub use crate::auth::{
 #[cfg_attr(docsrs, doc(cfg(feature = "content")))]
 pub use crate::content::{
     CompactDue, Content, ContentRead, ContentTx, Stream,
+    assets::{Asset, AssetInfo},
     entity::{
         Action, DEFAULT_SITE, Entity, Entry, Patch, RevisionInfo, RouteEntry, RouteKind, Status,
         Value, Visibility,

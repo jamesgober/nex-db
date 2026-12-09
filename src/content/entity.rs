@@ -1502,6 +1502,13 @@ impl Entry {
             .map(|(_, v)| v)
     }
 
+    /// The asset's fields, for an entry of type `asset` (0.9.32); `None`
+    /// for any other type.
+    #[must_use]
+    pub fn asset(&self) -> Option<super::assets::AssetInfo> {
+        super::assets::info(self.kind(), &self.shared.fields)
+    }
+
     /// Every field, in the order they were set.
     pub fn fields(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.shared.fields.iter().map(|(n, v)| (n.as_str(), v))

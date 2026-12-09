@@ -313,10 +313,14 @@ impl Core {
             return Err(Error::invalid("collection name", "must be 1 to 64 bytes"));
         }
         // Any collection of the engine checks a definition the same way.
-        let hosted = engines
-            .get(engine, default_collection(engine))
-            .ok_or_else(|| Error::invalid("engine", "not hosted by this database"))?;
-        hosted.define(definition)?;
+        // The commit keys engine has no collection before its first, so
+        // it checks the definition as it hosts the collection.
+        if engine != EngineId::COMMIT_KEYS {
+            let hosted = engines
+                .get(engine, default_collection(engine))
+                .ok_or_else(|| Error::invalid("engine", "not hosted by this database"))?;
+            hosted.define(definition)?;
+        }
         let _defining = self.defining.lock().unwrap_or_else(PoisonError::into_inner);
         if self.catalog.named(name).is_some() {
             return Err(Error::AlreadyExists { what: "collection" });
@@ -578,9 +582,12 @@ impl Core {
         let time_ms = super::now_ms().max(state.last_ms);
         let mut record = RecordWriter::new(seq, kind, class, &ids, time_ms, Vec::new())?;
         for work in staged {
-            let format = self
-                .engine(engines, work.engine(), work.collection())?
-                .format();
+            let format = match work.format() {
+                Some(format) => format,
+                None => self
+                    .engine(engines, work.engine(), work.collection())?
+                    .format(),
+            };
             let flags = if work.sealed() { record::SEALED } else { 0 };
             let body = record.begin_section(work.engine(), flags, format, work.collection())?;
             // An engine that checks for conflicts as it encodes (split

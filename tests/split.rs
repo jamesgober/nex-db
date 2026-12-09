@@ -408,6 +408,34 @@ fn test_external_identities() {
     assert_eq!(db.auth().find_external("github", "77").unwrap(), None);
 }
 
+/// Keyed commits with auth in its own process: the keys stay in the
+/// application's process, and a commit of both engines under a key lands
+/// once, across a reopen.
+fn test_commit_keys_while_split() {
+    use nex_db::{CommitOptions, Committed};
+    let t = TempDir::new("commit-keys");
+    let dir = t.at("db");
+    let db = split(&dir);
+    db.enable_commit_keys().unwrap();
+    let options = CommitOptions::new().idempotency_key(b"sign-up-7");
+    let sign_up = |db: &Database| {
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        db.commit_with(options.clone(), |tx| {
+            let account = tx.auth().create_account("kim@example.com", &hash)?;
+            let _ = tx.content().put(Entity::new("page").path("/welcome"))?;
+            Ok(account)
+        })
+        .unwrap()
+    };
+    let first = sign_up(&db);
+    assert!(matches!(first, Committed::New(_)));
+    let position = db.position();
+    assert_eq!(sign_up(&db), Committed::Duplicate { position });
+    drop(db);
+    let db = split(&dir);
+    assert_eq!(sign_up(&db), Committed::Duplicate { position });
+}
+
 fn test_erase_account() {
     let t = TempDir::new("erase");
     let db = split(&t.at("db"));
@@ -1418,6 +1446,7 @@ fn test_device_bound_sessions_while_split() {
 
 const TESTS: &[Test] = &[
     ("external_identities", test_external_identities),
+    ("commit_keys_while_split", test_commit_keys_while_split),
     (
         "sign_up_across_engines_reopens_in_either_mode",
         test_sign_up_across_engines_reopens_in_either_mode,

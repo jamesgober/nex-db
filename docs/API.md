@@ -210,7 +210,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes | 0.3 | 64 MiB |
 | `.max_sessions(n)`: sessions and revocations held at once; past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | planned (fixed at the defaults until then) | 4,096; one per CPU |
-| `.idempotency_window(Duration)` | planned, with `commit_with` | 24 hours |
+| `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |
 | `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
 | `.observer(impl Observer)` | 0.4 | none |
 | `.open() -> Result<Database>` | 0.3 | |
@@ -386,12 +386,34 @@ Rules:
 | `db.commit(\|tx\| ..) -> Result<T>` | 0.1 | P0 |
 | `tx.auth() -> AuthTx`, `tx.content() -> ContentTx` | 0.1 | P0 |
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
-| `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>` (retries, idempotency key) | planned | P2 |
+| `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
+| `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
-nothing and returns `Committed::Duplicate { position }`; a new one returns
-`Committed::New(value)`.
+nothing and returns `Committed::Duplicate { position }`, the position of the
+commit that used it; a new one returns `Committed::New(value)`.
+
+- The key (1 to 128 bytes, such as a request id) is recorded in the same log
+  record as the commit's writes, so both land or neither does. Only a BLAKE3
+  digest of it is stored.
+- Two commits racing with one key: one commits; the other conflicts, runs
+  again, and finds the key used.
+- A closure that fails or stages nothing records no key.
+- `attempts(n)` (1 to 16, default 4) is how many times the closure runs when
+  commits conflict; `serializable(true)` checks what it read, as
+  `commit_serializable` does.
+- Keys need `enable_commit_keys()` first. Until then a keyed `commit_with` is
+  refused (`Error::Invalid`, field `commit keys`) and runs nothing; one
+  without a key commits as `commit` does.
+- `enable_commit_keys()` is a one-way step for older versions. A database
+  where it has not run opens in any version. Once it has run, the catalog is
+  written in format 3, and versions before 0.9.29 refuse to open the
+  database (they report the catalog as damaged), so no older version
+  commits without recording keys. nex-db never runs it on its own.
+- Keys are kept in a store of their own (`keys/store/`), backed up, restored,
+  and shipped to replicas with everything else. A checkpoint drops the keys
+  older than the window; a compaction wipes them from the files.
 
 ## The auth engine
 

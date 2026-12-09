@@ -34,6 +34,29 @@ pub(crate) const CHECKPOINT: &str = "catalog.ckpt";
 /// collection definition; format 1 was never released.
 const FORMAT: u16 = 2;
 
+/// The format of a catalog that holds the commit keys collection (0.9.29):
+/// laid out as format 2, under a number older versions refuse, so a
+/// database with commit keys enabled does not open in a version that would
+/// commit without recording them. Its define section is written in it too.
+const FORMAT_COMMIT_KEYS: u16 = 3;
+
+/// The format a catalog of `collections` is written in.
+fn format_for<'c>(collections: impl IntoIterator<Item = &'c Collection>) -> u16 {
+    if collections
+        .into_iter()
+        .any(|c| c.engine == EngineId::COMMIT_KEYS)
+    {
+        FORMAT_COMMIT_KEYS
+    } else {
+        FORMAT
+    }
+}
+
+/// True for a catalog format this version reads.
+fn known(format: u16) -> bool {
+    format == FORMAT || format == FORMAT_COMMIT_KEYS
+}
+
 /// The one catalog operation in this version.
 const OP_DEFINE: u8 = 1;
 /// Replace an existing collection's definition (0.4).
@@ -157,7 +180,7 @@ impl Catalog {
 ///
 /// [`Error::Corrupt`] when the section does not decode.
 pub(crate) fn defined_by(seq: Seq, section: &Section<'_>) -> Result<Vec<u32>> {
-    if section.format != FORMAT || section.flags != 0 {
+    if !known(section.format) || section.flags != 0 {
         return Err(Error::corrupt("a catalog section format", seq));
     }
     let mut ids = Vec::new();
@@ -217,7 +240,7 @@ impl Engine for Catalog {
     }
 
     fn apply(&self, seq: Seq, section: &Section<'_>, _changes: &mut Vec<Change>) -> Result<()> {
-        if section.format != FORMAT || section.flags != 0 {
+        if !known(section.format) || section.flags != 0 {
             return Err(Error::corrupt("a catalog section format", seq));
         }
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
@@ -313,6 +336,10 @@ impl Staged for CatalogStaged {
 
     fn reserve(&self, _seq: Seq) {}
 
+    fn format(&self) -> Option<u16> {
+        Some(format_for(&self.defines))
+    }
+
     fn encode(&self, _seq: Seq, out: &mut Vec<u8>) -> Result<()> {
         let mut w = Writer::new(out);
         for c in &self.defines {
@@ -349,7 +376,7 @@ impl Staged for CatalogStaged {
 fn encode_checkpoint(through: Seq, collections: &[Collection]) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut w = Writer::new(&mut buf);
-    w.u16(FORMAT);
+    w.u16(format_for(collections));
     w.u64(through);
     w.u32(u32::try_from(collections.len()).map_err(|_| Error::invalid("catalog", "too large"))?);
     for c in collections {
@@ -371,7 +398,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
         return Err(corrupt());
     }
     let mut r = Reader::new(body, "the catalog checkpoint", 0);
-    if r.u16()? != FORMAT {
+    if !known(r.u16()?) {
         return Err(corrupt());
     }
     let through = r.u64()?;

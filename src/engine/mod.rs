@@ -71,7 +71,8 @@ mod toy;
 /// | 1 | auth |
 /// | 2 | content |
 /// | 3, 4, 5 | reserved for the log, blob, and hot engines |
-/// | 6 to 63 | reserved for later engines of this crate |
+/// | 6 | commit keys (since 0.9.29) |
+/// | 7 to 63 | reserved for later engines of this crate |
 /// | 64 to 127 | reserved |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct EngineId(pub(crate) u16);
@@ -83,6 +84,8 @@ impl EngineId {
     pub(crate) const AUTH: EngineId = EngineId(1);
     /// The content engine.
     pub(crate) const CONTENT: EngineId = EngineId(2);
+    /// The commit keys of `Database::commit_with` (since 0.9.29).
+    pub(crate) const COMMIT_KEYS: EngineId = EngineId(6);
 
     /// The error for a section or collection of an engine this build does not
     /// host. A known engine left out by a feature is a configuration problem;
@@ -96,6 +99,10 @@ impl EngineId {
             EngineId::CONTENT => Error::invalid(
                 "database",
                 "uses the content engine, which this build does not include",
+            ),
+            EngineId::COMMIT_KEYS => Error::invalid(
+                "database",
+                "uses commit keys, which this build does not include",
             ),
             _ => Error::corrupt("a log section (engine)", u64::from(self.0)),
         }
@@ -292,6 +299,12 @@ pub(crate) trait Staged {
     /// revocation). One such part makes the whole record priority class.
     fn priority(&self) -> bool {
         false
+    }
+
+    /// The section format this work writes, when it is not its engine's
+    /// usual one ([`Engine::format`]).
+    fn format(&self) -> Option<u16> {
+        None
     }
 
     /// True when [`encode`](Self::encode) writes an encrypted body: the

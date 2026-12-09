@@ -6,6 +6,21 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.29] - 2026-12-08
+
+Commits can carry an idempotency key, so a retried request commits at most once.
+
+### Added
+
+- `Database::commit_with(CommitOptions, |tx| ..) -> Result<Committed<T>>`. With `CommitOptions::idempotency_key(&[u8])` (1 to 128 bytes), a commit whose key was used within the idempotency window runs nothing and returns `Committed::Duplicate { position }`; otherwise the closure commits with the key in the same log record and returns `Committed::New(value)`. Two commits racing with one key commit once. A closure that fails or stages nothing records no key. `attempts(n)` and `serializable(bool)` set how the closure runs.
+- `Database::enable_commit_keys()` and `commit_keys_enabled()`. Keys are refused until it has run. It is a one-way step for older versions: it writes the catalog in format 3, which versions before 0.9.29 refuse to open, so no older version commits without recording keys. A database where it has not run opens in any version.
+- `Builder::idempotency_window(Duration)`, default 24 hours.
+- Keys are kept as BLAKE3 digests in a store of their own (`keys/store/`, engine 6), included in backups, restores, and replica shipments. A checkpoint drops keys older than the window.
+
+### Tests
+
+- Keys refused before enabling, with the catalog left in format 2; one commit per key, across a reopen, a compaction, a restore, and a replica; expiry after the window; racing commits with one key; no file holds a key as given; split auth.
+
 ## [0.9.28] - 2026-12-08
 
 Accounts can be found by an external identity, for OpenID Connect and OAuth sign-in.
@@ -718,7 +733,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.28...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.29...HEAD
+[0.9.29]: https://github.com/jamesgober/nex-db/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/jamesgober/nex-db/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/jamesgober/nex-db/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/jamesgober/nex-db/compare/v0.9.25...v0.9.26

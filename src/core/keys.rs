@@ -3,8 +3,8 @@
 //! The auth engine derives its keys from one 32-byte root key with keyed
 //! BLAKE3 and a fixed label per use. The root key comes from a [`Keys`]
 //! source: a key file in the database directory (the default), a key file
-//! elsewhere, an environment variable, or key bytes the application holds
-//! in memory. Keeping the key outside the directory means a copy of the
+//! elsewhere, an environment variable, the operating system's credential
+//! store (feature `vault`), or key bytes the application holds in memory. Keeping the key outside the directory means a copy of the
 //! directory alone, or a backup of it, opens nothing.
 //!
 //! The directory keeps a key check, `auth/key.check`: a keyed hash of the
@@ -81,6 +81,8 @@ enum Source {
     Directory,
     File(PathBuf),
     Env(String),
+    #[cfg(feature = "vault")]
+    Vault(String),
     Secret(Zeroizing<[u8; 32]>),
 }
 
@@ -90,6 +92,8 @@ impl PartialEq for Source {
             (Source::Directory, Source::Directory) => true,
             (Source::File(a), Source::File(b)) => a == b,
             (Source::Env(a), Source::Env(b)) => a == b,
+            #[cfg(feature = "vault")]
+            (Source::Vault(a), Source::Vault(b)) => a == b,
             // In constant time: the key is a secret.
             (Source::Secret(a), Source::Secret(b)) => {
                 a.iter()
@@ -126,6 +130,45 @@ impl Keys {
     #[must_use]
     pub fn env(var: impl Into<String>) -> Keys {
         Keys(Source::Env(var.into()))
+    }
+
+    /// The root key in the operating system's credential store under
+    /// `name`, as 64 hexadecimal characters, read through key-vault's
+    /// `OsFetch`: a generic credential in Credential Manager on Windows, a
+    /// generic password whose service is `name` in the Keychain on macOS,
+    /// and the systemd credential `name` (`$CREDENTIALS_DIRECTORY/name`)
+    /// on Linux and other Unix systems. Nothing about the key is in the
+    /// configuration but its name. The secret must be there for a new
+    /// database too; a missing one, a name the store cannot hold (empty,
+    /// over 255 bytes, with a control character, `/` or `\`), or a secret
+    /// that is not 64 hexadecimal characters is [`Error::KeyUnavailable`]
+    /// at open. Feature `vault`.
+    ///
+    /// Storing one (a key of 32 random bytes as hexadecimal):
+    ///
+    /// - Windows: `cmdkey /generic:nex-db.site /user:nex-db /pass:<hex>`
+    /// - macOS: `security add-generic-password -s nex-db.site -a nex-db -T
+    ///   <program> -w <hex>` (`-T` lets the program read it without a prompt)
+    /// - Linux: `LoadCredential=nex-db.site:/path/to/key` or
+    ///   `LoadCredentialEncrypted=` (from `systemd-creds encrypt`) in the
+    ///   service's unit
+    ///
+    /// With split auth the auth process reads the store itself, so the
+    /// application never holds the key.
+    ///
+    /// ```no_run
+    /// # fn main() -> nex_db::Result<()> {
+    /// let db = nex_db::Database::builder("data/site")
+    ///     .keys(nex_db::Keys::vault("nex-db.site"))
+    ///     .open()?;
+    /// # let _ = db;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "vault")]
+    #[must_use]
+    pub fn vault(name: impl Into<String>) -> Keys {
+        Keys(Source::Vault(name.into()))
     }
 
     /// The root key as 32 bytes the application holds, for a key derived
@@ -169,6 +212,8 @@ impl fmt::Debug for Keys {
             Source::Directory => f.write_str("Keys::in_directory()"),
             Source::File(path) => write!(f, "Keys::file({})", path.display()),
             Source::Env(var) => write!(f, "Keys::env({var})"),
+            #[cfg(feature = "vault")]
+            Source::Vault(name) => write!(f, "Keys::vault({name})"),
             Source::Secret(_) => f.write_str("Keys::secret(..)"),
         }
     }
@@ -200,6 +245,8 @@ pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Resu
             load_file(path)?
         }
         Source::Env(var) => from_env(var)?,
+        #[cfg(feature = "vault")]
+        Source::Vault(name) => from_vault(name)?,
         Source::Secret(key) => from_secret(key)?,
     };
     let ring = check(&root, auth_dir)?;
@@ -224,6 +271,8 @@ pub(crate) fn new_root_key(keys: &Keys, auth_dir: &Path) -> Result<RootKey> {
             load_file(path)
         }
         Source::Env(var) => from_env(var),
+        #[cfg(feature = "vault")]
+        Source::Vault(name) => from_vault(name),
         Source::Secret(key) => from_secret(key),
     }
 }
@@ -244,7 +293,8 @@ pub fn root_keys_loaded() -> u64 {
 
 impl Keys {
     /// The source as the auth process's hello carries it: a kind (1 the
-    /// directory, 2 a file, 3 a variable) and its name.
+    /// directory, 2 a file, 3 a variable, 4 a credential store name) and
+    /// its name.
     #[cfg(feature = "split-auth")]
     pub(crate) fn wire(&self) -> Result<(u8, Option<&str>)> {
         Ok(match &self.0 {
@@ -256,6 +306,10 @@ impl Keys {
                         .ok_or(Error::invalid("key file", "must be UTF-8 with split auth"))?,
                 ),
             ),
+            // The auth process reads the store itself: the application
+            // holds only the name.
+            #[cfg(feature = "vault")]
+            Source::Vault(name) => (4, Some(name.as_str())),
             // The auth process inherits its environment from the application,
             // so a key in the environment is in the application too: refused,
             // since keeping the key out of the application is the point.
@@ -289,6 +343,8 @@ impl Keys {
         match (kind, name) {
             (1, None) => Ok(Keys::in_directory()),
             (2, Some(path)) => Ok(Keys::file(path)),
+            #[cfg(feature = "vault")]
+            (4, Some(name)) => Ok(Keys::vault(name)),
             _ => Err(Error::invalid("keys", "unknown key source")),
         }
     }
@@ -616,6 +672,19 @@ fn from_secret(key: &Zeroizing<[u8; 32]>) -> Result<RootKey> {
 fn from_env(var: &str) -> Result<RootKey> {
     let text = Zeroizing::new(std::env::var(var).map_err(|_| Error::KeyUnavailable)?);
     parse_hex(&text).ok_or(Error::KeyUnavailable)
+}
+
+/// The root key in the OS credential store under `name`, as 64
+/// hexadecimal characters. The secret comes back in key-vault's `RawKey`,
+/// which wipes it on drop.
+#[cfg(feature = "vault")]
+fn from_vault(name: &str) -> Result<RootKey> {
+    use key_vault::{FetchContext, KeyFetch, OsFetch};
+    let raw = OsFetch::new(name)
+        .and_then(|fetch| fetch.fetch(&FetchContext::new("nex-db root key")))
+        .map_err(|_| Error::KeyUnavailable)?;
+    let text = std::str::from_utf8(raw.expose_secret()).map_err(|_| Error::KeyUnavailable)?;
+    parse_hex(text).ok_or(Error::KeyUnavailable)
 }
 
 /// A root key written as 64 hexadecimal characters (either case, spaces

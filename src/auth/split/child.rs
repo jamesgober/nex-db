@@ -84,6 +84,8 @@ impl Host {
             1 => Keys::in_directory(),
             2 => Keys::file(get_str(&mut r)?),
             3 => Keys::env(get_str(&mut r)?),
+            #[cfg(feature = "vault")]
+            4 => Keys::vault(get_str(&mut r)?),
             _ => return Err(Error::corrupt("the hello", 0)),
         };
         let new_database = get_bool(&mut r)?;

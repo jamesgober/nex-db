@@ -6,6 +6,22 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-08
+
+An entity's routes can be listed, and moving a page moves the pages under it.
+
+### Added
+
+- `Content::routes(id) -> Vec<(site, path, RouteEntry)>`: every route that names the entity, sorted by site and path: its pages in each locale, the redirects to it (the 301s its moves left and those added with `add_redirect`), and the paths its trash or delete left gone. Never a canary, a draft path, or a path another entity has taken since. Redirects made by a version before 0.9.27 are not listed.
+
+### Changed
+
+- `set_path` and `set_path_in` move the entity's descendants in the page tree with it, in the same locale: each draft or published path under the old path moves to the same place under the new one (`/docs/intro` to `/guide/intro`), and each published path that moves leaves a 301. Paths elsewhere stay. When another page is served at a descendant's new path, the whole change is refused and nothing moves.
+
+### Storage
+
+- Content stores gain path rows (`H`, or `h` without an index key), sealed like routes, written with each route write, and the mark `\0meta/paths`. A store from an older version gets rows for its heads' paths at its first open. 0.9.26 and older open a database 0.9.27 has written and ignore the rows.
+
 ## [0.9.26] - 2026-12-08
 
 Old revisions can be brought back.
@@ -688,7 +704,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.26...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.27...HEAD
+[0.9.27]: https://github.com/jamesgober/nex-db/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/jamesgober/nex-db/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/jamesgober/nex-db/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/jamesgober/nex-db/compare/v0.9.23...v0.9.24

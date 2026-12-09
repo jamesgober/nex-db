@@ -40,9 +40,27 @@ const FORMAT: u16 = 2;
 /// commit without recording them. Its define section is written in it too.
 const FORMAT_COMMIT_KEYS: u16 = 3;
 
-/// The format a catalog of `collections` is written in.
-fn format_for<'c>(collections: impl IntoIterator<Item = &'c Collection>) -> u16 {
-    if collections
+/// The format of a catalog with features enabled beyond commit keys
+/// (0.9.30): format 2 with a feature mask after the format number. Versions
+/// before 0.9.30 refuse it, and a version refuses a mask bit it does not
+/// know ([`Error::NewerFormat`]). A section that enables features is
+/// written in it too.
+const FORMAT_FEATURES: u16 = 4;
+
+/// Feature bit: commit keys (`Database::enable_commit_keys`). Never stored
+/// in the mask on its own: it follows from the commit keys collection.
+pub(crate) const FEATURE_COMMIT_KEYS: u64 = 1;
+/// Feature bit: content releases (0.9.30).
+pub(crate) const FEATURE_RELEASES: u64 = 1 << 1;
+/// Every feature bit this version knows.
+const KNOWN_FEATURES: u64 = FEATURE_COMMIT_KEYS | FEATURE_RELEASES;
+
+/// The format a catalog of `collections` with the feature mask `features`
+/// is written in.
+fn format_for<'c>(collections: impl IntoIterator<Item = &'c Collection>, features: u64) -> u16 {
+    if features & !FEATURE_COMMIT_KEYS != 0 {
+        FORMAT_FEATURES
+    } else if collections
         .into_iter()
         .any(|c| c.engine == EngineId::COMMIT_KEYS)
     {
@@ -56,12 +74,25 @@ fn format_for<'c>(collections: impl IntoIterator<Item = &'c Collection>) -> u16 
 /// wrote ([`Error::NewerFormat`]: the data is not damaged), or neither
 /// (corrupt).
 fn check_format(format: u16, what: &'static str, at: u64) -> Result<()> {
-    if format == FORMAT || format == FORMAT_COMMIT_KEYS {
+    if (FORMAT..=FORMAT_FEATURES).contains(&format) {
         Ok(())
-    } else if format > FORMAT_COMMIT_KEYS {
+    } else if format > FORMAT_FEATURES {
         Err(Error::NewerFormat { what, format })
     } else {
         Err(Error::corrupt(what, at))
+    }
+}
+
+/// Check a feature mask: a bit this version does not know was set by a
+/// newer one.
+fn check_features(features: u64, what: &'static str) -> Result<u64> {
+    if features & !KNOWN_FEATURES == 0 {
+        Ok(features)
+    } else {
+        Err(Error::NewerFormat {
+            what,
+            format: FORMAT_FEATURES,
+        })
     }
 }
 
@@ -69,6 +100,8 @@ fn check_format(format: u16, what: &'static str, at: u64) -> Result<()> {
 const OP_DEFINE: u8 = 1;
 /// Replace an existing collection's definition (0.4).
 const OP_REDEFINE: u8 = 2;
+/// Enable features: a mask of bits to set (0.9.30, format 4 only).
+const OP_FEATURES: u8 = 3;
 
 /// Longest collection name.
 pub(crate) const MAX_NAME: usize = 64;
@@ -107,6 +140,9 @@ impl Collection {
 struct State {
     through: Seq,
     collections: Vec<Collection>,
+    /// Features enabled with [`OP_FEATURES`]; commit keys follow from
+    /// their collection instead.
+    features: u64,
 }
 
 /// The catalog engine.
@@ -168,6 +204,17 @@ impl Catalog {
         state.collections.iter().find(|c| c.name == name).cloned()
     }
 
+    /// The features enabled: the mask's bits, and commit keys when their
+    /// collection is defined.
+    pub(crate) fn features(&self) -> u64 {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let keys = state
+            .collections
+            .iter()
+            .any(|c| c.engine == EngineId::COMMIT_KEYS);
+        state.features | if keys { FEATURE_COMMIT_KEYS } else { 0 }
+    }
+
     /// The id the next new collection gets: one above the highest in use.
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn next_id(&self) -> Option<u32> {
@@ -206,6 +253,9 @@ pub(crate) fn defined_by(seq: Seq, section: &Section<'_>) -> Result<Vec<u32>> {
                 let _id = r.u32()?;
                 let _definition = r.bytes32()?;
             }
+            OP_FEATURES if section.format == FORMAT_FEATURES => {
+                let _ = check_features(r.u64()?, "a catalog feature")?;
+            }
             _ => return Err(Error::corrupt("a catalog operation", seq)),
         }
     }
@@ -218,6 +268,16 @@ impl CatalogStaged {
         CatalogStaged {
             defines: collections,
             redefines: Vec::new(),
+            features: 0,
+        }
+    }
+
+    /// Work that enables the features `mask` names.
+    pub(crate) fn enable(mask: u64) -> CatalogStaged {
+        CatalogStaged {
+            defines: Vec::new(),
+            redefines: Vec::new(),
+            features: mask,
         }
     }
 
@@ -227,6 +287,7 @@ impl CatalogStaged {
         CatalogStaged {
             defines: Vec::new(),
             redefines: vec![(id, definition)],
+            features: 0,
         }
     }
 }
@@ -258,9 +319,14 @@ impl Engine for Catalog {
             return Ok(());
         }
         let mut next = state.collections.clone();
+        let mut features = state.features;
         let mut r = Reader::new(section.body, "a catalog section", seq);
         while !r.is_empty() {
             let op = r.u8()?;
+            if op == OP_FEATURES && section.format == FORMAT_FEATURES {
+                features |= check_features(r.u64()?, "a catalog feature")? & !FEATURE_COMMIT_KEYS;
+                continue;
+            }
             if op == OP_REDEFINE {
                 let id = r.u32()?;
                 let definition = r.bytes32()?;
@@ -295,10 +361,11 @@ impl Engine for Catalog {
                 }),
             }
         }
-        let bytes = encode_checkpoint(seq, &next)?;
+        let bytes = encode_checkpoint(seq, &next, features)?;
         crash_point!();
         fs::write_atomic(&self.path, &bytes)?;
         state.collections = next;
+        state.features = features;
         state.through = seq;
         Ok(())
     }
@@ -324,6 +391,8 @@ impl Engine for Catalog {
 pub(crate) struct CatalogStaged {
     defines: Vec<Collection>,
     redefines: Vec<(u32, Vec<u8>)>,
+    /// Feature bits to set.
+    features: u64,
 }
 
 impl Staged for CatalogStaged {
@@ -336,7 +405,7 @@ impl Staged for CatalogStaged {
     }
 
     fn is_empty(&self) -> bool {
-        self.defines.is_empty() && self.redefines.is_empty()
+        self.defines.is_empty() && self.redefines.is_empty() && self.features == 0
     }
 
     fn validate(&self, _snapshot: Seq) -> std::result::Result<(), Conflict> {
@@ -347,7 +416,7 @@ impl Staged for CatalogStaged {
     fn reserve(&self, _seq: Seq) {}
 
     fn format(&self) -> Option<u16> {
-        Some(format_for(&self.defines))
+        Some(format_for(&self.defines, self.features))
     }
 
     fn encode(&self, _seq: Seq, out: &mut Vec<u8>) -> Result<()> {
@@ -379,14 +448,25 @@ impl Staged for CatalogStaged {
             w.u32(*id);
             w.bytes32(definition)?;
         }
+        if self.features != 0 {
+            w.u8(OP_FEATURES);
+            w.u64(self.features);
+        }
         Ok(())
     }
 }
 
-fn encode_checkpoint(through: Seq, collections: &[Collection]) -> Result<Vec<u8>> {
+fn encode_checkpoint(through: Seq, collections: &[Collection], features: u64) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut w = Writer::new(&mut buf);
-    w.u16(format_for(collections));
+    let format = format_for(collections, features);
+    w.u16(format);
+    if format == FORMAT_FEATURES {
+        let keys = collections
+            .iter()
+            .any(|c| c.engine == EngineId::COMMIT_KEYS);
+        w.u64(features | if keys { FEATURE_COMMIT_KEYS } else { 0 });
+    }
     w.u64(through);
     w.u32(u32::try_from(collections.len()).map_err(|_| Error::invalid("catalog", "too large"))?);
     for c in collections {
@@ -408,7 +488,13 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
         return Err(corrupt());
     }
     let mut r = Reader::new(body, "the catalog checkpoint", 0);
-    check_format(r.u16()?, "the catalog checkpoint", 0)?;
+    let format = r.u16()?;
+    check_format(format, "the catalog checkpoint", 0)?;
+    let features = if format == FORMAT_FEATURES {
+        check_features(r.u64()?, "a catalog feature")? & !FEATURE_COMMIT_KEYS
+    } else {
+        0
+    };
     let through = r.u64()?;
     let count = r.u32()?;
     let mut collections = Vec::new();
@@ -428,6 +514,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
     Ok(State {
         through,
         collections,
+        features,
     })
 }
 
@@ -491,12 +578,12 @@ mod tests {
     /// damage; 0 and 1 are corrupt. A catalog section is checked the same.
     #[test]
     fn test_catalog_formats_newer_and_unknown() {
-        let bytes = encode_checkpoint(7, &[]).unwrap();
+        let bytes = encode_checkpoint(7, &[], 0).unwrap();
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT);
         for format in [FORMAT, FORMAT_COMMIT_KEYS] {
             assert!(decode_checkpoint(&stamped(&bytes, format)).is_ok());
         }
-        for format in [4, u16::MAX] {
+        for format in [5, u16::MAX] {
             let err = decode_checkpoint(&stamped(&bytes, format)).unwrap_err();
             assert!(
                 matches!(err, Error::NewerFormat { format: f, .. } if f == format),
@@ -511,11 +598,57 @@ mod tests {
         }
         let body = bootstrap_body();
         let mut newer = section(&body);
-        newer.format = 4;
+        newer.format = 5;
         assert!(matches!(
             defined_by(1, &newer),
-            Err(Error::NewerFormat { format: 4, .. })
+            Err(Error::NewerFormat { format: 5, .. })
         ));
+    }
+
+    /// Features: the mask survives a checkpoint; only format 4 carries it;
+    /// a bit this version does not know is a newer version's.
+    #[test]
+    fn test_features_round_trip_and_unknown_bits_are_newer() {
+        let bytes = encode_checkpoint(7, &[], FEATURE_RELEASES).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT_FEATURES);
+        assert_eq!(
+            decode_checkpoint(&bytes).unwrap().features,
+            FEATURE_RELEASES
+        );
+        let none = encode_checkpoint(7, &[], 0).unwrap();
+        assert_eq!(u16::from_le_bytes([none[0], none[1]]), FORMAT);
+        let keys = Collection::fixed(3, EngineId::COMMIT_KEYS, ".commit-keys");
+        let only_keys = encode_checkpoint(7, std::slice::from_ref(&keys), 0).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([only_keys[0], only_keys[1]]),
+            FORMAT_COMMIT_KEYS
+        );
+        // An unknown bit, its checksum made good.
+        let mut body = bytes[..bytes.len() - 32].to_vec();
+        body[2..10].copy_from_slice(&(FEATURE_RELEASES | (1 << 9)).to_le_bytes());
+        let sum = crypt_io::hash::blake3(&body);
+        body.extend_from_slice(&sum[..]);
+        let err = decode_checkpoint(&body).unwrap_err();
+        assert!(matches!(err, Error::NewerFormat { .. }), "{err:?}");
+
+        // A section enabling a feature applies, and the catalog reports it.
+        let dir = temp_dir();
+        let catalog = Catalog::open(&dir).unwrap();
+        let mut out = Vec::new();
+        let staged = CatalogStaged::enable(FEATURE_RELEASES);
+        assert_eq!(Staged::format(&staged), Some(FORMAT_FEATURES));
+        staged.encode(1, &mut out).unwrap();
+        let mut enabling = section(&out);
+        enabling.format = FORMAT_FEATURES;
+        catalog.apply(1, &enabling, &mut Vec::new()).unwrap();
+        assert_eq!(catalog.features(), FEATURE_RELEASES);
+        drop(catalog);
+        assert_eq!(Catalog::open(&dir).unwrap().features(), FEATURE_RELEASES);
+        // Format 2 knows no feature operation.
+        let mut plain = section(&out);
+        plain.format = FORMAT;
+        assert!(defined_by(2, &plain).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

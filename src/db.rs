@@ -2150,9 +2150,10 @@ impl Database {
     /// define the store they are kept in. Calling it again does nothing.
     ///
     /// This is a one-way step for older versions. A database where it has
-    /// not run opens in any version; once it has run, a version before
-    /// 0.9.29 refuses to open the database ("uses commit keys, which this
-    /// build does not include"). Nothing in nex-db runs it on its own.
+    /// not run opens in any version; once it has run, the catalog is
+    /// written in format 3 and a version before 0.9.29 refuses to open the
+    /// database (0.9.28 and older report it as corrupt; it is not, and
+    /// needs 0.9.29 or later). Nothing in nex-db runs it on its own.
     ///
     /// # Errors
     ///
@@ -2174,6 +2175,59 @@ impl Database {
             Ok(_) | Err(Error::AlreadyExists { .. }) => Ok(()),
             Err(err) => Err(err),
         }
+    }
+
+    /// Enable `feature`: a one-way step for older versions. Calling it
+    /// again does nothing; nothing in nex-db calls it on its own.
+    ///
+    /// - [`Feature::CommitKeys`] is
+    ///   [`enable_commit_keys`](Self::enable_commit_keys): versions before
+    ///   0.9.29 refuse the database afterwards.
+    /// - [`Feature::Releases`] lets content releases be created
+    ///   ([`ContentTx::create_release`](crate::ContentTx::create_release)).
+    ///   The catalog is then written in format 4, which versions before
+    ///   0.9.30 refuse: 0.9.29 reports it as made by a newer nex-db
+    ///   ([`Error::NewerFormat`]), 0.9.28 and older as corrupt. It is not
+    ///   corrupt; it needs 0.9.30 or later.
+    ///
+    /// A database where no feature was enabled opens in any version.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`commit`](Self::commit); [`Error::Invalid`] on a
+    /// read replica, or for a feature this build does not include.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "auth", feature = "content"))))]
+    pub fn enable(&self, feature: Feature) -> Result<()> {
+        match feature {
+            Feature::CommitKeys => self.enable_commit_keys(),
+            #[cfg(feature = "content")]
+            Feature::Releases => self
+                .inner
+                .core
+                .enable_features(&self.inner.engines, crate::core::catalog::FEATURE_RELEASES),
+            #[cfg(not(feature = "content"))]
+            Feature::Releases => Err(Error::invalid(
+                "feature",
+                "releases need the content feature of nex-db",
+            )),
+        }
+    }
+
+    /// The features enabled on this database ([`enable`](Self::enable)).
+    #[must_use]
+    pub fn features(&self) -> Vec<Feature> {
+        let mask = self.inner.core.catalog().features();
+        Feature::ALL
+            .into_iter()
+            .filter(|f| mask & f.bit() != 0)
+            .collect()
+    }
+
+    /// True once `feature` is enabled on this database.
+    #[must_use]
+    pub fn is_enabled(&self, feature: Feature) -> bool {
+        self.inner.core.catalog().features() & feature.bit() != 0
     }
 
     /// True once [`enable_commit_keys`](Self::enable_commit_keys) has run
@@ -2511,6 +2565,28 @@ fn commit_key_digest(key: &[u8]) -> Result<[u8; 32]> {
     Ok(crypt_io::hash::blake3(&input))
 }
 
+/// A feature [`Database::enable`] turns on: each is a one-way step for
+/// older versions, taken only when the application asks.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Feature {
+    /// Idempotency keys for [`Database::commit_with`] (0.9.29).
+    CommitKeys,
+    /// Content releases (0.9.30).
+    Releases,
+}
+
+impl Feature {
+    const ALL: [Feature; 2] = [Feature::CommitKeys, Feature::Releases];
+
+    fn bit(self) -> u64 {
+        match self {
+            Feature::CommitKeys => crate::core::catalog::FEATURE_COMMIT_KEYS,
+            Feature::Releases => crate::core::catalog::FEATURE_RELEASES,
+        }
+    }
+}
+
 /// What [`Database::commit_with`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Committed<T> {
@@ -2654,8 +2730,14 @@ impl<'db> Transaction<'db> {
         {
             Some(at) => at,
             None => {
-                self.content
-                    .push(ContentStaged::new(engine).serializable(self.serializable));
+                let releases = db.inner.core.catalog().features()
+                    & crate::core::catalog::FEATURE_RELEASES
+                    != 0;
+                self.content.push(
+                    ContentStaged::new(engine)
+                        .serializable(self.serializable)
+                        .releases(releases),
+                );
                 self.content.len() - 1
             }
         };

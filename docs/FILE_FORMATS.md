@@ -115,7 +115,9 @@ The whole catalog, rewritten after each change.
 
 ```text
 format u16                2, or 3 when the catalog holds the commit keys
-                          collection (0.9.29)
+                          collection (0.9.29), or 4 when a feature other than
+                          commit keys is enabled (0.9.30)
+features u64              format 4 only: bit 0 commit keys, bit 1 releases
 through u64               the sequence number of the last catalog change it holds
 count u32
 count times:
@@ -127,8 +129,12 @@ checksum [32]             BLAKE3 of every byte before it
 ```
 
 A checkpoint whose checksum fails, or whose format is unknown, keeps the
-database closed. A format above 3 is reported as made by a newer nex-db
-(`NewerFormat`, from 0.9.29); 0 and 1 as corrupt. Format 3 is laid out as format 2; its number is what keeps
+database closed. A format above the newest a version knows (3 in 0.9.29, 4
+from 0.9.30) is reported as made by a newer nex-db (`NewerFormat`, from
+0.9.29); 0 and 1 as corrupt. From 0.9.30 a feature bit the version does not
+know is reported the same way. Format 4 is what keeps versions before
+0.9.30 from opening a database with releases enabled; a database with only
+commit keys enabled stays in format 3. Format 3 is laid out as format 2; its number is what keeps
 versions before 0.9.29 from opening a database with commit keys enabled. A checkpoint with an empty log means the log was lost and
 also keeps it closed.
 
@@ -601,6 +607,16 @@ field count times:
         6 list            count u16 (at most 1,000), then each value
                           as tag and value, none a list (0.4)
 ```
+
+### Releases (0.9.30)
+
+A release's rows, in its space's store:
+
+| Key | Value |
+|---|---|
+| `'g'`, release id [16] | the head, sealed like an entity head: `format u8` (1), `created ms u64`, `state u8` (0 open, 1 scheduled, 2 published, 3 failed), `at ms u64` (the schedule, publish, or failure time; 0 when open), `items u32`, `bytes u64` (the items' size estimates, summed), `name str16`, `reason str16` (failed only, else empty) |
+| `'G'`, release id [16], entity id [16] | an item: `format u8` (1), `action u8` (1 publish, 2 unpublish), `bytes u32` (its size estimate), `count u8`, then each locale as `len u8` and its tag |
+| `'S'`, time ms `u64` (big endian), release id [16] | empty: a scheduled release, written with its head, so the scheduling thread reads them in time order |
 
 ### Commit keys store (`keys/store/`, 0.9.29)
 

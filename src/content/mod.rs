@@ -21,6 +21,7 @@ pub(crate) mod locale;
 #[cfg(all(test, nex_measure))]
 mod measure;
 mod paths;
+pub(crate) mod releases;
 mod route_cache;
 pub(crate) mod schedule;
 pub(crate) mod seal;
@@ -71,7 +72,7 @@ use crate::{
     engine::{Conflict, Engine, EngineId, Staged},
     error::{Error, Result},
     feed::Change,
-    ids::{AccountId, EntityId},
+    ids::{AccountId, EntityId, ReleaseId},
 };
 
 /// Deepest a page tree goes: an entity has at most 64 ancestors.
@@ -115,6 +116,14 @@ const OP_PUT_LINK: u8 = 9;
 const OP_DELETE_LINK: u8 = 10;
 /// Nothing to change: the first section under a re-key's new keys (0.9.18).
 const OP_REKEYED: u8 = 11;
+/// Store a release's head (0.9.30).
+const OP_PUT_RELEASE: u8 = 12;
+/// Remove a release, its items, and its schedule (0.9.30).
+const OP_DELETE_RELEASE: u8 = 13;
+/// Store one item of a release (0.9.30).
+const OP_PUT_RELEASE_ITEM: u8 = 14;
+/// Remove one item of a release (0.9.30).
+const OP_DELETE_RELEASE_ITEM: u8 = 15;
 
 /// Most entities one delete removes, counting those it cascades to.
 const MAX_CASCADE: usize = 1000;
@@ -1430,6 +1439,57 @@ impl ContentEngine {
         }))
     }
 
+    /// The head of release `id` as stored.
+    fn release_head(&self, id: ReleaseId) -> Result<Option<releases::Head>> {
+        self.store
+            .get(releases::head_key(self.collection, id))?
+            .map(|v| releases::Head::decode(&v, 0))
+            .transpose()
+    }
+
+    /// The items of release `id` as stored, in entity id order.
+    fn release_items(&self, id: ReleaseId) -> Result<Vec<(EntityId, releases::Item)>> {
+        self.store
+            .scan_prefix(&releases::item_prefix(self.collection, id))?
+            .map(|(key, value)| {
+                Ok((
+                    releases::item_entity(&key, 0)?,
+                    releases::Item::decode(&value, 0)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Release `id` as stored.
+    fn release(&self, id: ReleaseId) -> Result<Option<releases::Release>> {
+        let Some(head) = self.release_head(id)? else {
+            return Ok(None);
+        };
+        let items = self
+            .release_items(id)?
+            .into_iter()
+            .map(|(rid, item)| item.public(rid))
+            .collect();
+        Ok(Some(head.release(id, items)))
+    }
+
+    /// Every release as stored, in id order (the order they were created).
+    fn all_releases(&self) -> Result<Vec<releases::Release>> {
+        let prefix = releases::head_prefix(self.collection);
+        let mut all = Vec::new();
+        for (key, _) in self.store.scan_prefix(&prefix)? {
+            let id = key
+                .get(prefix.len()..)
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                .map(ReleaseId::from_bytes)
+                .ok_or_else(|| Error::corrupt("a release key", 0))?;
+            if let Some(release) = self.release(id)? {
+                all.push(release);
+            }
+        }
+        Ok(all)
+    }
+
     fn revisions(&self, rid: EntityId) -> Result<Vec<RevisionInfo>> {
         let start = revision_prefix(self.collection, rid);
         let mut out = Vec::new();
@@ -1575,6 +1635,10 @@ enum Op<'a> {
     PutLink(EntityId, EntityId),
     DeleteLink(EntityId, EntityId),
     Rekeyed,
+    PutRelease(ReleaseId, &'a [u8]),
+    DeleteRelease(ReleaseId),
+    PutReleaseItem(ReleaseId, EntityId, &'a [u8]),
+    DeleteReleaseItem(ReleaseId, EntityId),
 }
 
 fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
@@ -1601,6 +1665,19 @@ fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
                 EntityId::from_bytes(r.fixed()?),
             ),
             (FORMAT, OP_REKEYED) => Op::Rekeyed,
+            (FORMAT, OP_PUT_RELEASE) => {
+                Op::PutRelease(ReleaseId::from_bytes(r.fixed()?), r.bytes32()?)
+            }
+            (FORMAT, OP_DELETE_RELEASE) => Op::DeleteRelease(ReleaseId::from_bytes(r.fixed()?)),
+            (FORMAT, OP_PUT_RELEASE_ITEM) => Op::PutReleaseItem(
+                ReleaseId::from_bytes(r.fixed()?),
+                EntityId::from_bytes(r.fixed()?),
+                r.bytes16()?,
+            ),
+            (FORMAT, OP_DELETE_RELEASE_ITEM) => Op::DeleteReleaseItem(
+                ReleaseId::from_bytes(r.fixed()?),
+                EntityId::from_bytes(r.fixed()?),
+            ),
             _ => return Err(Error::corrupt("a content operation", seq)),
         };
         ops.push(op);
@@ -1842,6 +1919,50 @@ impl Engine for ContentEngine {
                     batch.delete(link_key(self.collection, *target, *source));
                 }
                 Op::Rekeyed => {}
+                Op::PutRelease(id, value) => {
+                    let new = releases::Head::decode(value, seq)?;
+                    let key = releases::head_key(self.collection, *id);
+                    let old = self
+                        .store
+                        .get(&key)?
+                        .map(|v| releases::Head::decode(&v, seq))
+                        .transpose()?;
+                    let before = old.as_ref().and_then(|h| h.state.due());
+                    let after = new.state.due();
+                    if before != after {
+                        if let Some(at) = before {
+                            batch.delete(releases::due_key(self.collection, at, *id));
+                        }
+                        if let Some(at) = after {
+                            batch.put(releases::due_key(self.collection, at, *id), []);
+                        }
+                        derived.schedules = true;
+                    }
+                    batch.put(key, *value);
+                }
+                Op::DeleteRelease(id) => {
+                    let key = releases::head_key(self.collection, *id);
+                    if let Some(old) = self.store.get(&key)? {
+                        if let Some(at) = releases::Head::decode(&old, seq)?.state.due() {
+                            batch.delete(releases::due_key(self.collection, at, *id));
+                            derived.schedules = true;
+                        }
+                    }
+                    for (item, _) in self
+                        .store
+                        .scan_prefix(&releases::item_prefix(self.collection, *id))?
+                    {
+                        batch.delete(item);
+                    }
+                    batch.delete(key);
+                }
+                Op::PutReleaseItem(id, rid, value) => {
+                    let _ = releases::Item::decode(value, seq)?;
+                    batch.put(releases::item_key(self.collection, *id, *rid), *value);
+                }
+                Op::DeleteReleaseItem(id, rid) => {
+                    batch.delete(releases::item_key(self.collection, *id, *rid));
+                }
             }
         }
         for (key, holder) in derived.unique {
@@ -2092,6 +2213,13 @@ pub(crate) struct ContentStaged<'e> {
     links: HashMap<(EntityId, EntityId), bool>,
     /// Entities this work deleted.
     deleted: HashSet<EntityId>,
+    /// Release heads as this work left them (`None`: deleted), in the
+    /// order first touched.
+    release_heads: Vec<(ReleaseId, Option<releases::Head>)>,
+    /// Release items as this work left them (`None`: removed).
+    release_items: std::collections::BTreeMap<(ReleaseId, EntityId), Option<releases::Item>>,
+    /// True when the database has releases enabled.
+    releases: bool,
     writes: Vec<Vec<u8>>,
     /// Checked at commit as well as the writes: a serializable commit.
     serializable: bool,
@@ -2111,6 +2239,9 @@ impl<'e> ContentStaged<'e> {
             unique: HashMap::new(),
             links: HashMap::new(),
             deleted: HashSet::new(),
+            release_heads: Vec::new(),
+            release_items: std::collections::BTreeMap::new(),
+            releases: false,
             writes: Vec::new(),
             serializable: false,
             reads: std::sync::Mutex::new(Vec::new()),
@@ -2120,6 +2251,12 @@ impl<'e> ContentStaged<'e> {
     /// Make the commit serializable: what this work reads is checked too.
     pub(crate) fn serializable(mut self, on: bool) -> Self {
         self.serializable = on;
+        self
+    }
+
+    /// Let this work create releases: the database has them enabled.
+    pub(crate) fn releases(mut self, on: bool) -> Self {
+        self.releases = on;
         self
     }
 
@@ -2144,7 +2281,11 @@ impl Staged for ContentStaged<'_> {
     }
 
     fn is_empty(&self) -> bool {
-        self.heads.is_empty() && self.ops.is_empty() && self.links.is_empty()
+        self.heads.is_empty()
+            && self.ops.is_empty()
+            && self.links.is_empty()
+            && self.release_heads.is_empty()
+            && self.release_items.is_empty()
     }
 
     fn validate_reads(&self, snapshot: Seq) -> std::result::Result<(), Conflict> {
@@ -2252,6 +2393,42 @@ impl ContentStaged<'_> {
             w.u8(OP_PUT_HEAD);
             w.bytes(head.rid.as_bytes());
             w.bytes32(&head.encode()?)?;
+        }
+        for (id, head) in &self.release_heads {
+            match head {
+                Some(head) => {
+                    w.u8(OP_PUT_RELEASE);
+                    w.bytes(id.as_bytes());
+                    w.bytes32(&head.encode()?)?;
+                }
+                None => {
+                    w.u8(OP_DELETE_RELEASE);
+                    w.bytes(id.as_bytes());
+                }
+            }
+        }
+        for ((id, rid), item) in &self.release_items {
+            // A deleted release's items go with it.
+            if self
+                .release_heads
+                .iter()
+                .any(|(r, head)| r == id && head.is_none())
+            {
+                continue;
+            }
+            match item {
+                Some(item) => {
+                    w.u8(OP_PUT_RELEASE_ITEM);
+                    w.bytes(id.as_bytes());
+                    w.bytes(rid.as_bytes());
+                    w.bytes16(&item.encode())?;
+                }
+                None => {
+                    w.u8(OP_DELETE_RELEASE_ITEM);
+                    w.bytes(id.as_bytes());
+                    w.bytes(rid.as_bytes());
+                }
+            }
         }
         Ok(())
     }
@@ -3638,6 +3815,334 @@ impl ContentTx<'_, '_> {
         Ok(true)
     }
 
+    /// The head of release `id` as this transaction sees it.
+    fn release_head(&self, id: ReleaseId) -> Result<Option<releases::Head>> {
+        self.staged.note(releases::conflict(id));
+        if let Some((_, head)) = self.staged.release_heads.iter().find(|(r, _)| *r == id) {
+            return Ok(head.clone());
+        }
+        self.staged.engine.release_head(id)
+    }
+
+    /// The head of release `id`, which must exist and not be published.
+    fn editable_release(&self, id: ReleaseId) -> Result<releases::Head> {
+        let head = self
+            .release_head(id)?
+            .ok_or_else(|| Error::invalid("release", "no such release"))?;
+        if matches!(head.state, releases::State::Published(_)) {
+            return Err(Error::invalid("release", "is already published"));
+        }
+        Ok(head)
+    }
+
+    fn put_release(&mut self, id: ReleaseId, head: Option<releases::Head>) {
+        self.staged.writes.push(releases::conflict(id));
+        if head.is_none() {
+            self.staged.release_items.retain(|(r, _), _| *r != id);
+        }
+        match self.staged.release_heads.iter_mut().find(|(r, _)| *r == id) {
+            Some(slot) => slot.1 = head,
+            None => self.staged.release_heads.push((id, head)),
+        }
+    }
+
+    /// One item of release `id` as this transaction sees it.
+    fn release_item(&self, id: ReleaseId, rid: EntityId) -> Result<Option<releases::Item>> {
+        if let Some(item) = self.staged.release_items.get(&(id, rid)) {
+            return Ok(item.clone());
+        }
+        self.staged
+            .engine
+            .store
+            .get(releases::item_key(self.staged.engine.collection, id, rid))?
+            .map(|v| releases::Item::decode(&v, 0))
+            .transpose()
+    }
+
+    /// The items of release `id` as this transaction sees them, in entity
+    /// id order.
+    fn release_items(&self, id: ReleaseId) -> Result<Vec<(EntityId, releases::Item)>> {
+        let mut items: std::collections::BTreeMap<EntityId, releases::Item> =
+            self.staged.engine.release_items(id)?.into_iter().collect();
+        let first = (id, EntityId::from_bytes([0; 16]));
+        let last = (id, EntityId::from_bytes([0xff; 16]));
+        for ((_, rid), item) in self.staged.release_items.range(first..=last) {
+            match item {
+                Some(item) => {
+                    let _ = items.insert(*rid, item.clone());
+                }
+                None => {
+                    let _ = items.remove(rid);
+                }
+            }
+        }
+        Ok(items.into_iter().collect())
+    }
+
+    /// Create a release named `name` (1 to 256 bytes): a set of entities to
+    /// publish or unpublish together, in one commit, now
+    /// ([`publish_release`](Self::publish_release)) or at a set time
+    /// ([`schedule_release`](Self::schedule_release)). It starts
+    /// [`Open`](crate::ReleaseState::Open) and empty.
+    ///
+    /// Releases must be enabled first:
+    /// [`Database::enable`](crate::Database::enable) with
+    /// [`Feature::Releases`](crate::Feature::Releases), a one-way step for
+    /// versions before 0.9.30.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when releases are not enabled, or for a name
+    /// outside 1 to 256 bytes.
+    pub fn create_release(&mut self, name: &str) -> Result<ReleaseId> {
+        if !self.staged.releases {
+            return Err(Error::invalid(
+                "releases",
+                "are not enabled (Database::enable(Feature::Releases))",
+            ));
+        }
+        let head = releases::Head::new(name, now_ms())?;
+        let id = ReleaseId::generate();
+        self.put_release(id, Some(head));
+        Ok(id)
+    }
+
+    /// Add to release `id` an item: `action` on `locales` of the entity.
+    /// An entity is in a release once; adding it again replaces its item.
+    /// The release publishes each locale's working draft as it is when the
+    /// release runs, not as it was when it was added.
+    ///
+    /// A release holds at most 1,000 items, and its items must fit one
+    /// commit: each is counted at about twice the entity's size as it is
+    /// now, and an add that would take the release past the log's record
+    /// limit (16 MiB, less 1 MiB kept for the release's own rows) is
+    /// refused. [`schedule_release`](Self::schedule_release) counts them
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the release does not exist or is published,
+    /// the entity does not exist, is in the trash, or has no such
+    /// translation, `locales` is empty, or the release would be too large.
+    pub fn add_to_release(
+        &mut self,
+        id: ReleaseId,
+        rid: EntityId,
+        locales: &[Locale],
+        action: Action,
+    ) -> Result<()> {
+        let mut release = self.editable_release(id)?;
+        if locales.is_empty() {
+            return Err(Error::invalid("locales", "name at least one"));
+        }
+        let entity = self.head(rid)?;
+        if entity.status == Status::Trashed {
+            return Err(Error::invalid("entity", "is in the trash"));
+        }
+        let mut locales = locales.to_vec();
+        locales.sort_unstable();
+        locales.dedup();
+        if locales.iter().any(|l| entity.variant(*l).is_none()) {
+            return Err(Error::invalid(
+                "locale",
+                "the entity has no such translation",
+            ));
+        }
+        let bytes = releases::estimate(entity.encode()?.len());
+        let old = self.release_item(id, rid)?;
+        let items = release.items + u32::from(old.is_none());
+        if items as usize > releases::MAX_ITEMS {
+            return Err(Error::invalid("release", "holds at most 1,000 items"));
+        }
+        let total = release.bytes - old.map_or(0, |o| u64::from(o.bytes)) + u64::from(bytes);
+        if total > releases::MAX_BYTES {
+            return Err(Error::invalid(
+                "release",
+                "its items would not fit one commit (16 MiB)",
+            ));
+        }
+        release.items = items;
+        release.bytes = total;
+        let item = releases::Item {
+            action,
+            bytes,
+            locales,
+        };
+        let _ = self.staged.release_items.insert((id, rid), Some(item));
+        self.put_release(id, Some(release));
+        Ok(())
+    }
+
+    /// Remove the entity's item from release `id`; `false` when it had
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the release does not exist or is published.
+    pub fn remove_from_release(&mut self, id: ReleaseId, rid: EntityId) -> Result<bool> {
+        let mut release = self.editable_release(id)?;
+        let Some(old) = self.release_item(id, rid)? else {
+            return Ok(false);
+        };
+        release.items -= 1;
+        release.bytes -= u64::from(old.bytes);
+        let _ = self.staged.release_items.insert((id, rid), None);
+        self.put_release(id, Some(release));
+        Ok(true)
+    }
+
+    /// Publish release `id` at `at`: the database runs it, in a commit of
+    /// its own, within moments of `at` (at once for a time already past;
+    /// at the next open when `at` passed while the database was closed).
+    /// The run is reported to the observer
+    /// ([`Observer::on_release`](crate::Observer::on_release)), with how
+    /// late it ran. A run that cannot publish every item publishes none and
+    /// leaves the release [`Failed`](crate::ReleaseState::Failed).
+    ///
+    /// The items' sizes are counted again from the entities as they are
+    /// now, and a release that would no longer fit one commit is refused
+    /// here rather than at its time. A draft that grows after this can
+    /// still make the run fail.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the release does not exist or is published,
+    /// would not fit one commit, or `at` is before 1970.
+    pub fn schedule_release(&mut self, id: ReleaseId, at: SystemTime) -> Result<()> {
+        let at = releases::ms(at)?;
+        let mut release = self.editable_release(id)?;
+        let mut total = 0u64;
+        for (rid, mut item) in self.release_items(id)? {
+            let bytes = match self.head(rid) {
+                Ok(entity) => releases::estimate(entity.encode()?.len()),
+                // Skipped when the release runs.
+                Err(Error::Invalid { .. }) => 0,
+                Err(err) => return Err(err),
+            };
+            if bytes != item.bytes {
+                item.bytes = bytes;
+                let _ = self.staged.release_items.insert((id, rid), Some(item));
+            }
+            total += u64::from(bytes);
+        }
+        if total > releases::MAX_BYTES {
+            return Err(Error::invalid(
+                "release",
+                "its items would not fit one commit (16 MiB)",
+            ));
+        }
+        release.bytes = total;
+        release.state = releases::State::Scheduled(at);
+        self.put_release(id, Some(release));
+        Ok(())
+    }
+
+    /// Drop release `id`'s schedule: it is open again. `false` when it was
+    /// not scheduled.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the release does not exist.
+    pub fn cancel_release_schedule(&mut self, id: ReleaseId) -> Result<bool> {
+        let Some(mut release) = self.release_head(id)? else {
+            return Err(Error::invalid("release", "no such release"));
+        };
+        if !matches!(release.state, releases::State::Scheduled(_)) {
+            return Ok(false);
+        }
+        release.state = releases::State::Open;
+        self.put_release(id, Some(release));
+        Ok(true)
+    }
+
+    /// Publish release `id` in this transaction: each item publishes the
+    /// working drafts of its locales as they are now
+    /// ([`publish_in`](Self::publish_in)) or unpublishes them
+    /// ([`unpublish_in`](Self::unpublish_in)), all in this commit, and the
+    /// release becomes [`Published`](crate::ReleaseState::Published) in it
+    /// too. Items whose entity was deleted or is in the trash are skipped
+    /// and named in the result. Any other item that cannot run (its path is
+    /// taken, its translation is gone) fails the whole release, and nothing
+    /// is published.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the release does not exist or is already
+    /// published, and the errors of the items' publishes.
+    pub fn publish_release(&mut self, id: ReleaseId) -> Result<releases::Released> {
+        let mut release = self.editable_release(id)?;
+        let mut released = releases::Released::default();
+        for (rid, item) in self.release_items(id)? {
+            match self.head(rid) {
+                Ok(entity) if entity.status != Status::Trashed => {}
+                Ok(_) | Err(Error::Invalid { .. }) => {
+                    released.skip(rid);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            match item.action {
+                Action::Publish => {
+                    let _ = self.publish_in(rid, &item.locales)?;
+                }
+                Action::Unpublish => {
+                    let _ = self.unpublish_in(rid, &item.locales)?;
+                }
+            }
+            released.ran(rid);
+        }
+        release.state = releases::State::Published(now_ms());
+        self.put_release(id, Some(release));
+        Ok(released)
+    }
+
+    /// Delete release `id` with its items, cancelling its schedule. The
+    /// entities are not changed. `false` when there is no such release.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be
+    /// read.
+    pub fn delete_release(&mut self, id: ReleaseId) -> Result<bool> {
+        if self.release_head(id)?.is_none() {
+            return Ok(false);
+        }
+        self.put_release(id, None);
+        Ok(true)
+    }
+
+    /// Run release `id` scheduled at `at`, if it is still scheduled then
+    /// and `at` has come: the state change and the items land in this one
+    /// commit, so a release runs once. `None` when there is nothing to run.
+    pub(crate) fn fire_release(
+        &mut self,
+        id: ReleaseId,
+        at: u64,
+    ) -> Result<Option<releases::Released>> {
+        let Some(release) = self.release_head(id)? else {
+            return Ok(None);
+        };
+        // The clock may have gone back since the schedule was read.
+        if release.state != releases::State::Scheduled(at) || at > now_ms() {
+            return Ok(None);
+        }
+        self.publish_release(id).map(Some)
+    }
+
+    /// Mark release `id` scheduled at `at` failed for `reason`, if it is
+    /// still scheduled then; true when it was.
+    pub(crate) fn fail_release(&mut self, id: ReleaseId, at: u64, reason: &str) -> Result<bool> {
+        let Some(mut release) = self.release_head(id)? else {
+            return Ok(false);
+        };
+        if release.state != releases::State::Scheduled(at) {
+            return Ok(false);
+        }
+        release.fail(now_ms(), reason);
+        self.put_release(id, Some(release));
+        Ok(true)
+    }
+
     /// Replace the space's settings: its default locale and fallback
     /// chains. Entities keep the locales they were written in; readers who
     /// ask for no locale get the new default.
@@ -4309,7 +4814,7 @@ impl Content<'_> {
         let Ok(due) = Schedules::due(&engine.store, engine.collection, now) else {
             return false;
         };
-        let mut done = true;
+        let mut done = self.fire_releases(now);
         for (at, rid, locale, action) in due {
             let fired = self.db.commit(|tx| {
                 tx.content_of(self.engine.collection)
@@ -4325,6 +4830,174 @@ impl Content<'_> {
                     .is_err()
             {
                 done = false;
+            }
+        }
+        done
+    }
+
+    /// Release `id` as stored: its name, state, and items. See
+    /// [`ContentTx::create_release`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be
+    /// read.
+    pub fn release(&self, id: ReleaseId) -> Result<Option<releases::Release>> {
+        self.engine().release(id)
+    }
+
+    /// Every release of the space, published and failed ones included, in
+    /// the order they were created. Published releases stay until
+    /// [`delete_release`](Self::delete_release).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be
+    /// read.
+    pub fn releases(&self) -> Result<Vec<releases::Release>> {
+        self.engine().all_releases()
+    }
+
+    /// Create a release in its own commit. See
+    /// [`ContentTx::create_release`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::create_release`], plus the errors of
+    /// [`Database::commit`].
+    pub fn create_release(&self, name: &str) -> Result<ReleaseId> {
+        self.db
+            .commit(|tx| tx.content_of(self.engine.collection).create_release(name))
+    }
+
+    /// Add an item to a release in its own commit. See
+    /// [`ContentTx::add_to_release`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::add_to_release`], plus the errors of
+    /// [`Database::commit`].
+    pub fn add_to_release(
+        &self,
+        id: ReleaseId,
+        rid: EntityId,
+        locales: &[Locale],
+        action: Action,
+    ) -> Result<()> {
+        self.db.commit(|tx| {
+            tx.content_of(self.engine.collection)
+                .add_to_release(id, rid, locales, action)
+        })
+    }
+
+    /// Remove an item from a release in its own commit. See
+    /// [`ContentTx::remove_from_release`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::remove_from_release`], plus the errors of
+    /// [`Database::commit`].
+    pub fn remove_from_release(&self, id: ReleaseId, rid: EntityId) -> Result<bool> {
+        self.db.commit(|tx| {
+            tx.content_of(self.engine.collection)
+                .remove_from_release(id, rid)
+        })
+    }
+
+    /// Schedule a release in its own commit. See
+    /// [`ContentTx::schedule_release`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::schedule_release`], plus the errors of
+    /// [`Database::commit`].
+    pub fn schedule_release(&self, id: ReleaseId, at: SystemTime) -> Result<()> {
+        self.db.commit(|tx| {
+            tx.content_of(self.engine.collection)
+                .schedule_release(id, at)
+        })
+    }
+
+    /// Drop a release's schedule in its own commit. See
+    /// [`ContentTx::cancel_release_schedule`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::cancel_release_schedule`], plus the errors of
+    /// [`Database::commit`].
+    pub fn cancel_release_schedule(&self, id: ReleaseId) -> Result<bool> {
+        self.db.commit(|tx| {
+            tx.content_of(self.engine.collection)
+                .cancel_release_schedule(id)
+        })
+    }
+
+    /// Publish a release in its own commit. See
+    /// [`ContentTx::publish_release`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::publish_release`], plus the errors of
+    /// [`Database::commit`].
+    pub fn publish_release(&self, id: ReleaseId) -> Result<releases::Released> {
+        self.db
+            .commit(|tx| tx.content_of(self.engine.collection).publish_release(id))
+    }
+
+    /// Delete a release in its own commit. See
+    /// [`ContentTx::delete_release`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::delete_release`], plus the errors of
+    /// [`Database::commit`].
+    pub fn delete_release(&self, id: ReleaseId) -> Result<bool> {
+        self.db
+            .commit(|tx| tx.content_of(self.engine.collection).delete_release(id))
+    }
+
+    /// Run every release due at `now`, each in its own commit, and report
+    /// each to the observer. False when a release could neither run nor be
+    /// marked failed.
+    fn fire_releases(&self, now: u64) -> bool {
+        let engine = self.engine();
+        let Ok(due) = Schedules::due_releases(&engine.store, engine.collection, now) else {
+            return false;
+        };
+        let mut done = true;
+        for (at, id) in due {
+            let fired = self
+                .db
+                .commit(|tx| tx.content_of(self.engine.collection).fire_release(id, at));
+            let event = |released: Option<&releases::Released>, failed: Option<String>| {
+                crate::observe::ReleaseEvent {
+                    release: id,
+                    scheduled: releases::time(at),
+                    fired: releases::time(now_ms()),
+                    published: released.map_or(0, |r| r.published().len()),
+                    skipped: released.map_or(0, |r| r.skipped().len()),
+                    failed,
+                }
+            };
+            match fired {
+                Ok(Some(released)) => {
+                    self.db.observers().release(&event(Some(&released), None));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let reason = err.to_string();
+                    match self.db.commit(|tx| {
+                        tx.content_of(self.engine.collection)
+                            .fail_release(id, at, &reason)
+                    }) {
+                        Ok(true) => {
+                            self.db.observers().error(&err);
+                            self.db.observers().release(&event(None, Some(reason)));
+                        }
+                        Ok(false) => {}
+                        Err(_) => done = false,
+                    }
+                }
             }
         }
         done
@@ -4480,6 +5153,9 @@ pub(crate) fn fuzz(data: &[u8]) {
     let _ = decode_route(data, 0);
     let _ = SpaceSpec::decode(data, 0);
     let _ = Types::decode(data, 0);
+    let _ = releases::Head::decode(data, 0);
+    let _ = releases::Item::decode(data, 0);
+    let _ = releases::decode_due(0, data);
 }
 
 #[cfg(test)]
@@ -5579,5 +6255,66 @@ mod tests {
         assert_eq!(listed(gone), ["/g"]);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    /// A release runs only at its scheduled time and only while still
+    /// scheduled then: a clock that reads earlier than the time (it went
+    /// back) runs nothing, and of two runs racing (the schedule thread
+    /// and another), one runs it.
+    #[test]
+    fn test_a_release_runs_once_and_never_early() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-release-unit-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = crate::Database::open(&dir).unwrap();
+        db.enable(crate::Feature::Releases).unwrap();
+        let rid = db
+            .content()
+            .create(Entity::new("page").path("/early"))
+            .unwrap();
+        let id = db.content().create_release("r").unwrap();
+        db.content()
+            .add_to_release(id, rid, &[Locale::EN], Action::Publish)
+            .unwrap();
+        let future = SystemTime::now() + std::time::Duration::from_secs(3600);
+        db.content().schedule_release(id, future).unwrap();
+        let at = releases::ms(future).unwrap();
+        let fire = |at: u64| db.commit(|tx| tx.content().fire_release(id, at)).unwrap();
+        // Not yet its time: as if the clock had gone back past it.
+        assert!(fire(at).is_none());
+        // Not its scheduled time.
+        assert!(fire(at - 1).is_none());
+        assert!(
+            db.content()
+                .resolve(entity::DEFAULT_SITE, "/early")
+                .unwrap()
+                .is_none()
+        );
+
+        // Due now: this run and the schedule thread's race; one runs it.
+        let past = SystemTime::now() - std::time::Duration::from_secs(1);
+        db.content().schedule_release(id, past).unwrap();
+        let at = releases::ms(past).unwrap();
+        let ran = usize::from(fire(at).is_some());
+        for _ in 0..200 {
+            if matches!(
+                db.content().release(id).unwrap().unwrap().state(),
+                releases::ReleaseState::Published { .. }
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(fire(at).is_none(), "a published release runs no more");
+        assert!(ran <= 1);
+        assert!(
+            db.content()
+                .resolve(entity::DEFAULT_SITE, "/early")
+                .unwrap()
+                .is_some()
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

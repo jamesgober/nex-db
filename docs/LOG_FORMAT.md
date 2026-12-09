@@ -160,6 +160,16 @@ Format 3 (0.9.29) has the same operations. It is the format of a catalog
 section that defines the commit keys collection, so versions before 0.9.29
 refuse to replay it; every other catalog section stays format 2.
 
+Format 4 (0.9.30) adds one operation, in sections of that format only:
+
+| Code | Operation | Fields |
+|---|---|---|
+| 3 | enable features | `mask u64`: bits to set (bit 1 releases) |
+
+It is the format of a section that enables a feature, so versions before
+0.9.30 refuse to replay it. A version refuses a bit it does not know as made
+by a newer nex-db.
+
 ### Commit keys (engine 6), format 1 (0.9.29)
 
 One section in a commit made with an idempotency key, not sealed: `digest
@@ -245,6 +255,10 @@ an Argon2id string in the PHC format.
 | 9 | record a reference | `target rid [16]`, `source rid [16]` |
 | 10 | remove a reference record | `target rid [16]`, `source rid [16]` |
 | 11 | none: the first section under a re-key's new keys (0.9.18) | none |
+| 12 | store a release's head (0.9.30) | `release id [16]`, `head bytes32` (see `FILE_FORMATS.md`); its schedule row follows the head |
+| 13 | delete a release (0.9.30) | `release id [16]`: its head, items, and schedule row |
+| 14 | store a release item (0.9.30) | `release id [16]`, `rid [16]`, `item bytes16` |
+| 15 | delete a release item (0.9.30) | `release id [16]`, `rid [16]` |
 
 From 0.9.18 a database that holds its root key seals every content section:
 the flags have bit 0 set and the body is

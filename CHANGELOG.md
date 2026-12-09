@@ -6,6 +6,26 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.30] - 2026-12-09
+
+Content releases: many entities published or unpublished in one commit, now or at a set time.
+
+### Upgrading
+
+- After `Database::enable(Feature::Releases)`, 0.9.29 reports the database as made by a newer nex-db ("NEX-1015: the catalog checkpoint was made by a newer nex-db (format 4)"), and 0.9.28 and older report it as corrupt ("NEX-1007: the catalog checkpoint failed a check"). It is not corrupt, and should not be restored from a backup: it needs 0.9.30 or later. A database where no feature was enabled is unchanged and still opens in older versions; one with only commit keys enabled still opens in 0.9.29.
+
+### Added
+
+- `Database::enable(Feature)`, `features()`, and `is_enabled(Feature)`, with `Feature::CommitKeys` and `Feature::Releases`. Each feature is a one-way step for older versions, taken only when the application asks. A feature other than commit keys writes the catalog in format 4, a feature mask after the format number; a version refuses a mask bit it does not know as made by a newer nex-db.
+- Releases, on `ContentTx` and `Content`: `create_release`, `add_to_release`, `remove_from_release`, `schedule_release`, `cancel_release_schedule`, `publish_release`, `delete_release`; `Content::release(id)` and `releases()`; `ReleaseId`, `Release`, `ReleaseItem`, `ReleaseState`, `Released`, `MAX_RELEASE_ITEMS`. A release publishes and unpublishes its items, and becomes `Published`, in one commit; one item that cannot run fails it and nothing is published; deleted or trashed entities are skipped and listed. It publishes each draft as it is when it runs. At most 1,000 items, whose sizes must fit one commit, checked when items are added and again when the release is scheduled.
+- Scheduled releases run on the schedule thread within moments of their time, or at the next open when the time passed while the database was closed, exactly once. `Observer::on_release(&ReleaseEvent)` reports each run, with how late it ran; a run that fails leaves the release `Failed { at, reason }`, kept to be fixed and run again.
+
+### Tests
+
+- `tests/releases.rs`: refused until enabled, and the catalog in format 4 after; one commit; drafts as they are when the release runs; all or nothing; skipped entities; scheduled, cancelled, missed while closed (reported late), and failed releases; the item and size limits, at add and at schedule; transactions; reopen and restore.
+- The crash sweep runs a scheduled release through every crash point (88): after each, the release ran exactly once.
+- A unit test: a release never runs before its time or twice, with two runs racing.
+
 ## [0.9.29] - 2026-12-08
 
 Commits can carry an idempotency key, so a retried request commits at most once.
@@ -738,7 +758,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.29...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.30...HEAD
+[0.9.30]: https://github.com/jamesgober/nex-db/compare/v0.9.29...v0.9.30
 [0.9.29]: https://github.com/jamesgober/nex-db/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/jamesgober/nex-db/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/jamesgober/nex-db/compare/v0.9.26...v0.9.27

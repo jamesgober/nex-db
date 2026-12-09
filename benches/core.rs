@@ -502,6 +502,55 @@ fn indexes(c: &mut Criterion) {
             assert!(refused.is_err());
         });
     });
+    // Ten drafts published: by a release in one commit, and one commit
+    // each. Each iteration creates its drafts first, outside the timing.
+    let t = TempDb::new("release");
+    let rdb = t.db();
+    rdb.enable(nex_db::Feature::Releases).unwrap();
+    let drafts = |db: &nex_db::Database| -> Vec<nex_db::EntityId> {
+        db.commit(|tx| {
+            let mut content = tx.content();
+            (0..10)
+                .map(|_| content.create(Entity::new("page").path(format!("/rel/{}", unique()))))
+                .collect()
+        })
+        .unwrap()
+    };
+    c.bench_function("content/release_publish_10", |b| {
+        b.iter_batched(
+            || {
+                let rids = drafts(rdb);
+                rdb.commit(|tx| {
+                    let mut content = tx.content();
+                    let id = content.create_release("bench")?;
+                    for rid in &rids {
+                        content.add_to_release(
+                            id,
+                            *rid,
+                            &[nex_db::Locale::EN],
+                            nex_db::Action::Publish,
+                        )?;
+                    }
+                    Ok(id)
+                })
+                .unwrap()
+            },
+            |id| rdb.content().publish_release(id).unwrap(),
+            criterion::BatchSize::PerIteration,
+        );
+    });
+    c.bench_function("content/publish_10_separately", |b| {
+        b.iter_batched(
+            || drafts(rdb),
+            |rids| {
+                for rid in rids {
+                    let _ = rdb.content().publish(rid).unwrap();
+                }
+            },
+            criterion::BatchSize::PerIteration,
+        );
+    });
+
     c.bench_function("content/children_20", |b| {
         b.iter(|| db.content().try_children(black_box(parent)).unwrap());
     });

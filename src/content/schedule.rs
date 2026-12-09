@@ -21,13 +21,13 @@ use std::{
 
 use super::store::{Batch, Store};
 
-use super::{entity::Action, entity::Head, locale::Locale};
+use super::{entity::Action, entity::Head, locale::Locale, releases};
 use crate::{
     Database,
     core::now_ms,
     db::Inner,
     error::{Error, Result},
-    ids::EntityId,
+    ids::{EntityId, ReleaseId},
 };
 
 /// Longest the thread sleeps without a look at the clock: a clock that
@@ -136,16 +136,24 @@ impl Schedules {
         }
     }
 
-    /// Read the earliest schedule of `collection` from `store`; wake the
-    /// thread when it changed.
+    /// Read the earliest schedule of `collection` from `store`, of an
+    /// entity or a release; wake the thread when it changed.
     pub(crate) fn refresh(&self, store: &Store, collection: u32) -> Result<()> {
         let start = prefix(collection);
         let end = super::prefix_end(&start);
         let first = store.scan_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
-        let at = match first.into_iter().next() {
+        let entity = match first.into_iter().next() {
             Some((key, _)) => decode(start.len(), &key)?.0,
             None => NONE,
         };
+        let start = releases::due_prefix(collection);
+        let end = super::prefix_end(&start);
+        let first = store.scan_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
+        let release = match first.into_iter().next() {
+            Some((key, _)) => releases::decode_due(start.len(), &key)?.0,
+            None => NONE,
+        };
+        let at = entity.min(release);
         if self.earliest.swap(at, Ordering::AcqRel) != at {
             self.wake.notify();
         }
@@ -174,6 +182,32 @@ impl Schedules {
                 DUE_PAGE,
             )?
             .map(|(key, _)| decode(start.len(), &key))
+            .collect()
+    }
+}
+
+impl Schedules {
+    /// Releases due at `now`, earliest first: at most [`DUE_PAGE`].
+    pub(crate) fn due_releases(
+        store: &Store,
+        collection: u32,
+        now: u64,
+    ) -> Result<Vec<(u64, ReleaseId)>> {
+        let start = releases::due_prefix(collection);
+        let end = match now.checked_add(1) {
+            Some(after) => {
+                let mut end = start.clone();
+                end.extend_from_slice(&after.to_be_bytes());
+                end
+            }
+            None => super::prefix_end(&start),
+        };
+        store
+            .scan_limit(
+                (Bound::Included(start.clone()), Bound::Excluded(end)),
+                DUE_PAGE,
+            )?
+            .map(|(key, _)| releases::decode_due(start.len(), &key))
             .collect()
     }
 }

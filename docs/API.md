@@ -388,6 +388,7 @@ Rules:
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
 | `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
 | `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
+| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases` | 0.9.30 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
@@ -416,6 +417,7 @@ commit that used it; a new one returns `Committed::New(value)`.
   corrupt: it needs 0.9.29 or later. Do not restore it from a backup; open
   it with 0.9.29 or later. From 0.9.29 on, a catalog format newer than the
   version knows is reported as `NewerFormat` (NEX-1015) instead.
+- `enable(Feature::CommitKeys)` is `enable_commit_keys()`.
 - Keys are kept in a store of their own (`keys/store/`), backed up, restored,
   and shipped to replicas with everything else. A checkpoint drops the keys
   older than the window; a compaction wipes them from the files.
@@ -1199,10 +1201,56 @@ stages beyond these are an application field. `Visibility`: `Public`,
 `Private` pages; nex-db stores no page password. Publishing is per locale:
 each locale has its own published revision and its own schedule.
 
-A **release** publishes or unpublishes many entities at one time, in one
-commit: `create_release(name)`, `add_to_release(release, id, locales,
-action)`, `schedule_release(release, at)`, `publish_release(release)` (P2,
-planned).
+A **release** (0.9.30, P2) publishes or unpublishes many entities at one
+time, in one commit. On `ContentTx`, and on `Content` in a commit of its own:
+
+| Call | Notes |
+|---|---|
+| `create_release(name) -> Result<ReleaseId>` | name 1 to 256 bytes; starts `ReleaseState::Open` and empty |
+| `add_to_release(release, id, locales, action)` | `Action::Publish` or `Action::Unpublish` on `locales` (at least one, each a translation the entity has); an entity is in a release once, a second add replaces its item |
+| `remove_from_release(release, id) -> Result<bool>` | |
+| `schedule_release(release, at)`, `cancel_release_schedule(release) -> Result<bool>` | `ReleaseState::Scheduled { at }`; cancelling makes it `Open` again |
+| `publish_release(release) -> Result<Released>` | now, in this commit; `Released::published()` and `skipped()` |
+| `delete_release(release) -> Result<bool>` | removes the release and its schedule, not its entities |
+| `db.content().release(id) -> Result<Option<Release>>`, `releases() -> Result<Vec<Release>>` | name, `created()`, `state()`, `items()` |
+
+- **Releases must be enabled** with `db.enable(Feature::Releases)`.
+  Until then `create_release` is refused (`Error::Invalid`, field
+  `releases`). Enabling is a one-way step for older versions: the catalog
+  is then written in format 4. 0.9.29 reports such a database as made by a
+  newer nex-db (`NewerFormat`, NEX-1015). 0.9.28 and older report it as
+  corrupt (NEX-1007). It is not corrupt: it needs 0.9.30 or later. nex-db
+  never enables a feature on its own.
+- **One commit, all or nothing.** Every item runs in the one commit that
+  marks the release `Published`. An item that cannot run (its path is
+  taken, its translation is gone) fails the whole release, and nothing is
+  published. Items whose entity was deleted or is in the trash are skipped
+  and listed in `Released::skipped()`.
+- **Drafts as they are when the release runs.** A release publishes each
+  locale's working draft at the time it runs, not as it was when the item
+  was added.
+- **Size.** At most 1,000 items (`MAX_RELEASE_ITEMS`). Each item is counted
+  at about twice its entity's encoded size plus 1 KiB. The total must stay
+  under the 16 MiB commit limit, less 1 MiB kept for the release's own
+  rows. An add past either limit is refused, and `schedule_release` counts
+  the items again from the entities as they are then. A draft that grows
+  after that can still make the run fail; the release is then `Failed`, as
+  below.
+- **Scheduled runs.** The database runs a scheduled release in a commit of
+  its own, within moments of `at` (at once for a time already past). A time
+  that passed while the database was closed runs at the next open. Each
+  run is reported to `Observer::on_release(&ReleaseEvent)`, with `late()`:
+  how long after `at` it ran.
+- **Once.** The release's state and its items are in the same commit, so
+  after a crash it either ran or did not, and the next open runs it if it
+  did not. It runs only while it is still scheduled for that time and the
+  clock has reached it, so a clock that goes back never runs it early or
+  twice.
+- **Failure.** A scheduled run that fails publishes nothing and leaves the
+  release `ReleaseState::Failed { at, reason }`. The failure goes to the
+  observer (`ReleaseEvent::failed`, and `on_error`). The release can be
+  changed and scheduled or published again. A published release cannot be
+  changed; it stays until `delete_release`.
 
 ### Locales (0.4)
 
@@ -1457,7 +1505,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
 | `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
-| `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
+| `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`, from 0.9.30 `on_release(&ReleaseEvent)` (a scheduled release ran or failed: `release`, `scheduled`, `fired`, `published`, `skipped`, `failed`, `late()`); every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
 
 Security events (repeated failures, a lock-out, a revoked session presented

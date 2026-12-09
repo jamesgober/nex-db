@@ -5,9 +5,16 @@
 //! event; with none set, nothing is called. Security events carry ids and
 //! kinds only, never an identifier, token, or hash.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
 
-use crate::{error::Error, feed::Position, ids::AccountId};
+use crate::{
+    error::Error,
+    feed::Position,
+    ids::{AccountId, EntityId, ReleaseId},
+};
 
 /// The database's health.
 #[non_exhaustive]
@@ -384,6 +391,43 @@ pub enum SecurityEvent {
     },
 }
 
+/// A scheduled content release ran, or could not (0.9.30): raised after
+/// its commit, from the thread that fires schedules.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseEvent {
+    /// The release.
+    pub release: ReleaseId,
+    /// When it was scheduled for.
+    pub scheduled: SystemTime,
+    /// When it ran: past `scheduled` by the time the schedule thread took
+    /// to wake, or by the time the database was closed.
+    pub fired: SystemTime,
+    /// Entities its items published or unpublished; 0 when it failed.
+    pub published: usize,
+    /// Items skipped: their entity was deleted or is in the trash.
+    pub skipped: usize,
+    /// Why it failed, when it did: nothing was published, and the release
+    /// is now `ReleaseState::Failed`. Names the item that failed, when one
+    /// did.
+    pub failed: Option<String>,
+    /// The entity whose item failed the run, when one did: its publish or
+    /// unpublish failed, or its draft grew so the release no longer fits
+    /// one commit (then the largest item).
+    pub item: Option<EntityId>,
+}
+
+impl ReleaseEvent {
+    /// How late the release ran: `fired` less `scheduled` (zero when the
+    /// clock reads earlier).
+    #[must_use]
+    pub fn late(&self) -> Duration {
+        self.fired
+            .duration_since(self.scheduled)
+            .unwrap_or(Duration::ZERO)
+    }
+}
+
 /// Receives commits, errors, and security events. Every method has an
 /// empty default. Calls happen on the thread that made the database call,
 /// so they should be quick (hand work to another thread).
@@ -396,6 +440,9 @@ pub trait Observer: Send + Sync + 'static {
 
     /// A security event happened.
     fn on_security_event(&self, _event: &SecurityEvent) {}
+
+    /// A scheduled content release ran or failed (0.9.30).
+    fn on_release(&self, _event: &ReleaseEvent) {}
 }
 
 /// The observer, or none.
@@ -422,6 +469,13 @@ impl Observers {
     pub(crate) fn error(&self, error: &Error) {
         if let Some(o) = &self.0 {
             o.on_error(error);
+        }
+    }
+
+    #[cfg_attr(not(feature = "content"), allow(dead_code))]
+    pub(crate) fn release(&self, event: &ReleaseEvent) {
+        if let Some(o) = &self.0 {
+            o.on_release(event);
         }
     }
 

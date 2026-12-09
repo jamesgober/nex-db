@@ -63,8 +63,8 @@ pub(crate) const DUE_KEYED: u8 = 1;
 pub(crate) const DUE_SEALED: u8 = 2;
 
 /// Tags of the rows whose values are sealed: entity heads, revisions,
-/// routes (before and under keyed digests), the space's settings, and its
-/// types.
+/// routes (before and under keyed digests), the space's settings, its
+/// types, and release heads (0.9.30, which hold the release's name).
 const SEALED_TAGS: &[u8] = &[
     b'e',
     b'v',
@@ -74,6 +74,7 @@ const SEALED_TAGS: &[u8] = &[
     b't',
     super::paths::KEYED_TAG,
     super::paths::PLAIN_TAG,
+    super::releases::HEAD_TAG,
 ];
 
 /// Values a pass reads and seals again at a time, under the write lock.

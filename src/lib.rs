@@ -197,6 +197,7 @@ pub use crate::content::{
     },
     lists::{Cursor, Listing, Page},
     locale::{Locale, SpaceSpec},
+    releases::{MAX_ITEMS as MAX_RELEASE_ITEMS, Release, ReleaseItem, ReleaseState, Released},
     search::{Hit, Hits, Search},
     types::{FieldType, Rule, Type},
 };
@@ -207,13 +208,13 @@ pub use crate::{
     backup::{BackupInfo, RestorePoint, restore},
     core::keys::Keys,
     db::{
-        Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database, Read,
+        Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database, Feature, Read,
         Transaction, open,
     },
     error::{Error, Result},
     feed::{Change, Feed, Position},
-    ids::{AccountId, EntityId},
-    observe::{CommitInfo, Health, Memory, Observer, SecurityEvent},
+    ids::{AccountId, EntityId, ReleaseId},
+    observe::{CommitInfo, Health, Memory, Observer, ReleaseEvent, SecurityEvent},
     replica::{Replica, open_replica},
 };
 

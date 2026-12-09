@@ -339,6 +339,22 @@ impl Core {
         Ok(id)
     }
 
+    /// Enable the features `mask` names, in a catalog commit of its own
+    /// (format 4). Taken under the catalog lock, like definitions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] as for any commit.
+    #[cfg_attr(not(feature = "content"), allow(dead_code))]
+    pub(crate) fn enable_features(&self, engines: &dyn Registry, mask: u64) -> Result<()> {
+        let _defining = self.defining.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.catalog.features() & mask == mask {
+            return Ok(());
+        }
+        let staged = CatalogStaged::enable(mask);
+        self.write_or_fail(engines, Kind::Catalog, self.visible(), &[&staged])
+    }
+
     /// Replace the definition of collection `id`, after its engine has
     /// checked `definition`. Definition changes take the same lock as
     /// definitions (the catalog lock), so they apply one at a time, in log

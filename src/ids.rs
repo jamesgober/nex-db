@@ -1,4 +1,4 @@
-//! Identifiers: [`AccountId`] and [`EntityId`].
+//! Identifiers: [`AccountId`], [`EntityId`], and [`ReleaseId`].
 //!
 //! Both are 128-bit ULIDs (a millisecond timestamp and random bits), shown as
 //! 26 Crockford base32 characters. They name records; they are not secrets.
@@ -86,6 +86,19 @@ ulid_id!(
     /// ```
     EntityId,
     "entity id"
+);
+
+ulid_id!(
+    /// A content release id, assigned when a release is created (0.9.30).
+    ///
+    /// ```
+    /// use nex_db::ReleaseId;
+    /// let id: ReleaseId = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+    /// assert_eq!(id.to_string(), "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    /// # Ok::<(), nex_db::Error>(())
+    /// ```
+    ReleaseId,
+    "release id"
 );
 
 /// The name of [`EntityId`] before 0.8.

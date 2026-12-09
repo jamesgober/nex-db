@@ -72,6 +72,10 @@ enum Ack {
     Space(String),
     /// A page in a space was published at a path.
     Page(String, String),
+    /// A release was created and scheduled, in one commit.
+    Release(String),
+    /// The observer reported a release run.
+    Fired(String),
 }
 
 impl Ack {
@@ -81,6 +85,8 @@ impl Ack {
             Ack::Session(realm, token) => format!("ACK session {realm} {token}"),
             Ack::Space(name) => format!("ACK space {name}"),
             Ack::Page(space, path) => format!("ACK page {space} {path}"),
+            Ack::Release(id) => format!("ACK release {id}"),
+            Ack::Fired(id) => format!("ACK fired {id}"),
         }
     }
 
@@ -98,6 +104,8 @@ impl Ack {
             "session" => Ack::Session(a, words.next()?.to_owned()),
             "space" => Ack::Space(a),
             "page" => Ack::Page(a, words.next()?.to_owned()),
+            "release" => Ack::Release(a),
+            "fired" => Ack::Fired(a),
             _ => return None,
         })
     }
@@ -193,6 +201,8 @@ fn child_work(dir: &Path, step: &str) {
         "sweep" => sweep::child(dir),
         #[cfg(outage)]
         "convert" => sweep::convert_child(dir),
+        #[cfg(outage)]
+        "release" => sweep::release_child(dir),
         other => panic!("unknown step {other}"),
     }
 }
@@ -287,6 +297,8 @@ fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
                     .and_then(|content| content.resolve(DEFAULT_SITE, path)),
                 Ok(Some(_))
             ),
+            // Checked by the release sweep.
+            Ack::Release(_) | Ack::Fired(_) => true,
         };
         if !found {
             return Err(format!("lost after reopening: {}", ack.line()));
@@ -433,6 +445,167 @@ mod sweep {
         let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
         convert(dir);
         std::process::exit(0);
+    }
+
+    /// Prints each release run the observer reports.
+    struct Fired;
+
+    impl nex_db::Observer for Fired {
+        fn on_release(&self, event: &nex_db::ReleaseEvent) {
+            super::say(&Ack::Fired(event.release.to_string()));
+        }
+    }
+
+    /// Counts the release runs the observer reports, in this process.
+    #[derive(Default, Clone)]
+    struct Count(std::sync::Arc<std::sync::Mutex<Vec<nex_db::ReleaseEvent>>>);
+
+    impl nex_db::Observer for Count {
+        fn on_release(&self, event: &nex_db::ReleaseEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    const RELEASE_PAGES: [&str; 3] = ["/r0", "/r1", "/r2"];
+
+    /// Wait up to 10 s for release `id` to leave its schedule.
+    fn settled(db: &Database, id: nex_db::ReleaseId) -> Option<nex_db::ReleaseState> {
+        for _ in 0..200 {
+            let state = db.content().release(id).unwrap().map(|r| r.state().clone());
+            if !matches!(state, Some(nex_db::ReleaseState::Scheduled { .. })) {
+                return state;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// What the release sweep's child does: drafts, then a release of them
+    /// created and scheduled for a time already past in one commit, which
+    /// the schedule thread runs, with a checkpoint after every commit.
+    fn release_workload(dir: &Path) {
+        let db = Database::builder(dir)
+            .checkpoint_every(1)
+            .observer(Fired)
+            .open()
+            .unwrap();
+        db.enable(nex_db::Feature::Releases).unwrap();
+        let mut drafts = Vec::new();
+        for path in RELEASE_PAGES {
+            drafts.push(
+                db.content()
+                    .create(nex_db::Entity::new("page").field("title", path).path(path))
+                    .unwrap(),
+            );
+        }
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let id = db
+            .commit(|tx| {
+                let mut content = tx.content();
+                let id = content.create_release("launch")?;
+                for rid in &drafts {
+                    content.add_to_release(
+                        id,
+                        *rid,
+                        &[nex_db::Locale::EN],
+                        nex_db::Action::Publish,
+                    )?;
+                }
+                content.schedule_release(id, past)?;
+                Ok(id)
+            })
+            .unwrap();
+        super::say(&Ack::Release(id.to_string()));
+        assert!(matches!(
+            settled(&db, id),
+            Some(nex_db::ReleaseState::Published { .. })
+        ));
+    }
+
+    pub(super) fn release_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
+        release_workload(dir);
+        std::process::exit(0);
+    }
+
+    /// A scheduled release runs exactly once, whatever point a crash
+    /// stops the process at: the release's state and its items land in one
+    /// commit, so after a crash it either ran (and does not run again) or
+    /// did not (and runs at the next open, reported late).
+    #[test]
+    fn test_every_crash_point_of_a_release_runs_it_once() {
+        let _serial = super::serial();
+        let mut at = 1;
+        loop {
+            let dir = TempDir::new(&format!("release-{at}"));
+            let run = run_child(&dir.0, "release", &[("NEX_CRASH_AT", at.to_string())]);
+            assert!(
+                run.code == Some(0) || run.code == Some(CRASHED),
+                "crash point {at}: the workload failed: {:?} ({:?})",
+                run.failure,
+                run.code
+            );
+            let finished = run.code == Some(0);
+            let fired_before = run
+                .acks
+                .iter()
+                .filter(|a| matches!(a, Ack::Fired(_)))
+                .count();
+            let acked = run.acks.iter().find_map(|a| match a {
+                Ack::Release(id) => Some(id.parse::<nex_db::ReleaseId>().unwrap()),
+                _ => None,
+            });
+            // The next open: the schedule thread runs a release that did
+            // not run before the crash.
+            let count = Count::default();
+            let db = Database::builder(&dir.0)
+                .observer(count.clone())
+                .open()
+                .unwrap_or_else(|e| panic!("crash point {at}: the database did not reopen: {e}"));
+            let releases = db.content().releases().unwrap();
+            assert!(releases.len() <= 1, "crash point {at}: {releases:?}");
+            if let Some(release) = releases.first() {
+                let state = settled(&db, release.id());
+                assert!(
+                    matches!(state, Some(nex_db::ReleaseState::Published { .. })),
+                    "crash point {at}: {state:?}"
+                );
+                for path in RELEASE_PAGES {
+                    assert!(
+                        db.content()
+                            .resolve(super::DEFAULT_SITE, path)
+                            .unwrap()
+                            .is_some(),
+                        "crash point {at}: {path} not published"
+                    );
+                }
+            } else {
+                assert!(
+                    acked.is_none(),
+                    "crash point {at}: the acknowledged release is lost"
+                );
+            }
+            let events = count.0.lock().unwrap().clone();
+            assert!(
+                fired_before + events.len() <= 1,
+                "crash point {at}: ran {fired_before} times before the crash and {} after",
+                events.len()
+            );
+            if let Some(event) = events.first() {
+                assert!(event.failed.is_none(), "crash point {at}: {event:?}");
+                assert_eq!(event.published, RELEASE_PAGES.len());
+                assert!(event.late() >= std::time::Duration::from_secs(1));
+            }
+            drop(db);
+            if finished {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 10, "only {at} crash points");
+        println!("{at} crash points of a release checked");
     }
 
     /// Pages the fixture holds: in its stores, and in its log only.

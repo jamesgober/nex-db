@@ -526,6 +526,10 @@ impl<'h> State<'h> {
             op::ACCOUNT_NAMED => {
                 wire::put_opt_account(w, engine.account_named(get_str(r)?)?);
             }
+            op::ACCOUNT_EXTERNAL => {
+                let provider = get_str(r)?;
+                wire::put_opt_account(w, engine.account_external(provider, get_str(r)?)?);
+            }
             op::SESSIONS => {
                 wire::put_session_infos(w, &engine.session_list(wire::get_account(r)?)?)?;
             }
@@ -780,6 +784,16 @@ impl<'h> State<'h> {
             op::REMOVE_IDENTIFIER => {
                 let account = wire::get_account(r)?;
                 wire::put_bool(w, tx.remove_identifier(account, get_str(r)?)?);
+            }
+            op::LINK_EXTERNAL => {
+                let account = wire::get_account(r)?;
+                let provider = get_str(r)?;
+                tx.link_external(account, provider, get_str(r)?)?;
+            }
+            op::UNLINK_EXTERNAL => {
+                let account = wire::get_account(r)?;
+                let provider = get_str(r)?;
+                wire::put_bool(w, tx.unlink_external(account, provider, get_str(r)?)?);
             }
             op::DEFINE_ROLE => w.u32(tx.define_role(wire::get_role(r)?)?.get()),
             op::ASSIGN_ROLES => {

@@ -83,6 +83,7 @@ pub(crate) mod op {
     pub(crate) const POLICY: u16 = 22;
     pub(crate) const LOCKED_UNTIL: u16 = 23;
     pub(crate) const API_KEYS: u16 = 24;
+    pub(crate) const ACCOUNT_EXTERNAL: u16 = 36;
     #[cfg(feature = "device")]
     pub(crate) const DEVICES: u16 = 33;
     #[cfg(feature = "device")]
@@ -145,6 +146,8 @@ pub(crate) mod op {
     pub(crate) const BIND_DEVICE: u16 = 90;
     #[cfg(feature = "device")]
     pub(crate) const REMOVE_DEVICE: u16 = 91;
+    pub(crate) const LINK_EXTERNAL: u16 = 92;
+    pub(crate) const UNLINK_EXTERNAL: u16 = 93;
 
     /// True for a transaction operation.
     pub(crate) fn is_tx(op: u16) -> bool {
@@ -341,4 +344,29 @@ pub fn serve_auth_process() -> Result<bool> {
 pub(crate) fn fuzz(data: &[u8]) {
     wire::fuzz(data);
     let _ = child::parse_frame(data);
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every message kind has a number of its own, the ones behind
+    /// features included: read from this file, so a kind added later is
+    /// checked without being listed here.
+    #[test]
+    fn test_message_kinds_are_distinct() {
+        let source = include_str!("mod.rs");
+        let start = source.find("pub(crate) mod op {").unwrap();
+        let end = start + source[start..].find("\n}\n").unwrap();
+        let mut seen = std::collections::HashMap::new();
+        for line in source[start..end].lines() {
+            let Some(rest) = line.trim().strip_prefix("pub(crate) const ") else {
+                continue;
+            };
+            let (name, value) = rest.split_once(": u16 = ").unwrap();
+            let value: u16 = value.trim_end_matches(';').parse().unwrap();
+            if let Some(other) = seen.insert(value, name) {
+                panic!("{name} and {other} are both {value}");
+            }
+        }
+        assert!(seen.len() > 60, "{} kinds read", seen.len());
+    }
 }

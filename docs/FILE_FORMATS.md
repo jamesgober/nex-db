@@ -237,6 +237,13 @@ keys sort together), then a one-byte tag.
 |---|---|
 | `collection, 'a', account [16]` | account record, sealed (from 0.3) or plain |
 | `collection, 'i', identifier digest [32]` | `account [16]` |
+
+An external identity (0.9.28) has an identifier digest too, under the same
+key, of `0x00`, `external`, `0x00`, the provider's length (u8), the provider,
+and the subject. A normalized identifier holds no control character, so no
+identifier has the digest of an external identity. It is stored as any other
+identifier digest: an `i` row and an entry of the account record.
+
 | `collection, 'c', account [16]` | credential record, plain accounts only |
 | `collection, 'k', key digest [32]` | an API key record (0.4), sealed as an account record is: `format u8 (1)`, `account [16]`, `id [16]`, `created ms u64`, `expires ms u64` (0 never), `revoked ms u64` (0 live), `scope count u8`, `scope str16` each |
 | `collection, 'K', key id [16]` | the key's digest [32] |

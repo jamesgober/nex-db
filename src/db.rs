@@ -2050,6 +2050,10 @@ impl Database {
                         self.inner
                             .core
                             .commit(&self.inner.engines, &snapshot, &tx.staged());
+                    #[cfg(feature = "auth")]
+                    let committed = committed.map(|seq| (seq, std::mem::take(&mut tx.security)));
+                    #[cfg(not(feature = "auth"))]
+                    let committed = committed.map(|seq| (seq, ()));
                     (value, committed)
                 })
             };
@@ -2057,13 +2061,17 @@ impl Database {
             self.inner.core.reclaim_if_pending(&self.inner.engines);
             let (value, committed) = outcome?;
             match committed {
-                Ok(seq) => {
+                Ok((seq, _security)) => {
                     if let Some(seq) = seq {
                         self.inner.observers.commit(&CommitInfo {
                             position: Position(seq),
                             attempts: attempt as u32,
                             took: started.elapsed(),
                         });
+                    }
+                    #[cfg(feature = "auth")]
+                    for event in _security {
+                        self.inner.observers.security(event);
                     }
                     return Ok(value);
                 }
@@ -2201,6 +2209,9 @@ pub struct Transaction<'db> {
     /// One part per realm touched.
     #[cfg(feature = "auth")]
     auth: Vec<AuthPart<'db>>,
+    /// Security events to raise once the commit lands.
+    #[cfg(feature = "auth")]
+    security: Vec<crate::SecurityEvent>,
     /// One part per space touched.
     #[cfg(feature = "content")]
     content: Vec<ContentStaged<'db>>,
@@ -2222,6 +2233,8 @@ impl<'db> Transaction<'db> {
             serializable,
             #[cfg(feature = "auth")]
             auth: Vec::new(),
+            #[cfg(feature = "auth")]
+            security: Vec::new(),
             #[cfg(feature = "content")]
             content: Vec::new(),
         }
@@ -2263,6 +2276,7 @@ impl<'db> Transaction<'db> {
         };
         AuthTx {
             part: &mut self.auth[at],
+            security: &mut self.security,
         }
     }
 

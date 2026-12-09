@@ -6,6 +6,20 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.28] - 2026-12-08
+
+Accounts can be found by an external identity, for OpenID Connect and OAuth sign-in.
+
+### Added
+
+- `link_external(account, provider, subject)`, `unlink_external(account, provider, subject)`, and `find_external(provider, subject)` on `Auth`, the first two also on `AuthTx`. The application checks the provider's token, then finds the account by the subject it vouched for and issues a session. `provider` is the application's own name for the provider (1 to 64 printable ASCII bytes), `subject` 1 to 255 bytes; both are compared exactly. An identity is stored only as a keyed digest, like an identifier, in a domain no identifier reaches, and counts among the account's five identifiers. It is linked to one account at a time; an account keeps at least one identifier or identity; erasing the account frees its identities. With split auth the calls go to the auth process.
+- `SecurityEvent::ExternalLinked { account }` and `SecurityEvent::ExternalUnlinked { account }`, raised once the commit of a link or an unlink lands (not for a refused link, an unlink of nothing, or a transaction that fails). The metrics recorder counts them as `external_linked` and `external_unlinked`.
+
+### Tests
+
+- External identities: no file holds the provider or the subject; an email address finds nothing; a suspended or banned account found by its identity gets no session; the security events, embedded and with split auth.
+- Split auth: the message kinds are read from the source and checked to be distinct.
+
 ## [0.9.27] - 2026-12-08
 
 An entity's routes can be listed, and moving a page moves the pages under it.
@@ -704,7 +718,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.27...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.28...HEAD
+[0.9.28]: https://github.com/jamesgober/nex-db/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/jamesgober/nex-db/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/jamesgober/nex-db/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/jamesgober/nex-db/compare/v0.9.24...v0.9.25

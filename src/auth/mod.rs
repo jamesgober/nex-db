@@ -483,6 +483,41 @@ fn session_key(digest: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Trim, check, and lower-case an identifier.
+/// Longest provider name of an external identity, in bytes.
+const MAX_PROVIDER: usize = 64;
+/// Longest subject of an external identity, in bytes (OpenID Connect
+/// allows 255 ASCII characters).
+const MAX_SUBJECT: usize = 255;
+
+/// The bytes an external identity's digest is taken over: a leading NUL
+/// that no normalized identifier has (control characters are refused), a
+/// tag, then the provider with its length and the subject, as given. So no
+/// identifier an account can add has the digest of an external identity.
+fn external_text(provider: &str, subject: &str) -> Result<Vec<u8>> {
+    if provider.is_empty()
+        || provider.len() > MAX_PROVIDER
+        || !provider.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(Error::invalid(
+            "provider",
+            "must be 1 to 64 printable ASCII bytes without spaces",
+        ));
+    }
+    if subject.is_empty() || subject.len() > MAX_SUBJECT || subject.chars().any(char::is_control) {
+        return Err(Error::invalid(
+            "subject",
+            "must be 1 to 255 bytes without control characters",
+        ));
+    }
+    let mut text = Vec::with_capacity(10 + provider.len() + subject.len());
+    text.extend_from_slice(b"\0external\0");
+    // At most 64, checked above.
+    text.push(provider.len() as u8);
+    text.extend_from_slice(provider.as_bytes());
+    text.extend_from_slice(subject.as_bytes());
+    Ok(text)
+}
+
 fn normalize_identifier(identifier: &str) -> Result<String> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_IDENTIFIER {
@@ -1567,6 +1602,12 @@ impl AuthEngine {
         self.with_keys(|keys| mac::blake3_keyed(&keys.identifier_key, normalized.as_bytes()))
     }
 
+    /// The digest of an external identity, under the identifier key.
+    fn external_digest(&self, provider: &str, subject: &str) -> Result<[u8; 32]> {
+        let text = external_text(provider, subject)?;
+        self.with_keys(|keys| mac::blake3_keyed(&keys.identifier_key, &text))
+    }
+
     fn account_exists(&self, account: AccountId) -> Result<bool> {
         Ok(self
             .accounts
@@ -2353,6 +2394,11 @@ impl AuthEngine {
         }
     }
 
+    /// The account an external identity is linked to, if any.
+    fn account_external(&self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
+        self.account_for(&self.external_digest(provider, subject)?)
+    }
+
     /// Refuse an admin listing once the minute's listing budget is used up.
     /// Returns the minute (of `now`, in ms) to count the listing in, or
     /// `None` when the realm has no limit.
@@ -2613,6 +2659,14 @@ impl AuthRef<'_> {
             AuthRef::Local(engine) => engine.account_named(identifier),
             #[cfg(feature = "split-auth")]
             AuthRef::Remote(remote) => remote.account_named(identifier),
+        }
+    }
+
+    fn account_external(self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
+        match self {
+            AuthRef::Local(engine) => engine.account_external(provider, subject),
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(remote) => remote.account_external(provider, subject),
         }
     }
 
@@ -4343,6 +4397,8 @@ fn unpad(plain: &[u8], seq: Seq) -> Result<&[u8]> {
 /// nothing is written at all.
 pub struct AuthTx<'t, 'db> {
     pub(crate) part: &'t mut AuthPart<'db>,
+    /// The transaction's security events, raised once it commits.
+    pub(crate) security: &'t mut Vec<SecurityEvent>,
 }
 
 impl fmt::Debug for AuthTx<'_, '_> {
@@ -4700,6 +4756,78 @@ impl AuthTx<'_, '_> {
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.remove_identifier(account, identifier),
         }
+    }
+
+    /// Link an external identity to the account: the `sub` claim
+    /// (`subject`) an OpenID Connect or OAuth `provider` vouched for, after
+    /// the application checked the provider's token. Later,
+    /// [`find_external`](Auth::find_external) with the same two names the
+    /// account, for a sign-in with no password.
+    ///
+    /// `provider` is the application's own name for the provider (`google`,
+    /// or the issuer URL), 1 to 64 printable ASCII bytes; `subject` is 1 to
+    /// 255 bytes. Both are compared exactly, and stored only as a keyed
+    /// digest, like an identifier: nothing lists an account's external
+    /// identities. They count toward the account's five identifiers. An
+    /// identity names one account: linking it again is refused, never
+    /// moved; to move it, unlink it first. An email address the provider
+    /// reports is no part of an identity and finds nothing here. Raises
+    /// [`SecurityEvent::ExternalLinked`] once the commit lands.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::AlreadyExists`] (`what = "external identity"`) when an
+    ///   account already has the identity.
+    /// - [`Error::Invalid`] when a name breaks its rule, the account has
+    ///   five identifiers, or the account does not exist or was created in
+    ///   this transaction.
+    pub fn link_external(
+        &mut self,
+        account: AccountId,
+        provider: &str,
+        subject: &str,
+    ) -> Result<()> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.link_external(account, provider, subject),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.link_external(account, provider, subject),
+        }?;
+        self.security
+            .push(SecurityEvent::ExternalLinked { account });
+        Ok(())
+    }
+
+    /// Unlink an external identity from the account. Returns `false` when
+    /// it is not linked to the account (or a name breaks its rule). Raises
+    /// [`SecurityEvent::ExternalUnlinked`] once the commit lands, when it
+    /// was linked.
+    ///
+    /// There is no way to unlink the last identifier: an account record
+    /// always holds one. To end an account, erase it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when it is the account's last identifier (an
+    /// account keeps at least one, an external identity included), or the
+    /// account does not exist or was created in this transaction.
+    pub fn unlink_external(
+        &mut self,
+        account: AccountId,
+        provider: &str,
+        subject: &str,
+    ) -> Result<bool> {
+        let unlinked = match &mut *self.part {
+            AuthPart::Local(staged) => {
+                LocalTx { staged }.unlink_external(account, provider, subject)
+            }
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.unlink_external(account, provider, subject),
+        }?;
+        if unlinked {
+            self.security
+                .push(SecurityEvent::ExternalUnlinked { account });
+        }
+        Ok(unlinked)
     }
 
     /// Define a role in the realm and return its id. Roles are never
@@ -5936,9 +6064,25 @@ impl LocalTx<'_, '_> {
     }
 
     fn add_identifier(&mut self, account: AccountId, identifier: &str) -> Result<()> {
-        let engine = self.staged.engine;
         let normalized = normalize_identifier(identifier)?;
-        let digest = engine.identifier_digest(&normalized)?;
+        let digest = self.staged.engine.identifier_digest(&normalized)?;
+        self.add_digest(account, digest, "identifier")
+    }
+
+    fn link_external(&mut self, account: AccountId, provider: &str, subject: &str) -> Result<()> {
+        let digest = self.staged.engine.external_digest(provider, subject)?;
+        self.add_digest(account, digest, "external identity")
+    }
+
+    /// Point the identifier digest `digest` at `account`, adding it to the
+    /// account's record. `what` names it in `AlreadyExists`.
+    fn add_digest(
+        &mut self,
+        account: AccountId,
+        digest: [u8; 32],
+        what: &'static str,
+    ) -> Result<()> {
+        let engine = self.staged.engine;
         let taken = self.staged.identifiers.contains(&digest)
             || (!self.staged.removed.contains(&digest) && {
                 self.staged.note(identifier_key(engine.collection, &digest));
@@ -5946,7 +6090,7 @@ impl LocalTx<'_, '_> {
             }?
             .is_some());
         if taken {
-            return Err(Error::AlreadyExists { what: "identifier" });
+            return Err(Error::AlreadyExists { what });
         }
         self.update_record(account, UPDATE_IDENTIFIERS, |record| {
             if record.identifiers.len() + 1 >= MAX_IDENTIFIERS {
@@ -5969,11 +6113,31 @@ impl LocalTx<'_, '_> {
     }
 
     fn remove_identifier(&mut self, account: AccountId, identifier: &str) -> Result<bool> {
-        let engine = self.staged.engine;
         let Ok(normalized) = normalize_identifier(identifier) else {
             return Ok(false);
         };
-        let digest = engine.identifier_digest(&normalized)?;
+        let digest = self.staged.engine.identifier_digest(&normalized)?;
+        self.remove_digest(account, digest)
+    }
+
+    fn unlink_external(
+        &mut self,
+        account: AccountId,
+        provider: &str,
+        subject: &str,
+    ) -> Result<bool> {
+        let digest = match self.staged.engine.external_digest(provider, subject) {
+            Ok(digest) => digest,
+            Err(Error::Invalid { .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.remove_digest(account, digest)
+    }
+
+    /// Take the identifier digest `digest` off `account`. `false` when the
+    /// account does not have it.
+    fn remove_digest(&mut self, account: AccountId, digest: [u8; 32]) -> Result<bool> {
+        let engine = self.staged.engine;
         let Some(record) = self.record(account)? else {
             return Err(Error::invalid("account", "no such account"));
         };
@@ -7717,6 +7881,71 @@ impl Auth<'_> {
             tx.auth_of(self.engine.collection())
                 .remove_identifier(account, identifier)
         })
+    }
+
+    /// Link an external identity in its own commit. See
+    /// [`AuthTx::link_external`].
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthTx::link_external`], plus the errors of
+    /// [`Database::commit`].
+    pub fn link_external(&self, account: AccountId, provider: &str, subject: &str) -> Result<()> {
+        self.db.commit(|tx| {
+            tx.auth_of(self.engine.collection())
+                .link_external(account, provider, subject)
+        })
+    }
+
+    /// Unlink an external identity in its own commit. See
+    /// [`AuthTx::unlink_external`].
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthTx::unlink_external`], plus the errors of
+    /// [`Database::commit`].
+    pub fn unlink_external(
+        &self,
+        account: AccountId,
+        provider: &str,
+        subject: &str,
+    ) -> Result<bool> {
+        self.db.commit(|tx| {
+            tx.auth_of(self.engine.collection())
+                .unlink_external(account, provider, subject)
+        })
+    }
+
+    /// The account an external identity is linked to, if any: for a sign-in
+    /// through an OpenID Connect or OAuth provider, after the application
+    /// checked the provider's token. Issue the session with
+    /// [`issue_session`](Self::issue_session), after checking the account's
+    /// standing. One keyed digest and one read of the account store.
+    ///
+    /// ```
+    /// # #[cfg(feature = "auth")]
+    /// # fn main() -> nex_db::Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-external-doc-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// let db = nex_db::open(&dir)?;
+    /// let ann = db.auth().sign_up("ann@example.com", "correct horse battery")?;
+    /// db.auth().link_external(ann, "google", "110169484474386276334")?;
+    /// assert_eq!(db.auth().find_external("google", "110169484474386276334")?, Some(ann));
+    /// assert_eq!(db.auth().find_external("github", "110169484474386276334")?, None);
+    /// # drop(db);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "auth"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when a name breaks its rule (see
+    /// [`AuthTx::link_external`]); [`Error::KeyUnavailable`] while sealed.
+    pub fn find_external(&self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
+        self.engine().account_external(provider, subject)
     }
 }
 

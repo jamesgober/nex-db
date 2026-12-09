@@ -214,6 +214,21 @@ impl RemoteAuth {
         )
     }
 
+    pub(crate) fn account_external(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<AccountId>> {
+        self.call(
+            op::ACCOUNT_EXTERNAL,
+            |w| {
+                put_str(w, provider)?;
+                put_str(w, subject)
+            },
+            wire::get_opt_account,
+        )
+    }
+
     pub(crate) fn sessions(&self, account: AccountId) -> Result<Vec<SessionInfo>> {
         self.call(
             op::SESSIONS,
@@ -671,6 +686,40 @@ impl<'db> RemoteStaged<'db> {
             |w| {
                 wire::put_account(w, account);
                 put_str(w, identifier)
+            },
+            get_bool,
+        )
+    }
+
+    pub(crate) fn link_external(
+        &mut self,
+        account: AccountId,
+        provider: &str,
+        subject: &str,
+    ) -> Result<()> {
+        self.tx(
+            op::LINK_EXTERNAL,
+            |w| {
+                wire::put_account(w, account);
+                put_str(w, provider)?;
+                put_str(w, subject)
+            },
+            |_| Ok(()),
+        )
+    }
+
+    pub(crate) fn unlink_external(
+        &mut self,
+        account: AccountId,
+        provider: &str,
+        subject: &str,
+    ) -> Result<bool> {
+        self.tx(
+            op::UNLINK_EXTERNAL,
+            |w| {
+                wire::put_account(w, account);
+                put_str(w, provider)?;
+                put_str(w, subject)
             },
             get_bool,
         )

@@ -330,3 +330,84 @@ impl Staged for KeyStaged<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: u64 = 1_000;
+    const T: u64 = 1_000_000;
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "nex-db-commit-keys-unit-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ))
+    }
+
+    /// Apply the section a keyed commit at `seq` and `time_ms` writes.
+    fn record(keys: &CommitKeys, seq: Seq, digest: [u8; 32], time_ms: u64) {
+        let mut body = Vec::new();
+        KeyStaged::new(keys, digest, time_ms)
+            .encode(seq, &mut body)
+            .unwrap();
+        let section = Section {
+            engine: EngineId::COMMIT_KEYS,
+            flags: 0,
+            format: FORMAT,
+            collection: keys.collection(),
+            body: &body,
+        };
+        keys.apply(seq, &section, &mut Vec::new()).unwrap();
+    }
+
+    fn expiry_rows(keys: &CommitKeys) -> usize {
+        keys.store
+            .scan(vec![EXPIRY_TAG]..vec![EXPIRY_TAG + 1])
+            .unwrap()
+            .count()
+    }
+
+    /// The window is `[time, time + window)`: a key is used through
+    /// `time + window - 1` ms and new from `time + window`. A checkpoint
+    /// drops only keys already outside it, so no key a lookup still finds
+    /// is ever dropped. A clock that went back keeps the key used.
+    #[test]
+    fn test_window_boundary_and_expiry_agree() {
+        let dir = temp_dir();
+        let keys = CommitKeys::open(&dir, 9, WINDOW, LsmConfig::default()).unwrap();
+        let digest = [7; 32];
+        record(&keys, 5, digest, T);
+        let used = Some(Used { seq: 5, time_ms: T });
+        assert_eq!(keys.used(&digest, T).unwrap(), used);
+        assert_eq!(keys.used(&digest, T - 5).unwrap(), used);
+        assert_eq!(keys.used(&digest, T + WINDOW - 1).unwrap(), used);
+        assert_eq!(keys.used(&digest, T + WINDOW).unwrap(), None);
+
+        // Inside the window, and at its end, a checkpoint keeps the rows.
+        for now in [T, T + WINDOW - 1, T + WINDOW] {
+            keys.expire(now).unwrap();
+            assert_eq!(keys.used(&digest, T).unwrap(), used, "{now}");
+            assert_eq!(expiry_rows(&keys), 1, "{now}");
+        }
+        // One ms past it they go, both rows.
+        keys.expire(T + WINDOW + 1).unwrap();
+        assert_eq!(keys.used(&digest, T).unwrap(), None);
+        assert_eq!(expiry_rows(&keys), 0);
+
+        // A key used again after it expired replaces its old rows.
+        record(&keys, 6, digest, T);
+        record(&keys, 8, digest, T + 2 * WINDOW);
+        assert_eq!(expiry_rows(&keys), 1);
+        assert_eq!(
+            keys.used(&digest, T + 2 * WINDOW).unwrap(),
+            Some(Used {
+                seq: 8,
+                time_ms: T + 2 * WINDOW
+            })
+        );
+        drop(keys);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

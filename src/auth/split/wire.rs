@@ -1184,6 +1184,11 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
             w.u64(*oldest);
         }
         Error::Sealed => w.u8(14),
+        Error::NewerFormat { what, format } => {
+            w.u8(15);
+            put_text(w, what);
+            w.u16(*format);
+        }
     }
 }
 
@@ -1235,6 +1240,10 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
         11 => Error::FeedBehind { oldest: r.u64()? },
         12 => Error::ReadOnlyReplica,
         13 => Error::ReplicaBehind { oldest: r.u64()? },
+        15 => Error::NewerFormat {
+            what: text(r)?,
+            format: r.u16()?,
+        },
         _ => return Err(Error::corrupt(REPLY, 0)),
     };
     r.finish()?;
@@ -1328,6 +1337,16 @@ mod tests {
         assert!(matches!(
             round(&Error::ReplicaBehind { oldest: 9 }),
             Error::ReplicaBehind { oldest: 9 }
+        ));
+        assert!(matches!(
+            round(&Error::NewerFormat {
+                what: "the catalog checkpoint",
+                format: 4
+            }),
+            Error::NewerFormat {
+                what: "the catalog checkpoint",
+                format: 4
+            }
         ));
     }
 

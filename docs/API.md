@@ -409,8 +409,13 @@ commit that used it; a new one returns `Committed::New(value)`.
 - `enable_commit_keys()` is a one-way step for older versions. A database
   where it has not run opens in any version. Once it has run, the catalog is
   written in format 3, and versions before 0.9.29 refuse to open the
-  database (they report the catalog as damaged), so no older version
-  commits without recording keys. nex-db never runs it on its own.
+  database, so no older version commits without recording keys. nex-db
+  never runs it on its own.
+- After `enable_commit_keys()`, 0.9.28 and older report the database as
+  corrupt (`NEX-1007`, "the catalog checkpoint failed a check"). It is not
+  corrupt: it needs 0.9.29 or later. Do not restore it from a backup; open
+  it with 0.9.29 or later. From 0.9.29 on, a catalog format newer than the
+  version knows is reported as `NewerFormat` (NEX-1015) instead.
 - Keys are kept in a store of their own (`keys/store/`), backed up, restored,
   and shipped to replicas with everything else. A checkpoint drops the keys
   older than the window; a compaction wipes them from the files.
@@ -1453,7 +1458,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
 | `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`; every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
-| `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code to NEX-1014 is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
+| `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
 
 Security events (repeated failures, a lock-out, a revoked session presented
 again) always reach the observer, with ids and kinds only, never an
@@ -1589,6 +1594,7 @@ ever contains a token, password, hash, or key.
 | `FeedBehind { oldest }` | NEX-1012 | 0.4 | a change feed was asked for changes older than it keeps | drop what was built from the feed; start again from `db.position()` |
 | `ReadOnlyReplica` | NEX-1013 | 0.8 | a write was asked of a read replica | send it to the primary |
 | `ReplicaBehind { oldest }` | NEX-1014 | 0.8 | the primary no longer holds the commits a replica needs | seed the replica again from a new backup |
+| `NewerFormat { what, format }` | NEX-1015 | 0.9.29 | the catalog was written by a newer nex-db, in a format this version does not know; the data is not damaged | open the database with that version or a later one |
 
 `error.code()` returns the code. `Display` gives the message; `source()` gives
 the operating-system error for `Storage`.

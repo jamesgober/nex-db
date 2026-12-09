@@ -24,9 +24,9 @@ const ERRORS: &str = "nex_db_errors_total";
 const SECURITY: &str = "nex_db_security_events_total";
 
 /// Every error code, in the order of [`Error::code`]'s numbers.
-const CODES: [&str; 14] = [
+const CODES: [&str; 15] = [
     "NEX-1001", "NEX-1002", "NEX-1003", "NEX-1004", "NEX-1005", "NEX-1006", "NEX-1007", "NEX-1008",
-    "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012", "NEX-1013", "NEX-1014",
+    "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012", "NEX-1013", "NEX-1014", "NEX-1015",
 ];
 
 /// Security event kinds, as labels.
@@ -175,6 +175,10 @@ mod tests {
             Error::Sealed,
             Error::ReadOnlyReplica,
             Error::ReplicaBehind { oldest: 2 },
+            Error::NewerFormat {
+                what: "the catalog checkpoint",
+                format: 4,
+            },
         ] {
             recorder.on_error(&err);
             let code = LabelSet::from([("code", err.code())]);

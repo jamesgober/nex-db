@@ -127,7 +127,8 @@ checksum [32]             BLAKE3 of every byte before it
 ```
 
 A checkpoint whose checksum fails, or whose format is unknown, keeps the
-database closed. Format 3 is laid out as format 2; its number is what keeps
+database closed. A format above 3 is reported as made by a newer nex-db
+(`NewerFormat`, from 0.9.29); 0 and 1 as corrupt. Format 3 is laid out as format 2; its number is what keeps
 versions before 0.9.29 from opening a database with commit keys enabled. A checkpoint with an empty log means the log was lost and
 also keeps it closed.
 

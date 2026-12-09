@@ -3,7 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Barrier},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nex_db::{
@@ -236,44 +236,65 @@ fn test_key_lengths() {
 
 /// After the window a key is new again; a checkpoint drops the expired
 /// keys, and a key used again then records afresh.
+///
+/// The checks inside the window hold only while the window has not passed,
+/// which a slow machine cannot promise: each is asserted only when the time
+/// since before the keyed commit, measured after the check, is still under
+/// the window (with a margin for the clock's millisecond steps). The checks
+/// after the window are strict. The exact boundary is tested in the
+/// engine's unit tests, with the time given. A slow run can also make a
+/// check inside the window commit anew, so each wait past the window is
+/// measured from after the last keyed commit returned.
 #[test]
 fn test_keys_expire_after_the_window() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let inside = |since: Instant| since.elapsed() + Duration::from_millis(20) < WINDOW;
     let dir = TempDir::new("window");
     let path = dir.at("db");
     let open = || {
         Database::builder(&path)
-            .idempotency_window(Duration::from_secs(1))
+            .idempotency_window(WINDOW)
             .checkpoint_every(1)
             .open()
             .unwrap()
     };
     let db = open();
     db.enable_commit_keys().unwrap();
+    let first = Instant::now();
     assert!(matches!(
         create(&db, "r-1", "/a").unwrap(),
         Committed::New(_)
     ));
+    let again = create(&db, "r-1", "/b").unwrap();
+    if inside(first) {
+        assert!(matches!(again, Committed::Duplicate { .. }), "{again:?}");
+    }
+    // Strict: past the window the key is new.
+    std::thread::sleep(WINDOW + Duration::from_millis(100));
+    let second = Instant::now();
     assert!(matches!(
-        create(&db, "r-1", "/b").unwrap(),
-        Committed::Duplicate { .. }
-    ));
-    std::thread::sleep(Duration::from_millis(1100));
-    assert!(matches!(
-        create(&db, "r-1", "/b").unwrap(),
+        create(&db, "r-1", "/c").unwrap(),
         Committed::New(_)
     ));
-    let second = db.position();
-    assert_eq!(
-        create(&db, "r-1", "/c").unwrap(),
-        Committed::Duplicate { position: second }
-    );
+    let position = db.position();
+    let again = create(&db, "r-1", "/d").unwrap();
+    if inside(second) {
+        assert_eq!(again, Committed::Duplicate { position });
+    }
     drop(db);
     let db = open();
-    assert_eq!(
-        create(&db, "r-1", "/c").unwrap(),
-        Committed::Duplicate { position: second }
-    );
-    assert!(resolves(&db, "/b") && !resolves(&db, "/c"));
+    let again = create(&db, "r-1", "/d").unwrap();
+    if inside(second) {
+        assert_eq!(again, Committed::Duplicate { position });
+    }
+    assert!(resolves(&db, "/c"));
+    // Strict again after a reopen: past the window the key is new.
+    std::thread::sleep(WINDOW + Duration::from_millis(100));
+    assert!(matches!(
+        create(&db, "r-1", "/e").unwrap(),
+        Committed::New(_)
+    ));
+    assert!(resolves(&db, "/e"));
 }
 
 /// Commits racing with one key: exactly one commits, the others find it

@@ -146,6 +146,37 @@ fn auth(c: &mut Criterion) {
                 .unwrap()
         });
     });
+    // The same with sealed audit records: each session's record is sealed
+    // (AES-256-GCM-SIV over 64 bytes, then hex) before it is appended.
+    let sealed = TempDb::new("auth-sealed-audit");
+    let sdb = sealed.db();
+    sdb.enable(nex_db::Feature::SealedAudit).unwrap();
+    let sealed_account = sdb
+        .auth()
+        .create_account("bench@example.com", &password)
+        .unwrap();
+    c.bench_function("auth/issue_durable_sealed_audit", |b| {
+        b.iter(|| {
+            sdb.auth()
+                .issue_session(sealed_account, SessionSpec::web())
+                .unwrap()
+        });
+    });
+    // The seal alone, as the audit chain makes it for one record.
+    let siv = crypt_io::aead::AesGcmSiv::new(&[7; 32]);
+    let plain = [b'x'; 64];
+    c.bench_function("auth/audit_seal_record", |b| {
+        b.iter(|| {
+            let sealed = siv
+                .seal(
+                    black_box(&[1; 12]),
+                    black_box(b"aad 0123456789"),
+                    black_box(&plain),
+                )
+                .unwrap();
+            black_box(sealed.len())
+        });
+    });
     c.bench_function("auth/revoke_durable", |b| {
         b.iter_batched(
             || {

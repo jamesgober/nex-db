@@ -88,6 +88,19 @@ impl RemoteAuth {
         Ok(())
     }
 
+    /// Seal the realm's audit records of every commit after `from`, in the
+    /// auth process.
+    pub(crate) fn seal_audit_from(&self, from: u64) -> Result<()> {
+        self.call(
+            op::SEAL_AUDIT,
+            |w| {
+                w.u64(from);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
     pub(crate) fn collection(&self) -> u32 {
         self.collection
     }

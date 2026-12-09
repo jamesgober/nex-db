@@ -553,6 +553,14 @@ impl Registry for Engines {
         }
     }
 
+    #[cfg(feature = "auth")]
+    fn seal_audit_from(&self, from: crate::core::record::Seq) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        std::iter::once(&self.auth)
+            .chain(self.realms.iter().filter_map(std::sync::OnceLock::get))
+            .try_for_each(|realm| realm.seal_audit_from(from))
+    }
+
     fn host(&self, collection: &Collection) -> Result<()> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         match collection.engine {
@@ -1130,6 +1138,9 @@ impl Database {
         // the log replays into them; ones the log defines, as it replays.
         for collection in core.catalog().collections() {
             engines.host(&collection)?;
+        }
+        if let Some(from) = core.catalog().sealed_audit_from() {
+            engines.seal_audit_from(from)?;
         }
 
         core.recover(&engines, new_database, &[DEFAULT_REALM, DEFAULT_SPACE])?;
@@ -2189,6 +2200,15 @@ impl Database {
     ///   0.9.30 refuse: 0.9.29 reports it as made by a newer nex-db
     ///   ([`Error::NewerFormat`]), 0.9.28 and older as corrupt. It is not
     ///   corrupt; it needs 0.9.30 or later.
+    /// - [`Feature::SealedAudit`] seals the audit records of every commit
+    ///   after this one, in every realm: their action (`session.issued`)
+    ///   and target (`account <id>`) are sealed with AES-256-GCM-SIV under
+    ///   a key derived from the realm's audit key. Their commit and time
+    ///   stay readable, and records written before stay as they are. The
+    ///   catalog is then written in format 4 with a bit versions before
+    ///   0.9.31 do not know: 0.9.29 and 0.9.30 report the database as made
+    ///   by a newer nex-db, 0.9.28 and older as corrupt. It is not corrupt;
+    ///   it needs 0.9.31 or later.
     ///
     /// A database where no feature was enabled opens in any version.
     ///
@@ -2210,6 +2230,16 @@ impl Database {
             Feature::Releases => Err(Error::invalid(
                 "feature",
                 "releases need the content feature of nex-db",
+            )),
+            #[cfg(feature = "auth")]
+            Feature::SealedAudit => self.inner.core.enable_features(
+                &self.inner.engines,
+                crate::core::catalog::FEATURE_SEALED_AUDIT,
+            ),
+            #[cfg(not(feature = "auth"))]
+            Feature::SealedAudit => Err(Error::invalid(
+                "feature",
+                "sealed audit records need the auth feature of nex-db",
             )),
         }
     }
@@ -2574,15 +2604,19 @@ pub enum Feature {
     CommitKeys,
     /// Content releases (0.9.30).
     Releases,
+    /// Sealed audit records (0.9.31): each realm's audit chain seals the
+    /// action and target of every record of a later commit.
+    SealedAudit,
 }
 
 impl Feature {
-    const ALL: [Feature; 2] = [Feature::CommitKeys, Feature::Releases];
+    const ALL: [Feature; 3] = [Feature::CommitKeys, Feature::Releases, Feature::SealedAudit];
 
     fn bit(self) -> u64 {
         match self {
             Feature::CommitKeys => crate::core::catalog::FEATURE_COMMIT_KEYS,
             Feature::Releases => crate::core::catalog::FEATURE_RELEASES,
+            Feature::SealedAudit => crate::core::catalog::FEATURE_SEALED_AUDIT,
         }
     }
 }

@@ -388,7 +388,7 @@ Rules:
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
 | `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
 | `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
-| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases` | 0.9.30 | P2 |
+| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit` | 0.9.30 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
@@ -632,10 +632,40 @@ sign-in commits nothing, so it is not in the log; failures are counted in
 memory for the lock-out (see `verify_password`). The chain is keyed (BLAKE3
 under a key derived from the root key), so checking it takes the key.
 
-The chain is not encrypted: anyone who reads the directory sees each
-event's kind, time, and account id (not identifiers, passwords, or tokens),
-including when decoys were planted, and an erased account's history stays.
-Sealing it is planned.
+Until sealed audit records are enabled, the chain is not encrypted: anyone
+who reads the directory sees each event's kind, time, and account id (not
+identifiers, passwords, or tokens), including when decoys were planted, and
+an erased account's history stays.
+
+**Sealed audit records** (0.9.31): `db.enable(Feature::SealedAudit)` seals
+the records of every later commit, in every realm.
+
+- Each record's action and target (`session.issued`, `account <id>`) are
+  sealed together with AES-256-GCM-SIV under a key derived from the
+  realm's audit key, padded to 64 bytes, so every event seals to the same
+  size. The record holds the action `sealed` and the ciphertext in hex.
+- The nonce is the record's id and the associated data its id, time, and
+  actor, so the same record seals to the same bytes. That is what lets a
+  replay after a crash, and a replica, write the chain exactly as it was
+  first written. GCM-SIV keeps that safe: a repeated nonce shows only that
+  two equal records are equal.
+- Still readable: each record's time, its commit (`commit <seq>.<n>`), and
+  the number of records. Records written before the switch stay as they
+  were; the chain links them all as before.
+- The switch is at the commit that enabled it, recorded in the catalog, so
+  a replay and a replica seal exactly the same records. With split auth
+  the auth process seals.
+- An audit export opens the sealed records: an auditor sees the events as
+  before.
+- A one-way step for older versions: the catalog is written in format 4
+  with a feature bit they do not know. 0.9.29 and 0.9.30 report the
+  database as made by a newer nex-db (`NewerFormat`, NEX-1015); 0.9.28 and
+  older report it as corrupt (NEX-1007). It is not corrupt: it needs 0.9.31
+  or later. nex-db never enables it on its own.
+- Cost: about 0.43 us to seal a record (`auth/audit_seal_record`), inside
+  the commit's apply; `auth/issue_durable` went from 2.33 ms to 2.41 ms
+  with it (`auth/issue_durable_sealed_audit`), within the noise of the
+  sync. Each sealed record takes about 120 bytes more of the chain file.
 
 With the `audit-export` feature (0.8, P3), `db.auth().audit_export(ids) ->
 Result<AuditExport>` verifies the whole chain and signs the records with ids

@@ -436,6 +436,58 @@ fn test_commit_keys_while_split() {
     assert_eq!(sign_up(&db), Committed::Duplicate { position });
 }
 
+/// Sealed audit records reach the auth process: records of later commits
+/// show neither event nor account, in a realm hosted then and in one
+/// defined after, and the choice holds across a reopen in either mode.
+fn test_sealed_audit_while_split() {
+    let t = TempDir::new("sealed-audit");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let _ = sign_up(&db, "ann@example.com");
+    let chain = |realm: Option<&str>| {
+        let path = match realm {
+            None => dir.join("auth").join("audit.chain"),
+            Some(_) => {
+                let realms = dir.join("auth").join("realms");
+                let id = std::fs::read_dir(&realms)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                id.join("audit.chain")
+            }
+        };
+        std::fs::read(path).unwrap()
+    };
+    let has = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+    let before = chain(None);
+    assert!(has(&before, "account.created"));
+    db.enable(nex_db::Feature::SealedAudit).unwrap();
+    let bob = sign_up(&db, "bob@example.com");
+    db.define_realm("staff", RealmPolicy::new()).unwrap();
+    let hash = db.auth().hash_password(PASSWORD).unwrap();
+    let kim = db
+        .auth_realm("staff")
+        .unwrap()
+        .create_account("kim@example.com", &hash)
+        .unwrap();
+    let after = chain(None);
+    assert!(!has(&after[before.len()..], "account."));
+    assert!(!has(&after[before.len()..], &bob.to_string()));
+    let staff = chain(Some("staff"));
+    assert!(has(&staff, "sealed") && !has(&staff, &kim.to_string()));
+    drop(db);
+    for reopen in [split, embedded] {
+        let db = reopen(&dir);
+        let before = chain(None);
+        let cid = sign_up(&db, &format!("cid{}@example.com", before.len()));
+        let after = chain(None);
+        assert!(!has(&after[before.len()..], &cid.to_string()));
+        assert!(has(&after[before.len()..], "sealed"));
+    }
+}
+
 fn test_erase_account() {
     let t = TempDir::new("erase");
     let db = split(&t.at("db"));
@@ -1447,6 +1499,7 @@ fn test_device_bound_sessions_while_split() {
 const TESTS: &[Test] = &[
     ("external_identities", test_external_identities),
     ("commit_keys_while_split", test_commit_keys_while_split),
+    ("sealed_audit_while_split", test_sealed_audit_while_split),
     (
         "sign_up_across_engines_reopens_in_either_mode",
         test_sign_up_across_engines_reopens_in_either_mode,

@@ -992,6 +992,10 @@ pub(crate) struct AuthEngine {
     /// The items the admin listings returned this minute, against the
     /// realm's listing budget.
     listed: Mutex<ListingWindow>,
+    /// The commit that enabled sealed audit records ([`u64::MAX`]: none):
+    /// the records of every later commit are sealed. Set from the catalog
+    /// before any later commit applies, so the choice follows the log.
+    sealed_audit_from: AtomicU64,
     /// A hash checked for unknown identifiers, so they cost what a wrong
     /// password costs.
     dummy: OnceLock<String>,
@@ -1075,6 +1079,7 @@ impl AuthEngine {
             policy: RwLock::new(Arc::new(policy)),
             realm: RwLock::new(realm::RealmPolicy::new()),
             listed: Mutex::new(ListingWindow::default()),
+            sealed_audit_from: AtomicU64::new(u64::MAX),
             dummy: OnceLock::new(),
             #[cfg(feature = "device")]
             instance: device::DeviceId::generate()?.0,
@@ -1158,6 +1163,12 @@ impl AuthEngine {
             }
         }
         Ok(unsealed)
+    }
+
+    /// Seal the audit records of every commit after `from` (the commit
+    /// that enabled sealed audit records).
+    pub(crate) fn seal_audit_from(&self, from: Seq) {
+        self.sealed_audit_from.store(from, Ordering::Release);
     }
 
     /// The realm's keys, or [`Error::Sealed`] while the database is sealed.
@@ -1943,9 +1954,10 @@ impl AuthEngine {
                 account(*a),
             ),
         };
+        let sealed = seq > self.sealed_audit_from.load(Ordering::Acquire);
         self.unsealed()?
             .audit
-            .append(seq, n, at_ms, action, &target)
+            .append(seq, n, at_ms, action, &target, sealed)
     }
 
     /// What the change feed reports for `op`: ids and kinds only. Called
@@ -2572,6 +2584,19 @@ impl AuthSlot {
             AuthSlot::Local(engine) => engine.adopt(definition),
             #[cfg(feature = "split-auth")]
             AuthSlot::Remote(remote) => remote.adopt(definition),
+        }
+    }
+
+    /// Seal the audit records of every commit after `from`, here or in the
+    /// auth process.
+    pub(crate) fn seal_audit_from(&self, from: Seq) -> Result<()> {
+        match self {
+            AuthSlot::Local(engine) => {
+                engine.seal_audit_from(from);
+                Ok(())
+            }
+            #[cfg(feature = "split-auth")]
+            AuthSlot::Remote(remote) => remote.seal_audit_from(from),
         }
     }
 }
@@ -8029,6 +8054,7 @@ pub(crate) fn fuzz(data: &[u8]) {
     let _ = decode_ops(1, data);
     let _ = AccountRecord::decode(data);
     let _ = audit::Tail::decode(&mut Reader::new(data, "fuzz", 0));
+    audit::fuzz(data);
     let _ = keys::KeyRecord::decode(data);
     let _ = realm::RealmPolicy::decode(data);
     let _ = recovery::decode(data);

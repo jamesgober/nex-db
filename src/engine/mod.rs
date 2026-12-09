@@ -353,6 +353,18 @@ pub(crate) trait Registry {
         Ok(())
     }
 
+    /// Seal the audit records of every commit after `from`, the commit
+    /// that enabled sealed audit records, in every realm. Called at open
+    /// and after each catalog change, before any later commit applies.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`](crate::Error::Storage) when the auth process
+    /// cannot be reached.
+    fn seal_audit_from(&self, _from: Seq) -> Result<()> {
+        Ok(())
+    }
+
     /// Call `f` with every hosted engine, in id order.
     fn each(&self, f: &mut dyn FnMut(&dyn Engine));
 

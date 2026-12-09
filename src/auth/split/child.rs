@@ -405,6 +405,12 @@ impl<'h> State<'h> {
         let collection = r.u32()?;
         match op {
             op::HOST => return self.host.host(collection, r.bytes32()?),
+            op::SEAL_AUDIT => {
+                let from = r.u64()?;
+                r.finish()?;
+                self.host.engine(collection)?.seal_audit_from(from);
+                return Ok(());
+            }
             op::SEALED => {
                 wire::put_bool(w, self.host.sealed.load(Ordering::Acquire));
                 return Ok(());

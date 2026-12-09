@@ -6,6 +6,29 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.31] - 2026-12-09
+
+Sealed audit records: the auth audit chain's events and accounts encrypted at rest.
+
+### Upgrading
+
+- After `Database::enable(Feature::SealedAudit)`, 0.9.29 and 0.9.30 report the database as made by a newer nex-db ("NEX-1015: ... made by a newer nex-db (format 4)"), and 0.9.28 and older report it as corrupt ("NEX-1007: the catalog checkpoint failed a check"). It is not corrupt, and should not be restored from a backup: it needs 0.9.31 or later. A database where it was not enabled is unchanged.
+
+### Added
+
+- `Feature::SealedAudit`: every realm's audit chain seals the action and target of each record of a later commit, with AES-256-GCM-SIV under a key derived from the realm's audit key, padded so every event seals to one size. The nonce is the record's id, so the same record seals to the same bytes: replay after a crash and a replica write the chain exactly as it was first written. The switch is at the commit that enabled it, kept in the catalog checkpoint. Records written before stay as they were. Times, commits, and the number of records stay readable. Audit exports open the sealed records. With split auth the auth process seals.
+
+### Changed
+
+- crypt-io 1.11.1, with `aead-aes-gcm-siv` under the `auth` feature.
+
+### Tests
+
+- `tests/sealed_audit.rs`: records before the switch stay, records after show neither event nor account; a reopen; an export opens them; a changed sealed record fails the export; a replica's chain is the primary's, byte for byte, across the switch.
+- `tests/crash.rs`: a kill after the switch, the chain cut short, and the replay writes the same bytes.
+- `tests/split.rs`: sealing in the auth process, in a realm defined after the switch, and across a reopen in either mode.
+- Unit tests: a sealed record opens only under its own id, time, actor, and key; one size for every event; the catalog keeps the commit that enabled it.
+
 ## [0.9.30] - 2026-12-09
 
 Content releases: many entities published or unpublished in one commit, now or at a set time.
@@ -758,7 +781,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.30...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.31...HEAD
+[0.9.31]: https://github.com/jamesgober/nex-db/compare/v0.9.30...v0.9.31
 [0.9.30]: https://github.com/jamesgober/nex-db/compare/v0.9.29...v0.9.30
 [0.9.29]: https://github.com/jamesgober/nex-db/compare/v0.9.28...v0.9.29
 [0.9.28]: https://github.com/jamesgober/nex-db/compare/v0.9.27...v0.9.28

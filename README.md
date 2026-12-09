@@ -81,6 +81,8 @@ After `Database::enable_commit_keys()` (0.9.29), versions 0.9.28 and older repor
 
 After `Database::enable(Feature::Releases)` (0.9.30), version 0.9.29 reports the database as made by a newer nex-db ("NEX-1015: the catalog checkpoint was made by a newer nex-db (format 4)"), and 0.9.28 and older report it as corrupt ("NEX-1007: the catalog checkpoint failed a check"). It is not corrupt, and should not be restored from a backup: it needs 0.9.30 or later. A database where no feature was enabled still opens in older versions.
 
+After `Database::enable(Feature::SealedAudit)` (0.9.31), versions 0.9.29 and 0.9.30 report the database as made by a newer nex-db ("NEX-1015: ... made by a newer nex-db (format 4)"), and 0.9.28 and older report it as corrupt ("NEX-1007: the catalog checkpoint failed a check"). It is not corrupt, and should not be restored from a backup: it needs 0.9.31 or later.
+
 One gap after an upgrade to 0.9.27, or a return to it after running an older version: `routes(id)` finds a route through rows written with it, and rebuilds them at open from the paths entities hold now and the paths their revisions were published at. A redirect an older version added with `add_redirect`, or the 301 it left at a path served only between two moves with no publish between, is in neither, so `routes(id)` does not list it; the redirect itself still works. The route rows hold a digest of the path, not the path, so it cannot be read back from them.
 
 ## Documentation

@@ -191,6 +191,21 @@ fn child_work(dir: &Path, step: &str) {
             page_in(&db, "docs", "/d1");
             std::process::exit(0);
         }
+        // Sealed audit records: a session, a clean close, then sessions,
+        // the switch, and sessions after it, and a kill: the log holds the
+        // records before the switch and after it.
+        "seal" => {
+            {
+                let db = Database::open(dir).unwrap();
+                session_in(&db, "users", "a0@example.com");
+            }
+            let db = Database::open(dir).unwrap();
+            session_in(&db, "users", "a1@example.com");
+            db.enable(nex_db::Feature::SealedAudit).unwrap();
+            session_in(&db, "users", "a2@example.com");
+            session_in(&db, "users", "a3@example.com");
+            std::process::exit(0);
+        }
         // After a crash: reopen, commit, and a kill.
         "touch" => {
             let db = open_db(dir).unwrap();
@@ -324,6 +339,30 @@ fn test_collections_defined_after_truncation_survive_a_kill() {
     check(&dir.0, &acks).unwrap();
     // And again after the clean close that check ends with.
     check(&dir.0, &acks).unwrap();
+}
+
+/// Replay writes sealed audit records again as they were first written:
+/// the records after the last checkpoint, both sides of the switch, come
+/// back byte for byte.
+#[test]
+fn test_replay_writes_the_same_sealed_audit_records() {
+    let _serial = serial();
+    let dir = TempDir::new("seal");
+    let run = run_child(&dir.0, "seal", &[]);
+    assert_eq!(run.code, Some(0), "{:?}", run.failure);
+    assert_eq!(run.acks.len(), 4, "{:?}", run.acks);
+    let path = dir.0.join("auth").join("audit.chain");
+    let written = std::fs::read(&path).unwrap();
+    let sealed = |bytes: &[u8]| bytes.windows(6).filter(|w| w == b"sealed").count();
+    // Two sessions after the switch: an account and a session each.
+    assert_eq!(sealed(&written), 4);
+    // The last record cut short, as by a crash in its write: the open cuts
+    // the file back to the last checkpoint, below it, and replay writes
+    // what follows again.
+    std::fs::write(&path, &written[..written.len() - 1]).unwrap();
+    check(&dir.0, &run.acks).unwrap();
+    let replayed = std::fs::read(&path).unwrap();
+    assert_eq!(replayed, written);
 }
 
 #[test]

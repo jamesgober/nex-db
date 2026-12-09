@@ -586,7 +586,7 @@ every session of the account in the same commit.
 | `validate_api_key(text) -> Result<ApiKeyCheck>`, `revoke_api_key(id) -> Result<bool>` | P1 | `ApiKeyCheck` (non-exhaustive): `Valid { account, id, scopes }`, `Expired`, `Revoked`, `Unknown`, `Malformed`; one read of the account store; a session token is never a key, nor a key a session |
 | `define_role(Role) -> Result<RoleId>`, `assign_roles(account, &[RoleId])`, `roles(account)`, `role(id)`, `role_named(name)` | P1 | `Role::new(name).permission(p).inherits(id)`; a role inherits only roles already defined; roles are never removed; at most 256 per realm and 16 per account |
 | `allowed(account, permission) -> Result<bool>` | P1 | checks the account's roles against the current policy |
-| `link_external(account, provider, subject)`, `find_external(provider, subject)` (planned) | P2 | OAuth and OpenID Connect sign-in |
+| `link_external(account, provider, subject)`, `unlink_external(account, provider, subject) -> Result<bool>` (also in a transaction), `find_external(provider, subject) -> Result<Option<AccountId>>` (0.9.28) | P2 | OAuth and OpenID Connect sign-in: the application checks the provider's token, then finds the account by the subject (`sub`) it vouched for; `provider` is the application's own name for it (1 to 64 printable ASCII bytes), `subject` 1 to 255 bytes, both compared exactly; stored only as a keyed digest like an identifier, in a domain no identifier reaches, and counted among the account's five identifiers; an identity is linked to one account and a second link is refused, never moved (`AlreadyExists { what: "external identity" }`); an email address is no part of an identity; link and unlink raise `SecurityEvent::ExternalLinked`/`ExternalUnlinked` once the commit lands; a found account's standing still decides whether it gets a session; an account keeps at least one identifier or identity; nothing lists them; erasing the account frees them |
 | `bind_device`, `devices`, `remove_device` (0.9.25, feature `device`) | P2 | see [Device-bound sessions](#device-bound-sessions-0925) |
 
 `TotpEnrollment`, `RecoveryCodes`, `ApiKey`, and `Token` show nothing in
@@ -1443,7 +1443,7 @@ path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
 redeemed), since 0.9.13 `Sealed` and `Unsealed`, since 0.9.14
 `ListingBudgetExhausted` (an admin listing was refused by its realm's
-listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process). Observers run on the calling thread, so they hand
+listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process), and since 0.9.28 `ExternalLinked { account }` and `ExternalUnlinked { account }` (an external identity was linked or unlinked; raised once the commit lands, in the application's process with split auth). Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 

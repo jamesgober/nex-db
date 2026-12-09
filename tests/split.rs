@@ -337,6 +337,77 @@ fn test_lock_out_after_failures() {
     ));
 }
 
+/// External identities through the auth process: linked, found, refused
+/// when taken, unlinked, and found by the embedded mode after a reopen.
+fn test_external_identities() {
+    use nex_db::SecurityEvent;
+    use std::sync::{Arc, Mutex};
+    struct Events(Arc<Mutex<Vec<SecurityEvent>>>);
+    impl nex_db::Observer for Events {
+        fn on_security_event(&self, event: &SecurityEvent) {
+            self.0.lock().unwrap().push(*event);
+        }
+    }
+    let t = TempDir::new("external");
+    let dir = t.at("db");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let db = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .observer(Events(Arc::clone(&events)))
+        .open()
+        .unwrap();
+    let ann = sign_up(&db, "ann@example.com");
+    let bob = sign_up(&db, "bob@example.com");
+    db.auth().link_external(ann, "google", "1101").unwrap();
+    db.auth().link_external(ann, "github", "77").unwrap();
+    assert_eq!(
+        db.auth().find_external("google", "1101").unwrap(),
+        Some(ann)
+    );
+    assert_eq!(db.auth().find_external("google", "77").unwrap(), None);
+    assert!(matches!(
+        db.auth().link_external(bob, "google", "1101"),
+        Err(Error::AlreadyExists {
+            what: "external identity"
+        })
+    ));
+    assert!(matches!(
+        db.auth().find_external("", "1101"),
+        Err(Error::Invalid { .. })
+    ));
+    assert!(db.auth().unlink_external(ann, "github", "77").unwrap());
+    assert!(!db.auth().unlink_external(ann, "github", "77").unwrap());
+    // Raised in the application once each commit landed; the refused link
+    // and the second unlink raised nothing.
+    let raised: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SecurityEvent::ExternalLinked { .. } | SecurityEvent::ExternalUnlinked { .. }
+            )
+        })
+        .copied()
+        .collect();
+    assert_eq!(
+        raised,
+        [
+            SecurityEvent::ExternalLinked { account: ann },
+            SecurityEvent::ExternalLinked { account: ann },
+            SecurityEvent::ExternalUnlinked { account: ann },
+        ]
+    );
+    drop(db);
+    let db = Database::open(&dir).unwrap();
+    assert_eq!(
+        db.auth().find_external("google", "1101").unwrap(),
+        Some(ann)
+    );
+    assert_eq!(db.auth().find_external("github", "77").unwrap(), None);
+}
+
 fn test_erase_account() {
     let t = TempDir::new("erase");
     let db = split(&t.at("db"));
@@ -1346,6 +1417,7 @@ fn test_device_bound_sessions_while_split() {
 }
 
 const TESTS: &[Test] = &[
+    ("external_identities", test_external_identities),
     (
         "sign_up_across_engines_reopens_in_either_mode",
         test_sign_up_across_engines_reopens_in_either_mode,

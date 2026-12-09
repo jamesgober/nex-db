@@ -30,7 +30,7 @@ const CODES: [&str; 14] = [
 ];
 
 /// Security event kinds, as labels.
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 13] = [
     "sign_in_failed",
     "locked_out",
     "sign_in_blocked",
@@ -42,6 +42,8 @@ const KINDS: [&str; 11] = [
     "listing_budget_exhausted",
     "rekeyed",
     "device_proof_failed",
+    "external_linked",
+    "external_unlinked",
 ];
 
 /// Reports a database's commits, errors, and security events into a
@@ -129,6 +131,8 @@ impl Observer for Recorder {
             SecurityEvent::ListingBudgetExhausted => 8,
             SecurityEvent::Rekeyed => 9,
             SecurityEvent::DeviceProofFailed => 10,
+            SecurityEvent::ExternalLinked { .. } => 11,
+            SecurityEvent::ExternalUnlinked { .. } => 12,
         };
         if let Some(counter) = self.security.get(kind) {
             counter.inc();
@@ -190,6 +194,18 @@ mod tests {
             ),
             (SecurityEvent::Rekeyed, "rekeyed"),
             (SecurityEvent::DeviceProofFailed, "device_proof_failed"),
+            (
+                SecurityEvent::ExternalLinked {
+                    account: crate::AccountId::from_bytes([1; 16]),
+                },
+                "external_linked",
+            ),
+            (
+                SecurityEvent::ExternalUnlinked {
+                    account: crate::AccountId::from_bytes([1; 16]),
+                },
+                "external_unlinked",
+            ),
         ] {
             recorder.on_security_event(&event);
             let kind = LabelSet::from([("kind", kind)]);

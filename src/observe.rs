@@ -367,6 +367,21 @@ pub enum SecurityEvent {
     /// signature. Someone may hold a bound session's token without its
     /// device.
     DeviceProofFailed,
+    /// An external identity was linked to `account`
+    /// ([`AuthTx::link_external`](crate::AuthTx::link_external)), raised
+    /// once the commit lands. A link the account's owner did not make is
+    /// a way to take the account over.
+    ExternalLinked {
+        /// The account.
+        account: AccountId,
+    },
+    /// An external identity was unlinked from `account`
+    /// ([`AuthTx::unlink_external`](crate::AuthTx::unlink_external)),
+    /// raised once the commit lands.
+    ExternalUnlinked {
+        /// The account.
+        account: AccountId,
+    },
 }
 
 /// Receives commits, errors, and security events. Every method has an

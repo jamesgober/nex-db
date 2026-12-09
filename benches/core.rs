@@ -120,6 +120,25 @@ fn auth(c: &mut Criterion) {
     device(c, db, account);
     validate_threads(c, db, account);
     validate_many(c);
+    // A sign-in through an OpenID Connect or OAuth provider: one keyed
+    // digest and one read of the account store, as for an identifier.
+    db.auth()
+        .link_external(account, "google", "110169484474386276334")
+        .unwrap();
+    c.bench_function("auth/find_external", |b| {
+        b.iter(|| {
+            db.auth()
+                .find_external(black_box("google"), black_box("110169484474386276334"))
+                .unwrap()
+        });
+    });
+    c.bench_function("auth/find_external_missing", |b| {
+        b.iter(|| {
+            db.auth()
+                .find_external(black_box("google"), black_box("110169484474386276335"))
+                .unwrap()
+        });
+    });
     c.bench_function("auth/issue_durable", |b| {
         b.iter(|| {
             db.auth()

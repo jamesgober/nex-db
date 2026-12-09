@@ -376,6 +376,10 @@ impl Types {
     /// `kind` that refers to it: the declared rule, else
     /// [`Rule::Restrict`].
     pub(crate) fn rule(&self, kind: &str, field: &str) -> Rule {
+        // A variant goes with its original.
+        if kind == super::assets::KIND && field == super::assets::VARIANT_OF {
+            return Rule::Cascade;
+        }
         self.get(kind)
             .and_then(|t| t.rule(field))
             .unwrap_or(Rule::Restrict)

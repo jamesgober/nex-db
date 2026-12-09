@@ -283,7 +283,9 @@ fn test_keys_expire_after_the_window() {
     }
     drop(db);
     let db = open();
-    let again = create(&db, "r-1", "/d").unwrap();
+    // Its own path: on a slow run the write before may have landed past
+    // the window and taken `/d`; a duplicate is answered by its key alone.
+    let again = create(&db, "r-1", "/d-reopened").unwrap();
     if inside(second) {
         assert_eq!(again, Committed::Duplicate { position });
     }

@@ -1138,7 +1138,7 @@ value is `Value::Entity` in a list.
 `field(name)`, `fields()` (0.1), and from 0.4 `locale()`, `fallback()` (the
 locale asked for, when another one was served), `status()`, `visibility()`,
 `updated_at()`, `published_at()`, `first_published_at()`, `authors()`,
-`parent()`, and `terms()`. Planned: `display_date()`, `created_by()`,
+`parent()`, and `terms()`, and from 0.9.32 `asset()` (below). Planned: `display_date()`, `created_by()`,
 `updated_by()`, `published_by()`, `body() -> &[u8]`, and `alternates()`
 (every locale with its path).
 
@@ -1445,10 +1445,90 @@ or not.
   1,000 entities per delete. A reference added while its target is deleted
   conflicts with the delete, so one of the two commits lands and the other
   retries against it.
-- **Assets:** an entity of type `asset` with the media type, size, width,
-  height, duration, content hash, focal point, alt text and caption per
-  locale, and a list of variants. Media bytes are stored by the application
-  (by the blob engine after 1.0); the asset holds a reference to them.
+- **Assets** (0.9.32): an entity of type `asset`, made with the `Asset`
+  builder and read with `Entry::asset()`. Media bytes are stored by the
+  application (by the blob engine after 1.0); the asset holds the hash of
+  them. See [Assets](#assets-0932).
+
+#### Assets (0.9.32)
+
+```rust
+use nex_db::{Asset, Entity};
+
+# let dir = std::env::temp_dir().join(format!("nex-db-api-assets-{}", std::process::id()));
+# let _ = std::fs::remove_dir_all(&dir);
+# let db = nex_db::open(&dir)?;
+let hash = [7; 32]; // the SHA-256 of the file, computed by the application
+let photo = match db.content().assets_with_hash(&hash)?.first() {
+    Some(&stored) => stored, // the same file is stored already
+    None => db.content().put(
+        Entity::from(
+            Asset::new("image/jpeg", 48_213, hash)
+                .dimensions(1600, 900)
+                .focal_point(500, 400)
+                .alt("The harbour at dawn"),
+        )
+        .path("/media/harbour.jpg"),
+    )?,
+};
+let thumb = db.content().put(
+    Asset::new("image/webp", 6_120, [8; 32])
+        .dimensions(320, 180)
+        .variant_of(photo, "thumb")
+        .into(),
+)?;
+assert_eq!(db.content().variants(photo)?, vec![("thumb".to_owned(), thumb)]);
+let info = db.content().get(photo)?.unwrap().asset().unwrap();
+assert_eq!((info.media_type(), info.dimensions()), ("image/jpeg", Some((1600, 900))));
+# drop(db);
+# std::fs::remove_dir_all(&dir).unwrap();
+# Ok::<(), nex_db::Error>(())
+```
+
+An asset is an entity like any other: drafts, revisions, publishing, a
+path, locales, references, the trash. Its body holds these fields, checked
+at every write (`Invalid { field: "asset" }` otherwise); other fields are
+the application's.
+
+| Field | `Asset` | Value |
+|---|---|---|
+| `media_type` | `Asset::new` | text, `type/subtype` in lowercase (the builder lowercases it), at most 127 bytes; needed |
+| `size` | `Asset::new` | int, bytes, not negative; needed |
+| `hash` | `Asset::new` | text, 64 lowercase hex digits: the 32-byte hash of the media (SHA-256 is usual; nex-db only compares it); needed |
+| `width`, `height` | `.dimensions(w, h)` | ints, both or neither, each at least 1 |
+| `duration_ms` | `.duration(d)` | int, milliseconds, not negative |
+| `focal_x`, `focal_y` | `.focal_point(x, y)` | ints, both or neither, 0 to 1000: thousandths of the width and height from the top left |
+| `alt`, `caption`, `credit` | `.alt`, `.caption`, `.credit` | text; other locales through `translate` |
+| `variant_of`, `variant` | `.variant_of(original, name)` | an entity reference to an asset, not itself, and the variant's name (1 to 64 printable ASCII bytes, no spaces); both or neither |
+
+| Operation | Since | Grade | Notes |
+|---|---|---|---|
+| `Asset::new(media_type, size, hash)`, `.dimensions`, `.duration`, `.focal_point`, `.alt`, `.caption`, `.credit`, `.variant_of`; `Entity::from(Asset)` | 0.9.32 | P2 | then `.path`, `.site`, `.locale`, `.field` as for any entity |
+| `Entry::asset() -> Option<AssetInfo>` | 0.9.32 | P2 | `media_type()`, `size()`, `hash()`, `dimensions()`, `duration()`, `focal_point()`, `alt()`, `caption()`, `credit()` (in the entry's locale), `variant_of()`; `None` for another type, or an `asset` entity a version before 0.9.32 stored without these fields |
+| `assets_with_hash(&[u8; 32]) -> Result<Vec<EntityId>>` | 0.9.32 | P2 | the assets whose working drafts hold the hash, in any locale and status (the trash too), oldest first, at most 64: to find a file already stored |
+| `variants(id) -> Result<Vec<(String, EntityId)>>` | 0.9.32 | P2 | the assets whose `variant_of`, in their own locale, is `id`, with their names; sorted by record id |
+
+- **Variants.** A variant (a thumbnail, another size or format) is an asset
+  of its own. Its `variant_of` reference has the rule `Rule::Cascade`
+  whatever the type declares: deleting the original deletes its variants
+  in the same commit. Any other entity that refers to the original keeps
+  its own rule.
+- **The hash index.** One row per distinct hash an asset's drafts hold,
+  written with the asset in the same batch: a commit that changes the hash
+  moves the row. Under the space's index key the row holds a keyed digest
+  of the hash, not the hash, so a copy of the files cannot be searched for
+  a known file; they show which assets share one. A store a version before
+  0.9.32 wrote to has its rows built from the entities at the next open.
+- **Locales.** Each locale's body is its own: a translation usually sets
+  only `alt`, `caption`, and `credit`, and keeps the rest it was made from.
+  A translation holding another file is found by that file's hash too.
+- **Older entities of type `asset`.** An entity of the type stored by an
+  earlier version without these fields reads as before; `Entry::asset()`
+  is `None` for it, and its next write must give them.
+- **Cost:** a write of an asset computes one keyed BLAKE3 of its hash per
+  locale and writes or deletes a row only when a hash changes; a lookup is
+  one range of the hash index and one head per asset found (measured in
+  `docs/release/v0.9.32.md`).
 
 ### Listings, search, hierarchy (0.4 to 0.5)
 

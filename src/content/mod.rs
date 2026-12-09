@@ -4070,9 +4070,20 @@ impl ContentTx<'_, '_> {
     /// [`Error::Invalid`] when the release does not exist or is already
     /// published, and the errors of the items' publishes.
     pub fn publish_release(&mut self, id: ReleaseId) -> Result<releases::Released> {
+        self.run_release(id, &mut None)
+    }
+
+    /// [`publish_release`](Self::publish_release), leaving in `failing` the
+    /// entity whose item was running when it failed.
+    fn run_release(
+        &mut self,
+        id: ReleaseId,
+        failing: &mut Option<EntityId>,
+    ) -> Result<releases::Released> {
         let mut release = self.editable_release(id)?;
         let mut released = releases::Released::default();
         for (rid, item) in self.release_items(id)? {
+            *failing = Some(rid);
             match self.head(rid) {
                 Ok(entity) if entity.status != Status::Trashed => {}
                 Ok(_) | Err(Error::Invalid { .. }) => {
@@ -4091,6 +4102,7 @@ impl ContentTx<'_, '_> {
             }
             released.ran(rid);
         }
+        *failing = None;
         release.state = releases::State::Published(now_ms());
         self.put_release(id, Some(release));
         Ok(released)
@@ -4114,11 +4126,17 @@ impl ContentTx<'_, '_> {
     /// Run release `id` scheduled at `at`, if it is still scheduled then
     /// and `at` has come: the state change and the items land in this one
     /// commit, so a release runs once. `None` when there is nothing to run.
+    ///
+    /// The items' sizes are counted again first, so a draft that grew past
+    /// what one commit holds fails the run here, named. On failure `trace`
+    /// names the item that failed, and the largest item in any case.
     pub(crate) fn fire_release(
         &mut self,
         id: ReleaseId,
         at: u64,
+        trace: &mut releases::Trace,
     ) -> Result<Option<releases::Released>> {
+        *trace = releases::Trace::default();
         let Some(release) = self.release_head(id)? else {
             return Ok(None);
         };
@@ -4126,7 +4144,28 @@ impl ContentTx<'_, '_> {
         if release.state != releases::State::Scheduled(at) || at > now_ms() {
             return Ok(None);
         }
-        self.publish_release(id).map(Some)
+        let mut total = 0u64;
+        let mut largest = 0u32;
+        for (rid, _) in self.release_items(id)? {
+            let bytes = match self.head(rid) {
+                Ok(entity) => releases::estimate(entity.encode()?.len()),
+                Err(Error::Invalid { .. }) => 0,
+                Err(err) => return Err(err),
+            };
+            if trace.largest.is_none() || bytes > largest {
+                largest = bytes;
+                trace.largest = Some(rid);
+            }
+            total += u64::from(bytes);
+        }
+        if total > releases::MAX_BYTES {
+            trace.item = trace.largest;
+            return Err(Error::invalid(
+                "release",
+                "its items no longer fit one commit (16 MiB): a draft grew after it was scheduled",
+            ));
+        }
+        self.run_release(id, &mut trace.item).map(Some)
     }
 
     /// Mark release `id` scheduled at `at` failed for `reason`, if it is
@@ -4966,10 +5005,14 @@ impl Content<'_> {
         };
         let mut done = true;
         for (at, id) in due {
-            let fired = self
-                .db
-                .commit(|tx| tx.content_of(self.engine.collection).fire_release(id, at));
-            let event = |released: Option<&releases::Released>, failed: Option<String>| {
+            let mut trace = releases::Trace::default();
+            let fired = self.db.commit(|tx| {
+                tx.content_of(self.engine.collection)
+                    .fire_release(id, at, &mut trace)
+            });
+            let event = |released: Option<&releases::Released>,
+                         failed: Option<String>,
+                         item: Option<EntityId>| {
                 crate::observe::ReleaseEvent {
                     release: id,
                     scheduled: releases::time(at),
@@ -4977,22 +5020,38 @@ impl Content<'_> {
                     published: released.map_or(0, |r| r.published().len()),
                     skipped: released.map_or(0, |r| r.skipped().len()),
                     failed,
+                    item,
                 }
             };
             match fired {
                 Ok(Some(released)) => {
-                    self.db.observers().release(&event(Some(&released), None));
+                    self.db
+                        .observers()
+                        .release(&event(Some(&released), None, None));
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    let reason = err.to_string();
+                    // The item that failed; when the commit itself was too
+                    // large, the largest item.
+                    let item = trace.item.or(match &err {
+                        Error::Invalid {
+                            field: "commit", ..
+                        } => trace.largest,
+                        _ => None,
+                    });
+                    let reason = match item {
+                        Some(rid) => format!("item {rid}: {err}"),
+                        None => err.to_string(),
+                    };
                     match self.db.commit(|tx| {
                         tx.content_of(self.engine.collection)
                             .fail_release(id, at, &reason)
                     }) {
                         Ok(true) => {
                             self.db.observers().error(&err);
-                            self.db.observers().release(&event(None, Some(reason)));
+                            self.db
+                                .observers()
+                                .release(&event(None, Some(reason), item));
                         }
                         Ok(false) => {}
                         Err(_) => done = false,
@@ -6280,7 +6339,13 @@ mod tests {
         let future = SystemTime::now() + std::time::Duration::from_secs(3600);
         db.content().schedule_release(id, future).unwrap();
         let at = releases::ms(future).unwrap();
-        let fire = |at: u64| db.commit(|tx| tx.content().fire_release(id, at)).unwrap();
+        let fire = |at: u64| {
+            db.commit(|tx| {
+                tx.content()
+                    .fire_release(id, at, &mut releases::Trace::default())
+            })
+            .unwrap()
+        };
         // Not yet its time: as if the clock had gone back past it.
         assert!(fire(at).is_none());
         // Not its scheduled time.

@@ -463,6 +463,15 @@ pub(crate) fn conflict(id: ReleaseId) -> Vec<u8> {
 /// Bytes publishing an entity whose head encodes to `head` bytes is
 /// estimated to write: the head, a revision of each locale (no more than
 /// the head together), and 1 KiB for routes and framing.
+/// What a scheduled run left behind for its report.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Trace {
+    /// The entity whose item failed the run, when one did.
+    pub(crate) item: Option<EntityId>,
+    /// The entity with the largest item.
+    pub(crate) largest: Option<EntityId>,
+}
+
 pub(crate) fn estimate(head: usize) -> u32 {
     u32::try_from(head.saturating_mul(2).saturating_add(1024)).unwrap_or(u32::MAX)
 }

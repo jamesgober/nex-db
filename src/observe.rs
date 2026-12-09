@@ -13,7 +13,7 @@ use std::{
 use crate::{
     error::Error,
     feed::Position,
-    ids::{AccountId, ReleaseId},
+    ids::{AccountId, EntityId, ReleaseId},
 };
 
 /// The database's health.
@@ -408,8 +408,13 @@ pub struct ReleaseEvent {
     /// Items skipped: their entity was deleted or is in the trash.
     pub skipped: usize,
     /// Why it failed, when it did: nothing was published, and the release
-    /// is now `ReleaseState::Failed`.
+    /// is now `ReleaseState::Failed`. Names the item that failed, when one
+    /// did.
     pub failed: Option<String>,
+    /// The entity whose item failed the run, when one did: its publish or
+    /// unpublish failed, or its draft grew so the release no longer fits
+    /// one commit (then the largest item).
+    pub item: Option<EntityId>,
 }
 
 impl ReleaseEvent {

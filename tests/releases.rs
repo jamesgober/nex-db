@@ -395,6 +395,9 @@ fn test_a_failed_scheduled_release_is_kept_and_reported() {
     let all = runs.all();
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].failed.as_deref(), Some(reason.as_str()));
+    // The report names the item that failed.
+    assert_eq!(all[0].item, Some(clash), "{all:?}");
+    assert!(reason.contains(&clash.to_string()), "{reason}");
     assert!(all[0].late() >= Duration::from_secs(5));
     // Fixed and scheduled again, it runs.
     assert!(db.content().remove_from_release(id, clash).unwrap());
@@ -516,6 +519,59 @@ fn test_release_sizes_are_checked_when_items_are_added() {
         ),
         "{late:?}"
     );
+}
+
+/// A draft that grows after its release was scheduled, so the release no
+/// longer fits one commit, fails the run, and the report names it.
+#[test]
+fn test_a_draft_grown_after_scheduling_is_named_when_the_run_fails() {
+    let dir = TempDir::new("grown");
+    let runs = Runs::default();
+    let db = open(&dir.at("db"), &runs);
+    let text = "x".repeat(1 << 20);
+    let grows = draft(&db, "/grows");
+    let id = db.content().create_release("r").unwrap();
+    db.content()
+        .add_to_release(id, grows, &[Locale::EN], Action::Publish)
+        .unwrap();
+    // Fill the release with large drafts until one more is refused.
+    for i in 0..16 {
+        let big = db
+            .content()
+            .create(
+                Entity::new("page")
+                    .field("body", text.as_str())
+                    .path(format!("/big/{i}")),
+            )
+            .unwrap();
+        if db
+            .content()
+            .add_to_release(id, big, &[Locale::EN], Action::Publish)
+            .is_err()
+        {
+            break;
+        }
+    }
+    db.content()
+        .schedule_release(id, SystemTime::now() + Duration::from_secs(2))
+        .unwrap();
+    // Now the small draft grows past every other item.
+    db.content()
+        .save_draft(
+            grows,
+            Patch::new()
+                .set("body", text.as_str())
+                .set("more", text.as_str()),
+        )
+        .unwrap();
+    let ReleaseState::Failed { reason, .. } = settled(&db, id) else {
+        panic!("not failed: {:?}", state(&db, id));
+    };
+    assert!(reason.contains(&grows.to_string()), "{reason}");
+    let all = runs.all();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].item, Some(grows));
+    assert!(!served(&db, "/grows") && !served(&db, "/big/0"));
 }
 
 /// A release's rows are committed with the transaction that made them:

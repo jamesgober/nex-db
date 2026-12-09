@@ -1248,8 +1248,11 @@ time, in one commit. On `ContentTx`, and on `Content` in a commit of its own:
   twice.
 - **Failure.** A scheduled run that fails publishes nothing and leaves the
   release `ReleaseState::Failed { at, reason }`. The failure goes to the
-  observer (`ReleaseEvent::failed`, and `on_error`). The release can be
-  changed and scheduled or published again. A published release cannot be
+  observer (`ReleaseEvent::failed`, and `on_error`). The report names the
+  item that failed (`ReleaseEvent::item`, and in `failed`): the one whose
+  publish or unpublish failed, or, when a draft grew after scheduling so
+  the items no longer fit one commit (counted again before the run), the
+  largest. The release can be changed and scheduled or published again. A published release cannot be
   changed; it stays until `delete_release`.
 
 ### Locales (0.4)
@@ -1505,7 +1508,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
 | `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
-| `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`, from 0.9.30 `on_release(&ReleaseEvent)` (a scheduled release ran or failed: `release`, `scheduled`, `fired`, `published`, `skipped`, `failed`, `late()`); every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
+| `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`, from 0.9.30 `on_release(&ReleaseEvent)` (a scheduled release ran or failed: `release`, `scheduled`, `fired`, `published`, `skipped`, `failed`, `item`, `late()`); every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
 
 Security events (repeated failures, a lock-out, a revoked session presented

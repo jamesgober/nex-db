@@ -53,7 +53,11 @@ pub(crate) const FEATURE_COMMIT_KEYS: u64 = 1;
 /// Feature bit: content releases (0.9.30).
 pub(crate) const FEATURE_RELEASES: u64 = 1 << 1;
 /// Every feature bit this version knows.
-const KNOWN_FEATURES: u64 = FEATURE_COMMIT_KEYS | FEATURE_RELEASES;
+/// Feature bit: the auth audit chain's records are sealed from the commit
+/// that set it (0.9.31). The checkpoint keeps that commit's sequence number
+/// after the mask.
+pub(crate) const FEATURE_SEALED_AUDIT: u64 = 1 << 2;
+const KNOWN_FEATURES: u64 = FEATURE_COMMIT_KEYS | FEATURE_RELEASES | FEATURE_SEALED_AUDIT;
 
 /// The format a catalog of `collections` with the feature mask `features`
 /// is written in.
@@ -143,6 +147,9 @@ struct State {
     /// Features enabled with [`OP_FEATURES`]; commit keys follow from
     /// their collection instead.
     features: u64,
+    /// The commit that enabled [`FEATURE_SEALED_AUDIT`]: audit records of
+    /// later commits are sealed.
+    sealed_audit_from: Option<Seq>,
 }
 
 /// The catalog engine.
@@ -213,6 +220,15 @@ impl Catalog {
             .iter()
             .any(|c| c.engine == EngineId::COMMIT_KEYS);
         state.features | if keys { FEATURE_COMMIT_KEYS } else { 0 }
+    }
+
+    /// The commit that enabled sealed audit records, when one did: records
+    /// of every later commit are sealed.
+    pub(crate) fn sealed_audit_from(&self) -> Option<Seq> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sealed_audit_from
     }
 
     /// The id the next new collection gets: one above the highest in use.
@@ -320,11 +336,15 @@ impl Engine for Catalog {
         }
         let mut next = state.collections.clone();
         let mut features = state.features;
+        let mut sealed_audit_from = state.sealed_audit_from;
         let mut r = Reader::new(section.body, "a catalog section", seq);
         while !r.is_empty() {
             let op = r.u8()?;
             if op == OP_FEATURES && section.format == FORMAT_FEATURES {
                 features |= check_features(r.u64()?, "a catalog feature")? & !FEATURE_COMMIT_KEYS;
+                if features & FEATURE_SEALED_AUDIT != 0 && sealed_audit_from.is_none() {
+                    sealed_audit_from = Some(seq);
+                }
                 continue;
             }
             if op == OP_REDEFINE {
@@ -361,11 +381,12 @@ impl Engine for Catalog {
                 }),
             }
         }
-        let bytes = encode_checkpoint(seq, &next, features)?;
+        let bytes = encode_checkpoint(seq, &next, features, sealed_audit_from)?;
         crash_point!();
         fs::write_atomic(&self.path, &bytes)?;
         state.collections = next;
         state.features = features;
+        state.sealed_audit_from = sealed_audit_from;
         state.through = seq;
         Ok(())
     }
@@ -456,7 +477,12 @@ impl Staged for CatalogStaged {
     }
 }
 
-fn encode_checkpoint(through: Seq, collections: &[Collection], features: u64) -> Result<Vec<u8>> {
+fn encode_checkpoint(
+    through: Seq,
+    collections: &[Collection],
+    features: u64,
+    sealed_audit_from: Option<Seq>,
+) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut w = Writer::new(&mut buf);
     let format = format_for(collections, features);
@@ -466,6 +492,11 @@ fn encode_checkpoint(through: Seq, collections: &[Collection], features: u64) ->
             .iter()
             .any(|c| c.engine == EngineId::COMMIT_KEYS);
         w.u64(features | if keys { FEATURE_COMMIT_KEYS } else { 0 });
+        if features & FEATURE_SEALED_AUDIT != 0 {
+            w.u64(sealed_audit_from.ok_or_else(|| {
+                Error::corrupt("the catalog (sealed audit without its commit)", through)
+            })?);
+        }
     }
     w.u64(through);
     w.u32(u32::try_from(collections.len()).map_err(|_| Error::invalid("catalog", "too large"))?);
@@ -495,6 +526,11 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
     } else {
         0
     };
+    let sealed_audit_from = if features & FEATURE_SEALED_AUDIT != 0 {
+        Some(r.u64()?)
+    } else {
+        None
+    };
     let through = r.u64()?;
     let count = r.u32()?;
     let mut collections = Vec::new();
@@ -515,6 +551,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
         through,
         collections,
         features,
+        sealed_audit_from,
     })
 }
 
@@ -578,7 +615,7 @@ mod tests {
     /// damage; 0 and 1 are corrupt. A catalog section is checked the same.
     #[test]
     fn test_catalog_formats_newer_and_unknown() {
-        let bytes = encode_checkpoint(7, &[], 0).unwrap();
+        let bytes = encode_checkpoint(7, &[], 0, None).unwrap();
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT);
         for format in [FORMAT, FORMAT_COMMIT_KEYS] {
             assert!(decode_checkpoint(&stamped(&bytes, format)).is_ok());
@@ -609,16 +646,16 @@ mod tests {
     /// a bit this version does not know is a newer version's.
     #[test]
     fn test_features_round_trip_and_unknown_bits_are_newer() {
-        let bytes = encode_checkpoint(7, &[], FEATURE_RELEASES).unwrap();
+        let bytes = encode_checkpoint(7, &[], FEATURE_RELEASES, None).unwrap();
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT_FEATURES);
         assert_eq!(
             decode_checkpoint(&bytes).unwrap().features,
             FEATURE_RELEASES
         );
-        let none = encode_checkpoint(7, &[], 0).unwrap();
+        let none = encode_checkpoint(7, &[], 0, None).unwrap();
         assert_eq!(u16::from_le_bytes([none[0], none[1]]), FORMAT);
         let keys = Collection::fixed(3, EngineId::COMMIT_KEYS, ".commit-keys");
-        let only_keys = encode_checkpoint(7, std::slice::from_ref(&keys), 0).unwrap();
+        let only_keys = encode_checkpoint(7, std::slice::from_ref(&keys), 0, None).unwrap();
         assert_eq!(
             u16::from_le_bytes([only_keys[0], only_keys[1]]),
             FORMAT_COMMIT_KEYS
@@ -648,6 +685,42 @@ mod tests {
         let mut plain = section(&out);
         plain.format = FORMAT;
         assert!(defined_by(2, &plain).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sealed audit records start at the commit that enabled them, kept
+    /// across checkpoints and not moved by enabling again.
+    #[test]
+    fn test_sealed_audit_keeps_the_commit_that_enabled_it() {
+        let dir = temp_dir();
+        let catalog = Catalog::open(&dir).unwrap();
+        assert_eq!(catalog.sealed_audit_from(), None);
+        let enable = |seq: Seq, mask: u64| {
+            let mut out = Vec::new();
+            CatalogStaged::enable(mask).encode(1, &mut out).unwrap();
+            let mut s = section(&out);
+            s.format = FORMAT_FEATURES;
+            catalog.apply(seq, &s, &mut Vec::new()).unwrap();
+        };
+        enable(3, FEATURE_RELEASES);
+        assert_eq!(catalog.sealed_audit_from(), None);
+        enable(9, FEATURE_SEALED_AUDIT);
+        enable(12, FEATURE_SEALED_AUDIT | FEATURE_RELEASES);
+        assert_eq!(catalog.sealed_audit_from(), Some(9));
+        assert_eq!(catalog.features(), FEATURE_SEALED_AUDIT | FEATURE_RELEASES);
+        drop(catalog);
+        let catalog = Catalog::open(&dir).unwrap();
+        assert_eq!(catalog.sealed_audit_from(), Some(9));
+        assert_eq!(catalog.features(), FEATURE_SEALED_AUDIT | FEATURE_RELEASES);
+        // A checkpoint with the bit and no commit cannot be written; one
+        // cut short of its commit is corrupt.
+        assert!(encode_checkpoint(7, &[], FEATURE_SEALED_AUDIT, None).is_err());
+        let bytes = encode_checkpoint(7, &[], FEATURE_SEALED_AUDIT, Some(5)).unwrap();
+        let mut body = bytes[..bytes.len() - 32].to_vec();
+        body.truncate(10);
+        let sum = crypt_io::hash::blake3(&body);
+        body.extend_from_slice(&sum[..]);
+        assert!(decode_checkpoint(&body).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

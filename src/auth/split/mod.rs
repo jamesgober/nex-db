@@ -84,6 +84,9 @@ pub(crate) mod op {
     pub(crate) const LOCKED_UNTIL: u16 = 23;
     pub(crate) const API_KEYS: u16 = 24;
     pub(crate) const ACCOUNT_EXTERNAL: u16 = 36;
+    /// Seal the realm's audit records of commits after the one that
+    /// follows (0.9.31).
+    pub(crate) const SEAL_AUDIT: u16 = 37;
     #[cfg(feature = "device")]
     pub(crate) const DEVICES: u16 = 33;
     #[cfg(feature = "device")]

@@ -968,6 +968,11 @@ impl Core {
                 for collection in self.catalog.collections() {
                     engines.host(&collection)?;
                 }
+                // Before any later commit applies, so whether a record is
+                // sealed follows the log.
+                if let Some(from) = self.catalog.sealed_audit_from() {
+                    engines.seal_audit_from(from)?;
+                }
             }
         }
         Ok(())

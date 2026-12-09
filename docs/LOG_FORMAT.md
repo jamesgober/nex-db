@@ -164,11 +164,13 @@ Format 4 (0.9.30) adds one operation, in sections of that format only:
 
 | Code | Operation | Fields |
 |---|---|---|
-| 3 | enable features | `mask u64`: bits to set (bit 1 releases) |
+| 3 | enable features | `mask u64`: bits to set (bit 1 releases; bit 2 sealed audit records, 0.9.31) |
 
 It is the format of a section that enables a feature, so versions before
 0.9.30 refuse to replay it. A version refuses a bit it does not know as made
-by a newer nex-db.
+by a newer nex-db. Bit 2 takes effect at its own commit: the auth audit
+records of every later commit are sealed (`FILE_FORMATS.md`, the audit
+chain).
 
 ### Commit keys (engine 6), format 1 (0.9.29)
 

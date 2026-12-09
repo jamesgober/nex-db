@@ -117,7 +117,11 @@ The whole catalog, rewritten after each change.
 format u16                2, or 3 when the catalog holds the commit keys
                           collection (0.9.29), or 4 when a feature other than
                           commit keys is enabled (0.9.30)
-features u64              format 4 only: bit 0 commit keys, bit 1 releases
+features u64              format 4 only: bit 0 commit keys, bit 1 releases,
+                          bit 2 sealed audit records (0.9.31)
+sealed from u64           only when bit 2 is set: the sequence number of the
+                          commit that set it; audit records of later commits
+                          are sealed
 through u64               the sequence number of the last catalog change it holds
 count u32
 count times:
@@ -132,8 +136,9 @@ A checkpoint whose checksum fails, or whose format is unknown, keeps the
 database closed. A format above the newest a version knows (3 in 0.9.29, 4
 from 0.9.30) is reported as made by a newer nex-db (`NewerFormat`, from
 0.9.29); 0 and 1 as corrupt. From 0.9.30 a feature bit the version does not
-know is reported the same way. Format 4 is what keeps versions before
-0.9.30 from opening a database with releases enabled; a database with only
+know is reported the same way, so 0.9.30 refuses a database with sealed
+audit records (bit 2) as made by a newer nex-db. Format 4 is what keeps
+versions before 0.9.30 from opening a database with releases enabled; a database with only
 commit keys enabled stays in format 3. Format 3 is laid out as format 2; its number is what keeps
 versions before 0.9.29 from opening a database with commit keys enabled. A checkpoint with an empty log means the log was lost and
 also keeps it closed.
@@ -393,6 +398,25 @@ everywhere, standing changed). Each record's hash covers the previous one's,
 with keyed BLAKE3 under `keyed BLAKE3(root key, "nex-db 2026 auth audit")`.
 The actor of a record is `commit <seq>.<n>`, the n-th operation of commit
 `seq`; its time is the one the operation carries.
+
+From the commit after the one that enabled sealed audit records (0.9.31,
+the catalog's `sealed from`), each record is sealed:
+
+```text
+actor                     commit <seq>.<n>, as before
+action                    sealed
+target                    lowercase hex of AES-256-GCM-SIV(key, nonce, aad,
+                          action, 0x00, target, zeros to a multiple of 64)
+key                       keyed BLAKE3("nex-db 2026 auth audit seal") under
+                          the chain key
+nonce [12]                record id u64, then four zero bytes
+aad                       "nex-db audit", 0x00, record id u64, time ns u64,
+                          actor
+```
+
+The record's time and the hash links are as for any record. The same
+record seals to the same bytes, so replay and a replica write the file as
+it was first written.
 
 Records are appended as commits apply and synced by each checkpoint, which
 stores the chain's tail. At open the file is cut back to that length and

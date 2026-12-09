@@ -1543,7 +1543,7 @@ the application's.
 | `referenced_by(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
 | `stream(Listing) -> Stream`, an iterator of `Result<Entry>` reading page by page, for sitemaps and feeds | 0.5 | P1 |
 | `search(locale, &Search) -> Result<Hits>` | 0.5 | P1 |
-| `related(id, limit)` | planned | P2 |
+| `related(id, limit) -> Result<Vec<EntityId>>` | 0.9.33 | P2 |
 
 `search` finds the published entities of a locale holding every word of the
 query in a field their type declares `.searchable(weight)` (text, or a list of
@@ -1554,6 +1554,25 @@ locales match words as they are. `Search::new(text)` (at most 1,024 bytes and
 16 words) with `.kind(k)`, `.site(s)`, `.term(t)`, `.limit(n)` (1 to 1,000,
 default 10), and `.offset(n)`; `Hits` gives `items()` (each `Hit` has `id()`
 and `score()`) and `total()`. Read the entries with `get_many`.
+
+`related(id, limit)` (1 to 100) returns the published entities related to
+`id`, for a "related posts" block; read them with `get_many`, and check
+`visibility()` as for a listing:
+
+1. The entities the published body declares in its `related` field (an
+   entity, or a list of them), in that order, those published.
+2. Then the published entities of its type and site that share the most
+   terms with it (`Type::terms`), ties to the most recently first
+   published. Terms count from the first 16 in field order, and per term
+   from its 200 most recently first published entities.
+
+Each entity comes once, never `id` itself; the result is empty when `id` is
+not published. The body is the one `get` reads. A deleted entity drops out
+of a `related` field (`Rule::Detach`, publishing a new revision of a
+published body) unless the type declares a rule for the field. Nothing is
+stored for it: shared terms are read from the listing rows each term already
+has, one range read per term, then each entity returned is read as `get`
+does (measured in `docs/release/v0.9.33.md`).
 
 Listings return pages of at most 1,000 (default 100) with an opaque `Cursor`;
 its text form (`to_string()`, `Cursor::parse`) can travel in a URL.

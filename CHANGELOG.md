@@ -6,6 +6,24 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.33] - 2026-12-09
+
+Related content: an entity's declared relations, then the entities that share its terms.
+
+### Upgrading
+
+- A field named `related` now detaches a deleted entity it refers to (`Rule::Detach`) unless the entity's type declares a rule for it; before, the delete was refused (`Rule::Restrict`). Detaching publishes a new revision of a published body without the reference.
+- Nothing to enable, no format change, and no one-way step: 0.9.32 opens a database 0.9.33 wrote.
+
+### Added
+
+- `Content::related(id, limit)`: up to `limit` (1 to 100) published entities related to `id`, for a "related posts" block. First the entities its published body declares in its `related` field (an entity or a list of them), in that order; then the published entities of its type and site that share the most terms with it, ties to the most recently first published. Each once, never `id` itself; empty when `id` is not published. Read from the listing rows each term already has: no new rows.
+
+### Tests
+
+- `tests/related.rs`: shared terms ranked by count and then by time, limited to the type and site, published entities only; declared relations first and in order, published ones only, from the published body; a deleted relation detached, and a declared rule kept; a sticky entity counted once per term, and the result after a reopen; a limit out of range refused.
+- Unit test: the ranking.
+
 ## [0.9.32] - 2026-12-09
 
 Assets: images, video, audio, and documents as entities of type `asset`, found by the hash of their media.
@@ -804,7 +822,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.32...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.33...HEAD
+[0.9.33]: https://github.com/jamesgober/nex-db/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/jamesgober/nex-db/compare/v0.9.31...v0.9.32
 [0.9.31]: https://github.com/jamesgober/nex-db/compare/v0.9.30...v0.9.31
 [0.9.30]: https://github.com/jamesgober/nex-db/compare/v0.9.29...v0.9.30

@@ -1509,6 +1509,11 @@ impl Entry {
         super::assets::info(self.kind(), &self.shared.fields)
     }
 
+    /// The site the entity belongs to, whether or not it has a path.
+    pub(crate) fn site_name(&self) -> &str {
+        &self.shared.site
+    }
+
     /// Every field, in the order they were set.
     pub fn fields(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.shared.fields.iter().map(|(n, v)| (n.as_str(), v))

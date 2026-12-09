@@ -22,6 +22,7 @@ pub(crate) mod locale;
 #[cfg(all(test, nex_measure))]
 mod measure;
 mod paths;
+pub(crate) mod related;
 pub(crate) mod releases;
 mod route_cache;
 pub(crate) mod schedule;
@@ -1135,6 +1136,52 @@ impl ContentEngine {
                 .and_then(|head| assets::variant_name(&head, original))
             {
                 out.push((name, rid));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` entities related to `rid` at `at`: its declared
+    /// relations that are published, then the published entities of its
+    /// type and site by shared terms. Empty when `rid` is not published.
+    fn related(&self, rid: EntityId, limit: usize, at: Seq) -> Result<Vec<EntityId>> {
+        let Some(entry) = self.published_in(rid, None, at)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(limit);
+        let mut taken: HashSet<EntityId> = HashSet::from([rid]);
+        for target in related::declared(&entry) {
+            if out.len() == limit {
+                return Ok(out);
+            }
+            if self.published_in(target, None, at)?.is_some() && taken.insert(target) {
+                out.push(target);
+            }
+        }
+        let types = self.types();
+        let mut tally = related::Tally::default();
+        for term in related::terms(&types, &entry) {
+            for (inv, other) in lists::referring(
+                &self.store,
+                self.collection,
+                entry.site_name(),
+                entry.kind(),
+                term,
+                related::PER_TERM,
+            )? {
+                if !taken.contains(&other) {
+                    tally.add(other, inv);
+                }
+            }
+        }
+        for other in tally.ranked() {
+            if out.len() == limit {
+                break;
+            }
+            // Rows are the store's latest state; the entity must be
+            // published at `at` too.
+            if self.published_in(other, None, at)?.is_some() {
+                out.push(other);
             }
         }
         Ok(out)
@@ -3447,7 +3494,8 @@ impl ContentTx<'_, '_> {
     ///
     /// Each entity referring to it is handled by the rule of its referring
     /// field ([`Type::reference`]): [`Rule::Restrict`] (also the rule of a
-    /// field none is declared for) refuses the delete, [`Rule::Detach`]
+    /// field none is declared for, but `related`, whose rule is
+    /// [`Rule::Detach`]) refuses the delete, [`Rule::Detach`]
     /// removes the field, and [`Rule::Cascade`] deletes that entity too,
     /// by the same rules. A field in a published body is detached by
     /// publishing a new revision without it.
@@ -4908,6 +4956,53 @@ impl Content<'_> {
     /// As [`get`](Self::get).
     pub fn variants(&self, rid: EntityId) -> Result<Vec<(String, EntityId)>> {
         self.engine().asset_variants(rid, self.db.visible())
+    }
+
+    /// Up to `limit` published entities related to `rid`, for a "related
+    /// posts" block. First the entities its published body declares in its
+    /// `related` field (an entity, or a list of them), in that order; then
+    /// the published entities of its type and site that share the most
+    /// terms with it ([`Type::terms`]), ties to the most recently first
+    /// published. Each comes once, never `rid` itself. Empty when `rid` is
+    /// not published. Read the entries with [`get_many`](Self::get_many);
+    /// check [`Entry::visibility`] as for a listing.
+    ///
+    /// Reads the body as [`get`](Self::get) does. Terms count from the
+    /// first 16 in field order, and per term from its 200 most recently
+    /// first published entities. A deleted entity drops out of a `related`
+    /// field ([`Rule::Detach`]) unless the type declares another rule.
+    ///
+    /// ```
+    /// use nex_db::{Entity, Type, Value};
+    /// # let dir = std::env::temp_dir().join(format!("nex-db-doc-related-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// # let db = nex_db::open(&dir)?;
+    /// let content = db.content();
+    /// content.define(Type::new("post").terms("tags", "tag"))?;
+    /// let rust = content.create(Entity::new("tag"))?;
+    /// let post = |tags: &[_]| content.put(Entity::new("post").field("tags", Value::from(tags)));
+    /// let first = post(&[rust])?;
+    /// let second = post(&[rust])?;
+    /// let guide = content.put(
+    ///     Entity::new("post")
+    ///         .field("related", Value::Entity(first))
+    ///         .field("tags", Value::from(&[rust][..])),
+    /// )?;
+    /// assert_eq!(content.related(guide, 5)?, vec![first, second]);
+    /// # drop(db);
+    /// # std::fs::remove_dir_all(&dir).unwrap();
+    /// # Ok::<(), nex_db::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `limit` is 0 or over 100, and the errors of
+    /// [`get`](Self::get).
+    pub fn related(&self, rid: EntityId, limit: usize) -> Result<Vec<EntityId>> {
+        if limit == 0 || limit > related::MAX_LIMIT {
+            return Err(Error::invalid("limit", "1 to 100"));
+        }
+        self.engine().related(rid, limit, self.db.visible())
     }
 
     /// The children of `rid` in the page tree, in any status, lowest

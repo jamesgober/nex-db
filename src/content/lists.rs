@@ -512,6 +512,47 @@ pub(crate) fn page(
     }
 }
 
+/// The entities of `site` and `kind` whose published body refers to
+/// `term`, the most recently first published first, at most `max`, each
+/// with its inverted time of first publication: one scan of the term's
+/// ordinary rows, so a sticky entity comes once.
+pub(crate) fn referring(
+    store: &Store,
+    collection: u32,
+    site: &str,
+    kind: &str,
+    term: EntityId,
+    max: usize,
+) -> Result<Vec<(u64, EntityId)>> {
+    let group = group_key(
+        store.index(),
+        collection,
+        site,
+        kind,
+        Some(Filter::Refers(term)),
+        ORDER_LATEST,
+    )?;
+    let start = Bound::Included(row_key(&group, TOP, &[0; 16]));
+    let end = Bound::Included(row_key(&group, u64::MAX, &[u8::MAX; 16]));
+    let at = group.len();
+    let corrupt = || Error::corrupt("a listing row", 0);
+    store
+        .scan_limit((start, end), max)?
+        .map(|(key, _)| {
+            let inv = key
+                .get(at..at + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or_else(corrupt)?;
+            let rid: [u8; 16] = key
+                .get(at + 8..)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(corrupt)?;
+            Ok((inv, EntityId::from_bytes(rid)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

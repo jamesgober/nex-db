@@ -1027,6 +1027,8 @@ impl AuthEngine {
         store: lsm_db::LsmConfig,
     ) -> Result<Self> {
         let accounts = Lsm::open_with(dir, store)?;
+        // lsm-db syncs what is inside the store; its name is ours to sync.
+        fs::sync_parent(dir)?;
         let auth_dir = dir.parent().unwrap_or(dir).to_path_buf();
         let sessions_file = auth_dir.join(SESSIONS_FILE);
         let applied = match accounts.get(META_APPLIED)? {

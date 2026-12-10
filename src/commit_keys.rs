@@ -105,6 +105,8 @@ impl CommitKeys {
         config: LsmConfig,
     ) -> Result<CommitKeys> {
         let store = Lsm::open_with(dir, config)?;
+        // lsm-db syncs what is inside the store; its name is ours to sync.
+        crate::core::fs::sync_parent(dir)?;
         let applied = match store.get(META_APPLIED)? {
             Some(bytes) => u64::from_le_bytes(
                 bytes

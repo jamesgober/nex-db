@@ -396,6 +396,8 @@ mod sweep {
     use std::path::Path;
 
     use nex_db::Database;
+    use std::io::ErrorKind;
+
     use outage::failpoint::{self, Action, When};
 
     use super::{Ack, CRASHED, TempDir, check, page_in, realm, run_child, session_in, space};
@@ -439,7 +441,7 @@ mod sweep {
     pub(super) fn child(dir: &Path) {
         let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
         let mut scope = failpoint::global_scope();
-        let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
         workload(dir);
         std::process::exit(0);
     }
@@ -481,7 +483,7 @@ mod sweep {
     pub(super) fn convert_child(dir: &Path) {
         let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
         let mut scope = failpoint::global_scope();
-        let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
         convert(dir);
         std::process::exit(0);
     }
@@ -564,7 +566,7 @@ mod sweep {
     pub(super) fn release_child(dir: &Path) {
         let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
         let mut scope = failpoint::global_scope();
-        let _ = scope.arm("nex.crash", When::Nth(at), Action::Panic);
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
         release_workload(dir);
         std::process::exit(0);
     }

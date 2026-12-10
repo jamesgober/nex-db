@@ -19,6 +19,9 @@ Sessions rotated after every request no longer fill the session table.
 
 - `rotate` left a tombstone for every replaced token until the session's expiry. A session rotated after each device proof (every four minutes for 30 days) held about 10,800 entries, and a full table refuses new sessions with `Busy`. A session now keeps the two tokens it replaced last, for a day at most; an older one reads as `Unknown`.
 
+- A new database's directories (the database directory, `core`, `auth`, each realm's and space's) were created without syncing the directory holding them, and neither were the store directories lsm-db creates in them. On Linux and macOS a power cut soon after a database was created could take a whole directory with acknowledged commits in it. Each directory an open creates is now synced into its parent, the database directory's own name at every open, and each store's name after the store opens, in an open and in a restore. Windows was not affected: NTFS journals names.
+- wal-db 1.6.1 (from 1.6.0): the log directory's name was synced only by the open that created it, and directories created above it never; a power cut could take the log directory with acknowledged records in it. nex-db now needs wal-db 1.6.1. No API or format change.
+
 ### Added
 
 - Reuse of a rotated token: a kept token presented to `validate` or `prove_device` after its successor was used revokes the session (`Revoked { reason: Revoked }`) in a commit of its own and raises `SecurityEvent::RotatedTokenReused { account }`, counted as `rotated_token_reused` by the metrics recorder. The token replaced last gets a minute after its rotation for a request in flight. With split auth through a new channel operation.
@@ -27,6 +30,7 @@ Sessions rotated after every request no longer fill the session table.
 
 - 200 rotations of one session leave three entries, also after a reopen (at most two more there, from before the close); the token replaced last is refused without ending the session, an older one reads as `Unknown`, and the one before the last ends the session and raises the event. The same through split auth.
 - Unit tests: a constant entry count over 60 rotations, the grace and the links, and the one-day limit at revoke and at restore.
+- Power-cut tests on the simulated disk of the `outage` crash-test kit (`RUSTFLAGS="--cfg outage" cargo test --lib power_cut`): a new database's directories and an acknowledged file in them survive every state a power cut could leave, and a directory an earlier version created without syncing is made durable at the next open. Both failed before the fix. The crash-point sweep moves to `outage` 0.9.
 
 ## [0.9.34] - 2026-12-10
 

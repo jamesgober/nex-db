@@ -6,14 +6,44 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(outage))]
+use std::fs as disk;
+
+#[cfg(outage)]
+use outage::fs as disk;
+
 use crate::error::{Error, Result};
 
 /// Name of the lock file in the database directory.
 pub(crate) const LOCK_FILE: &str = "LOCK";
 
-/// Create `dir` and its parents.
+/// Create `dir` and its parents, durably: each directory this creates is
+/// synced into its parent, and `dir`'s own name is synced on every call, so
+/// a directory an earlier open made and a power cut could still take
+/// (before 0.9.35 none was synced) is made durable now. Costs one directory
+/// sync per call, and one more per directory created (none on Windows,
+/// where NTFS journals names).
 pub(crate) fn create_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|e| Error::storage("creating a database directory", e))
+    let err = |e| Error::storage("creating a database directory", e);
+    // The directories missing, deepest first.
+    let mut missing = Vec::new();
+    let mut at = dir;
+    while !disk::exists(at).map_err(err)? {
+        missing.push(at);
+        match at.parent() {
+            Some(up) if !up.as_os_str().is_empty() => at = up,
+            _ => break,
+        }
+    }
+    disk::create_dir_all(dir).map_err(err)?;
+    // Shallowest first: each name lands in a parent already durable.
+    for created in missing.iter().rev() {
+        sync_dir(parent(created)).map_err(err)?;
+    }
+    if missing.is_empty() {
+        sync_dir(parent(dir)).map_err(err)?;
+    }
+    Ok(())
 }
 
 /// Read a whole file, or `None` when it does not exist. A file
@@ -22,14 +52,14 @@ pub(crate) fn create_dir(dir: &Path) -> Result<()> {
 /// given the file's name first and read.
 pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     let err = |e| Error::storage("reading a database file", e);
-    match fs::read(path) {
+    match disk::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let next = next_of(path);
-            match fs::rename(&next, path) {
+            match disk::rename(&next, path) {
                 Ok(()) => {
                     sync_dir(parent(path)).map_err(err)?;
-                    fs::read(path).map(Some).map_err(err)
+                    disk::read(path).map(Some).map_err(err)
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(err(e)),
@@ -47,8 +77,12 @@ pub(crate) fn next_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The directory holding `path`: `.` for a bare name.
 fn parent(path: &Path) -> &Path {
-    path.parent().unwrap_or_else(|| Path::new("."))
+    match path.parent() {
+        Some(up) if !up.as_os_str().is_empty() => up,
+        _ => Path::new("."),
+    }
 }
 
 /// Replace `path` with `bytes` so that a crash leaves either the old file or
@@ -62,7 +96,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let next = next_of(path);
     let write = || -> io::Result<()> {
-        let mut options = OpenOptions::new();
+        let mut options = disk::OpenOptions::new();
         let _ = options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
@@ -74,9 +108,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
         drop(file);
         crash_point!();
-        fs::rename(&tmp, &next)?;
+        disk::rename(&tmp, &next)?;
         crash_point!();
-        fs::rename(&next, path)?;
+        disk::rename(&next, path)?;
         sync_dir(parent(path))
     };
     write().map_err(|e| Error::storage("replacing a database file", e))
@@ -87,13 +121,26 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir)?.sync_all()
+        disk::File::open(dir)?.sync_all()
     }
-    #[cfg(not(unix))]
+    // The crash tests' simulated disk syncs directories on every host; a
+    // real Windows path cannot be opened as a directory, as without them.
+    #[cfg(all(outage, not(unix)))]
+    {
+        disk::File::open(dir).map_or(Ok(()), |dir| dir.sync_all())
+    }
+    #[cfg(all(not(outage), not(unix)))]
     {
         let _ = dir;
         Ok(())
     }
+}
+
+/// Make `dir`'s own name durable in the directory holding it: for a store
+/// directory another crate created, which syncs what is inside it only.
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+pub(crate) fn sync_parent(dir: &Path) -> Result<()> {
+    sync_dir(parent(dir)).map_err(|e| Error::storage("syncing a directory", e))
 }
 
 /// Make the names in `dir` (files created, renamed, or removed) durable,
@@ -243,6 +290,77 @@ fn write_pid(file: &mut File) -> io::Result<()> {
     let _ = file.seek(io::SeekFrom::Start(0))?;
     write!(file, "{}", std::process::id())?;
     file.sync_all()
+}
+
+/// Power cuts on the simulated disk of the crash-test kit, built with
+/// `RUSTFLAGS="--cfg outage"`: what a database's open acknowledged must
+/// survive every state a power cut could leave.
+#[cfg(all(test, outage))]
+mod power_cut {
+    use super::*;
+
+    /// A new database's directories, created as an open creates them
+    /// (`<root>/data/site`, then `core` in it), and a file written in the
+    /// deepest: once acknowledged, it is there after a power cut.
+    #[test]
+    fn test_a_new_database_directory_survives_a_power_cut() {
+        let report = outage::check(
+            |root, acks| {
+                let site = root.join("data").join("site");
+                create_dir(&site)?;
+                let core = site.join("core");
+                create_dir(&core)?;
+                write_atomic(&core.join("catalog"), b"catalog")?;
+                acks.push(());
+                Ok::<(), Error>(())
+            },
+            |root, acked: &[()]| {
+                let path = root.join("data").join("site").join("core").join("catalog");
+                match read_optional(&path) {
+                    Ok(Some(bytes)) if bytes == b"catalog" => Ok(()),
+                    _ if acked.is_empty() => Ok(()),
+                    other => Err(format!(
+                        "the catalog is {other:?} after it was acknowledged"
+                    )),
+                }
+            },
+        )
+        .unwrap();
+        assert!(report.states_checked > 0);
+    }
+
+    /// A database directory an earlier version created and never synced:
+    /// the next open makes its name durable before anything in it is
+    /// acknowledged.
+    #[test]
+    fn test_an_unsynced_directory_from_before_is_made_durable_at_open() {
+        let report = outage::check(
+            |root, acks| {
+                let site = root.join("site");
+                // As before 0.9.35: created, never synced.
+                disk::create_dir_all(&site)?;
+                create_dir(&site).map_err(|e| io::Error::other(e.to_string()))?;
+                let core = site.join("core");
+                create_dir(&core).map_err(|e| io::Error::other(e.to_string()))?;
+                write_atomic(&core.join("catalog"), b"catalog")
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                acks.push(());
+                io::Result::Ok(())
+            },
+            |root, acked: &[()]| {
+                let path = root.join("site").join("core").join("catalog");
+                match read_optional(&path) {
+                    Ok(Some(bytes)) if bytes == b"catalog" => Ok(()),
+                    _ if acked.is_empty() => Ok(()),
+                    other => Err(format!(
+                        "the catalog is {other:?} after it was acknowledged"
+                    )),
+                }
+            },
+        )
+        .unwrap();
+        assert!(report.states_checked > 0);
+    }
 }
 
 #[cfg(test)]

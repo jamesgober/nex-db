@@ -33,6 +33,7 @@ Sessions rotated after every request no longer fill the session table.
 - Unit tests: a constant entry count over 60 rotations, the grace and the links, and the one-day limit at revoke and at restore.
 - `tests/keys_vault.rs` on macOS: a Keychain item the `security` tool stored, which this program needs approval to read, keeps the database closed with `KeyUnavailable` at once.
 - Power-cut tests on the simulated disk of the `outage` crash-test kit (`RUSTFLAGS="--cfg outage" cargo test --lib power_cut`): a new database's directories and an acknowledged file in them survive every state a power cut could leave, and a directory an earlier version created without syncing is made durable at the next open. Both failed before the fix. The crash-point sweep moves to `outage` 0.9.
+- The scheduled-release tests wait for a run's report instead of reading it as soon as the release changes state: a run is reported after its commit lands, so the state can be seen first.
 
 ## [0.9.34] - 2026-12-10
 

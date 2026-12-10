@@ -15,6 +15,8 @@ Later backups no longer hold writes while they read the backup's log.
 - A later backup into a directory copies the commits already made while writes go on; writes wait only for the commits made meanwhile, the key files, and one sync. Before, writes waited while the backup's whole log was read again (it grows with every backup), the live log was read from its start, and the backup directory's name was flushed. Measured on Windows with a 20 MiB backup log in a debug build: the longest commit wait during the backup went from about 345 ms to about 100 ms.
 - One backup at a time goes into a directory, from any process: a second one fails with `Error::Locked` until the first is done; that error's message now names both owners. Before, two backups into one directory were kept apart only within one database.
 
+- Requires wal-db 1.6.2: the first sync after an open flushes the log's directory names even with nothing appended, so a later backup with nothing to copy before writes wait still flushes them before.
+
 ### Documentation
 
 - How a backup directory grows: its log holds every commit since its base and is never shortened, each later backup reads it whole (now while writes go on), and only backing up into a new directory bounds it.

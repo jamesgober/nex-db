@@ -6,6 +6,20 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- A later backup into a directory copies the commits already made while writes go on; writes wait only for the commits made meanwhile, the key files, and one sync. Before, writes waited while the backup's whole log was read again (it grows with every backup), the live log was read from its start, and the backup directory's name was flushed. Measured on Windows with a 20 MiB backup log in a debug build: the longest commit wait during the backup went from about 345 ms to about 100 ms.
+- One backup at a time goes into a directory, from any process: a second one fails with `Error::Locked` until the first is done; that error's message now names both owners. Before, two backups into one directory were kept apart only within one database.
+
+### Documentation
+
+- How a backup directory grows: its log holds every commit since its base and is never shortened, each later backup reads it whole (now while writes go on), and only backing up into a new directory bounds it.
+
+### Tests
+
+- A later backup over a 20 MiB backup log reports the longest commit wait during it, and a commit never waits for the whole backup.
+- A crash-point sweep over a full backup and two later ones: after a crash at any point, the backup directory restores every commit the last backup that returned holds, and the next backup into it works.
+
 ## [0.9.35] - 2026-12-10
 
 Sessions rotated after every request no longer fill the session table.

@@ -76,6 +76,8 @@ enum Ack {
     Release(String),
     /// The observer reported a release run.
     Fired(String),
+    /// A backup returned, at a position.
+    Backup(u64),
 }
 
 impl Ack {
@@ -87,6 +89,7 @@ impl Ack {
             Ack::Page(space, path) => format!("ACK page {space} {path}"),
             Ack::Release(id) => format!("ACK release {id}"),
             Ack::Fired(id) => format!("ACK fired {id}"),
+            Ack::Backup(at) => format!("ACK backup {at}"),
         }
     }
 
@@ -106,6 +109,7 @@ impl Ack {
             "page" => Ack::Page(a, words.next()?.to_owned()),
             "release" => Ack::Release(a),
             "fired" => Ack::Fired(a),
+            "backup" => Ack::Backup(a.parse().ok()?),
             _ => return None,
         })
     }
@@ -218,6 +222,8 @@ fn child_work(dir: &Path, step: &str) {
         "convert" => sweep::convert_child(dir),
         #[cfg(outage)]
         "release" => sweep::release_child(dir),
+        #[cfg(outage)]
+        "backup" => sweep::backup_child(dir),
         other => panic!("unknown step {other}"),
     }
 }
@@ -312,8 +318,8 @@ fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
                     .and_then(|content| content.resolve(DEFAULT_SITE, path)),
                 Ok(Some(_))
             ),
-            // Checked by the release sweep.
-            Ack::Release(_) | Ack::Fired(_) => true,
+            // Checked by the release and backup sweeps.
+            Ack::Release(_) | Ack::Fired(_) | Ack::Backup(_) => true,
         };
         if !found {
             return Err(format!("lost after reopening: {}", ack.line()));
@@ -703,6 +709,99 @@ mod sweep {
         }
         assert!(at > 20, "only {at} crash points");
         println!("{at} crash points of a conversion checked");
+    }
+
+    /// What the backup sweep's child does: a full backup, then two later
+    /// ones, with commits between them.
+    fn backup_workload(dir: &Path) {
+        let db = Database::open(dir.join("db")).unwrap();
+        let backup = dir.join("backup");
+        for round in 0..3 {
+            page_in(&db, "site", &format!("/b{round}-0"));
+            page_in(&db, "site", &format!("/b{round}-1"));
+            let info = db.backup(&backup).unwrap();
+            super::say(&Ack::Backup(info.position().get()));
+        }
+    }
+
+    pub(super) fn backup_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
+        backup_workload(dir);
+        std::process::exit(0);
+    }
+
+    /// Whatever point a crash stops a backup at, the backup directory
+    /// restores every commit the last backup that returned holds, and the
+    /// next backup into it works: a later backup copies commits before
+    /// writes wait, and a crash there or anywhere after leaves an archive
+    /// that still ends on a whole commit.
+    #[test]
+    fn test_every_crash_point_of_a_backup_leaves_one_that_restores() {
+        let _serial = super::serial();
+        let mut at = 1;
+        loop {
+            let dir = TempDir::new(&format!("backup-{at}"));
+            let run = run_child(&dir.0, "backup", &[("NEX_CRASH_AT", at.to_string())]);
+            assert!(
+                run.code == Some(0) || run.code == Some(CRASHED),
+                "crash point {at}: the workload failed: {:?} ({:?})",
+                run.failure,
+                run.code
+            );
+            let finished = run.code == Some(0);
+            let backup = dir.0.join("backup");
+            // The pages acknowledged before the last backup that returned.
+            let last = run.acks.iter().rposition(|a| matches!(a, Ack::Backup(_)));
+            if let Some(i) = last {
+                let Ack::Backup(position) = run.acks[i] else {
+                    unreachable!()
+                };
+                let into = dir.0.join("restored");
+                let got = nex_db::restore(&backup, &into, nex_db::RestorePoint::Latest)
+                    .unwrap_or_else(|e| {
+                        panic!("crash point {at}: the backup did not restore: {e}")
+                    });
+                assert!(
+                    got.get() >= position,
+                    "crash point {at}: {got:?} < {position}"
+                );
+                let pages: Vec<Ack> = run.acks[..i]
+                    .iter()
+                    .filter(|a| matches!(a, Ack::Page(..)))
+                    .cloned()
+                    .collect();
+                check(&into, &pages).unwrap_or_else(|e| panic!("crash point {at}: restored: {e}"));
+            }
+            // The database reopens, and the next backup into the same
+            // directory works. A first backup the crash cut short leaves a
+            // directory that is not a backup: it starts again in an empty one.
+            let db = Database::open(dir.0.join("db"))
+                .unwrap_or_else(|e| panic!("crash point {at}: the database did not reopen: {e}"));
+            let info = match db.backup(&backup) {
+                Ok(info) => info,
+                Err(_) if last.is_none() => {
+                    std::fs::remove_dir_all(&backup).unwrap();
+                    db.backup(&backup).unwrap()
+                }
+                Err(e) => panic!("crash point {at}: the next backup failed: {e}"),
+            };
+            // A backup can be whole and the crash come before it returned.
+            assert!(info.incremental() || last.is_none(), "crash point {at}");
+            assert_eq!(info.position(), db.position(), "crash point {at}");
+            drop(db);
+            let again = dir.0.join("again");
+            let got = nex_db::restore(&backup, &again, nex_db::RestorePoint::Latest)
+                .unwrap_or_else(|e| panic!("crash point {at}: after the next backup: {e}"));
+            assert_eq!(got, info.position(), "crash point {at}");
+            if finished {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 20, "only {at} crash points");
+        println!("{at} crash points of a backup checked");
     }
 
     #[test]

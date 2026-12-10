@@ -343,3 +343,107 @@ fn test_moving_to_a_secret_key_leaves_later_backups_without_key_material() {
     assert!(signs_in(&db, "ann@example.com"));
     assert!(resolves(&db, "/a"));
 }
+
+/// A later backup holds writes only while it appends the new records: the
+/// archive is opened and read before writes wait, however large it is.
+/// Prints the longest commit wait during the backup and outside it.
+#[test]
+#[allow(clippy::print_stdout)]
+fn test_a_later_backup_holds_writes_only_for_the_new_records() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+
+    let t = TempDir::new("wait");
+    let backup = t.at("backup");
+    let db = open(&t.at("live"));
+    let _ = page(&db, "/base");
+    let _ = db.backup(&backup).unwrap();
+    // About 20 MiB of archive to read again at the next backup.
+    let body = "x".repeat(64 * 1024);
+    for i in 0..320 {
+        let _ = db
+            .content()
+            .create(
+                Entity::new("page")
+                    .field("body", body.as_str())
+                    .path(format!("/big/{i}")),
+            )
+            .unwrap();
+    }
+    let _ = db.backup(&backup).unwrap();
+    let _ = page(&db, "/new");
+
+    let stop = AtomicBool::new(false);
+    let (took, during, outside) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut waits = Vec::new();
+            let mut n = 0;
+            while !stop.load(Ordering::Acquire) {
+                let started = Instant::now();
+                let _ = db
+                    .content()
+                    .create(Entity::new("page").path(format!("/w/{n}")))
+                    .unwrap();
+                waits.push((started, started.elapsed()));
+                n += 1;
+            }
+            waits
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let from = Instant::now();
+        let info = db.backup(&backup).unwrap();
+        let to = Instant::now();
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        let waits = writer.join().unwrap();
+        assert!(info.incremental());
+        let overlaps = |started: Instant, wait: Duration| started <= to && started + wait >= from;
+        let longest = |keep: bool| {
+            waits
+                .iter()
+                .filter(|(s, w)| overlaps(*s, *w) == keep)
+                .map(|(_, w)| *w)
+                .max()
+                .unwrap_or_default()
+        };
+        (to - from, longest(true), longest(false))
+    });
+    println!(
+        "later backup over a 20 MiB archive: took {took:?}; longest commit wait during it \
+         {during:?}, outside it {outside:?}"
+    );
+    // The archive is read before writes wait: a commit never waits for the
+    // whole backup.
+    assert!(during < took, "{during:?} {took:?}");
+    let at = nex_db::restore(&backup, t.at("restored"), RestorePoint::Latest).unwrap();
+    let restored = open(&t.at("restored"));
+    assert!(resolves(&restored, "/base") && resolves(&restored, "/new"));
+    assert!(at.get() >= 323);
+}
+
+/// A first backup takes a directory that holds only the lock file a
+/// failed attempt left, and refuses one whose lock another owner holds.
+#[test]
+fn test_a_first_backup_takes_a_directory_holding_only_its_lock() {
+    let t = TempDir::new("lockonly");
+    let backup = t.at("backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("LOCK"), b"").unwrap();
+    let db = open(&t.at("live"));
+    let _ = page(&db, "/one");
+    let info = db.backup(&backup).unwrap();
+    assert!(!info.incremental());
+    // Anything else still refuses it.
+    let other = t.at("used");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("notes.txt"), b"x").unwrap();
+    assert!(matches!(db.backup(&other), Err(Error::Invalid { .. })));
+    // A directory whose lock is held, here by an open database, is refused
+    // before anything is read or written in it.
+    let held = t.at("held");
+    let holder = open(&held);
+    assert!(matches!(db.backup(&held), Err(Error::Locked)));
+    drop(holder);
+}

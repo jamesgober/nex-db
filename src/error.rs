@@ -48,8 +48,9 @@ pub enum Error {
     /// A key the database needs cannot be read. The database stays closed.
     /// Restore the key file, or restore the database from a backup.
     KeyUnavailable,
-    /// Another process owns the database directory. Stop that process, or
-    /// open a different directory.
+    /// Another owner holds the directory: another process has the database
+    /// open (stop it, or open a different directory), or another backup
+    /// into the backup directory is running (wait for it to finish).
     Locked,
     /// Stored data failed a check. The database stays closed. Restore it from
     /// a backup.
@@ -182,8 +183,8 @@ impl fmt::Display for Error {
             ),
             Error::Locked => write!(
                 f,
-                "{code}: another process owns the database directory; stop it or open another \
-                 directory"
+                "{code}: another owner holds the directory (another process with the database \
+                 open, or a backup into it running); stop it, wait for it, or use another directory"
             ),
             Error::Corrupt { what, at } => write!(
                 f,

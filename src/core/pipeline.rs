@@ -236,6 +236,14 @@ impl Core {
         self.order.visible()
     }
 
+    /// Each record of the log, in order, while commits go on: the records
+    /// up to [`visible`](Self::visible), read before the call, are durable
+    /// and stay as read; later ones may be read before they are synced. A
+    /// checkpoint may drop records meanwhile.
+    pub(crate) fn records(&self, f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        self.log.replay(f)
+    }
+
     /// After a conflict: return once every commit sequenced so far is
     /// visible, so a retry's snapshot holds the commit it lost to. Without
     /// this wait a retry can start before the winner is visible and lose
@@ -1094,6 +1102,16 @@ impl Frozen<'_> {
     /// Each record of the log, in order.
     pub(crate) fn records(&self, f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         self.core.log.replay(f)
+    }
+
+    /// Each record of the log from log offset `from` on; from the start
+    /// when a checkpoint dropped the records below it.
+    pub(crate) fn records_from(
+        &self,
+        from: u64,
+        f: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.core.log.replay_from(from, f)
     }
 }
 

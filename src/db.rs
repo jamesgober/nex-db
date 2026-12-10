@@ -1202,9 +1202,11 @@ impl Database {
     /// Into an empty directory (or one that does not exist), this writes a
     /// full backup: every engine's files as of the last commit. Writes wait
     /// while it is taken; reads go on. Into a directory that already holds
-    /// a backup of this database, it adds the commits made since, which is
-    /// quick, and [`restore`](crate::restore) can then reach any commit in
-    /// between. Data stays as the database stores it: auth records sealed,
+    /// a backup of this database, it adds the commits made since, and
+    /// [`restore`](crate::restore) can then reach any commit in between.
+    /// It copies the commits already made while writes go on; writes wait
+    /// only for the ones made meanwhile and for the key files. One backup
+    /// at a time goes into a directory. Data stays as the database stores it: auth records sealed,
     /// content as stored. The root key is copied only for a database whose
     /// key lives in its own directory ([`BackupInfo::holds_key`](crate::BackupInfo::holds_key)).
     ///
@@ -1224,6 +1226,8 @@ impl Database {
     /// - [`Error::Invalid`] when `to` holds something that is not a backup, a
     ///   backup of another database, or one the log has moved past (a
     ///   checkpoint dropped commits it lacks): back up into a new directory.
+    /// - [`Error::Locked`] when another backup into `to` is running, from
+    ///   this process or another: wait for it to finish.
     /// - [`Error::Storage`] when a file cannot be read or written.
     pub fn backup(&self, to: impl AsRef<Path>) -> Result<crate::BackupInfo> {
         let _keys = self

@@ -246,12 +246,13 @@ hexadecimal characters, from the operating system's credential store under
 | Platform | Store | Storing the key |
 |---|---|---|
 | Windows | Credential Manager, a generic credential | `cmdkey /generic:nex-db.site /user:nex-db /pass:<hex>` |
-| macOS | the Keychain, a generic password whose service is `name` | `security add-generic-password -s nex-db.site -a nex-db -T <program> -w <hex>` |
+| macOS | the Keychain, a generic password whose service is `name` | `security add-generic-password -s nex-db.site -a nex-db -w <hex>`, then allow the program (below) |
 | Linux and other Unix | systemd credentials, `$CREDENTIALS_DIRECTORY/name` | `LoadCredential=nex-db.site:/path` or `LoadCredentialEncrypted=` (from `systemd-creds encrypt`, which can seal it to the TPM) in the unit |
 
-On macOS an item lets only the programs it trusts read it without asking:
-`-T` names the program that opens the database; without it the Keychain
-asks, and a service with no one to answer cannot open the database.
+On macOS the Keychain asks before a program reads an item another program
+stored, such as the `security` tool. Allow the program that opens the
+database once, where someone can answer: run it and choose Always Allow. A
+service started where no one can answer the prompt cannot read the key.
 
 The name is all the configuration holds. Names that mean different things on
 different platforms are refused: empty, over 255 bytes, with a control

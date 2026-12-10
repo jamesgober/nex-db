@@ -25,7 +25,7 @@ The root key from the operating system's credential store.
 
 ### Tests
 
-- `tests/keys_vault.rs` on each platform's own store (Windows through `cmdkey`, macOS through `security`, Linux by running again with `$CREDENTIALS_DIRECTORY` set): a database created with a stored key opens with it again, and not with another stored key, a missing name, a name the store cannot hold, a secret one byte short, or the default key file. With split auth the auth process reads the store, the application process loads no key, and a missing name keeps the database closed. On Linux an unset `$CREDENTIALS_DIRECTORY` is `KeyUnavailable`.
+- `tests/keys_vault.rs` on the platform's own store (Windows through `cmdkey`, Linux by running again with `$CREDENTIALS_DIRECTORY` set): a database created with a stored key opens with it again, and not with another stored key, a missing name, a name the store cannot hold, a secret one byte short, or the default key file. With split auth the auth process reads the store, the application process loads no key, and a missing name keeps the database closed. On Linux an unset `$CREDENTIALS_DIRECTORY` is `KeyUnavailable`. On macOS, where the Keychain asks before a test reads an item the `security` tool stored, a name it does not hold and refused names are `KeyUnavailable`; key-vault's own tests read the Keychain.
 
 ## [0.9.33] - 2026-12-09
 

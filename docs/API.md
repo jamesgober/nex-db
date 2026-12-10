@@ -69,6 +69,7 @@ nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.15" }
 | `mfa` (0.4.1) | no | `totp` and `passkey` |
 | `audit-export` (0.8) | no | signed audit exports (`Auth::audit_export`), through crypt-io's Ed25519 on the same backend as `passkey` |
 | `device` (0.9.25) | no | device-bound sessions (see [Device-bound sessions](#device-bound-sessions-0925)), through crypt-io's pure-Rust P-256 and Ed25519: no C compiler. Needs Rust 1.87; the rest of nex-db builds with 1.85 |
+| `vault` (0.9.34) | no | `Keys::vault(name)`: the root key from the OS credential store, through key-vault's `OsFetch` (no other crate) |
 
 The core (commit log, catalog, recovery) is always built. A database that uses
 an engine the build leaves out refuses to open with `Error::Invalid`.
@@ -204,7 +205,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `Database::builder(dir)` | 0.3 | |
 | `.keys(Keys::file(path))`, `Keys::env(var)`, `Keys::in_directory()` | 0.3 | `Keys::in_directory()` |
 | `.keys(Keys::secret(&mut [u8; 32]))`: key bytes the application holds; nex-db keeps its own copy and zeroes the buffer | 0.9.17 | |
-| `.keys(Keys::vault(name))`: the OS keychain | planned | |
+| `.keys(Keys::vault(name))`: the root key in the OS credential store (feature `vault`) | 0.9.34 | |
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
 | `.max_snapshot_age(Duration)` | planned (fixed at the default until then) | 60 s |
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes | 0.3 | 64 MiB |
@@ -238,6 +239,29 @@ Keys are named, or (0.9.17) given as bytes by the application, never
 written in configuration. A key the database needs and cannot get keeps it
 closed (`Error::KeyUnavailable`).
 
+`Keys::vault(name)` (0.9.34, feature `vault`) reads the root key, 64
+hexadecimal characters, from the operating system's credential store under
+`name`:
+
+| Platform | Store | Storing the key |
+|---|---|---|
+| Windows | Credential Manager, a generic credential | `cmdkey /generic:nex-db.site /user:nex-db /pass:<hex>` |
+| macOS | the Keychain, a generic password whose service is `name` | `security add-generic-password -s nex-db.site -a nex-db -w <hex>`, then allow the program (below) |
+| Linux and other Unix | systemd credentials, `$CREDENTIALS_DIRECTORY/name` | `LoadCredential=nex-db.site:/path` or `LoadCredentialEncrypted=` (from `systemd-creds encrypt`, which can seal it to the TPM) in the unit |
+
+On macOS the Keychain asks before a program reads an item another program
+stored, such as the `security` tool. Allow the program that opens the
+database once, where someone can answer: run it and choose Always Allow. A
+service started where no one can answer the prompt cannot read the key.
+
+The name is all the configuration holds. Names that mean different things on
+different platforms are refused: empty, over 255 bytes, with a control
+character, `/` or `\`, `.` and `..`. A missing secret, a refused name, or a
+secret that is not 64 hexadecimal characters is `Error::KeyUnavailable`. The
+secret is read once per open (a re-key reads the new one) into memory that is
+wiped when dropped. With split auth the auth process reads the store itself:
+the application passes only the name.
+
 `Keys::secret` is for a key the application derives from a secret of its own
 or fetches from a key service. nex-db never writes it to disk, so the same
 bytes must be given at every open, and nothing else opens the database. A
@@ -245,7 +269,7 @@ key of 32 zero bytes is refused as a buffer that was never filled.
 
 What a backup holds of the key depends on its source: `Keys::in_directory`
 keeps the key file in the directory, and a backup copies it; with
-`Keys::file` outside the directory, `Keys::env`, or `Keys::secret`, neither
+`Keys::file` outside the directory, `Keys::env`, `Keys::vault`, or `Keys::secret`, neither
 the directory nor a backup holds key material. To move an existing
 database off the key in its directory, re-key it (`db.rekey(Keys::secret(&mut
 key))`): the key file is overwritten and deleted, and backups taken from
@@ -1036,7 +1060,8 @@ Since 0.9.18 it holds the content keys, which the auth process derives and
 hands over; no auth key can be derived from them. A
 commit across auth and content is still one record of one log, so it stays
 atomic. Split auth takes the key from a file (`Keys::file`, or
-`Keys::in_directory`); since 0.8 it refuses `Keys::env`, because the auth
+`Keys::in_directory`) or, since 0.9.34, the OS credential store
+(`Keys::vault`), which the auth process reads itself; since 0.8 it refuses `Keys::env`, because the auth
 process inherits its environment from the application, which would then hold
 the key in its environment for its whole life, and since 0.9.17
 `Keys::secret`, whose bytes the application holds.

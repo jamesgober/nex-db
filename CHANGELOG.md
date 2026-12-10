@@ -6,6 +6,27 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.34] - 2026-12-10
+
+The root key from the operating system's credential store.
+
+### Upgrading
+
+- Nothing changes unless the new `vault` feature is turned on; no format change and no one-way step. A database moves to a key in the store with `db.rekey(Keys::vault(name))`.
+
+### Added
+
+- `Keys::vault(name)` (feature `vault`): the root key read from the operating system's own credential store under `name`, as 64 hexadecimal characters. Credential Manager on Windows (a generic credential), the Keychain on macOS (a generic password whose service is `name`), and systemd credentials on Linux and other Unix systems (`$CREDENTIALS_DIRECTORY/name`, from `LoadCredential=` or `LoadCredentialEncrypted=`). Only the name is in the configuration. A missing secret, a name the store cannot hold, or a secret of the wrong form keeps the database closed with `Error::KeyUnavailable`. With split auth the auth process reads the store itself, so the application never holds the key.
+- Built on key-vault 1.3's `OsFetch` with key-vault's default features off: the feature adds key-vault and no other crate to the build (checked with `cargo tree` on Windows, Linux, and macOS).
+
+### Fixed
+
+- wal-db 1.6 (from 1.5): after a failed sync, opening the log again in the same boot could acknowledge records that were not on the disk. nex-db now needs wal-db 1.6. No API or format change.
+
+### Tests
+
+- `tests/keys_vault.rs` on the platform's own store (Windows through `cmdkey`, Linux by running again with `$CREDENTIALS_DIRECTORY` set): a database created with a stored key opens with it again, and not with another stored key, a missing name, a name the store cannot hold, a secret one byte short, or the default key file. With split auth the auth process reads the store, the application process loads no key, and a missing name keeps the database closed. On Linux an unset `$CREDENTIALS_DIRECTORY` is `KeyUnavailable`. On macOS, where the Keychain asks before a test reads an item the `security` tool stored, a name it does not hold and refused names are `KeyUnavailable`; key-vault's own tests read the Keychain.
+
 ## [0.9.33] - 2026-12-09
 
 Related content: an entity's declared relations, then the entities that share its terms.
@@ -822,7 +843,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.33...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.34...HEAD
+[0.9.34]: https://github.com/jamesgober/nex-db/compare/v0.9.33...v0.9.34
 [0.9.33]: https://github.com/jamesgober/nex-db/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/jamesgober/nex-db/compare/v0.9.31...v0.9.32
 [0.9.31]: https://github.com/jamesgober/nex-db/compare/v0.9.30...v0.9.31

@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "nex-db"
-version = "0.9.33"
+version = "0.9.34"
 
 # Minimum Supported Rust Version (MSRV)
 # 1.85: the baseline of the db-collection crates nex-db builds on.
@@ -79,6 +79,10 @@ mfa = ["totp", "passkey"]
 # through crypt-io's pure-Rust P-256 and Ed25519: no C compiler. Needs Rust
 # 1.87; every other feature builds with 1.85.
 device = ["auth", "crypt-io/sign-p256-pure", "crypt-io/sign-ed25519-pure"]
+# `Keys::vault`: the root key from the operating system's credential store
+# (Credential Manager, the Keychain, systemd credentials) through
+# key-vault's `OsFetch`. No third-party crate nex-db does not already build.
+vault = ["dep:key-vault"]
 
 
 # DEPENDENCIES
@@ -87,7 +91,7 @@ device = ["auth", "crypt-io/sign-p256-pure", "crypt-io/sign-ed25519-pure"]
 # runtime dependency of nex-db's own; the ones these crates bring are recorded
 # as temporary exceptions in dev/PLAN.md (OD-5).
 [dependencies]
-wal-db = "1.5"
+wal-db = "1.6"
 id-forge = { version = "1.0", default-features = false, features = ["ulid"] }
 crypt-io = { version = "1.11.1", default-features = false, features = [
     "std",
@@ -104,6 +108,9 @@ audit-trail = { version = "1.1", default-features = false, features = ["std"], o
 # The `metrics` feature's registry. No third-party dependency with only these
 # features.
 metrics-lib = { version = "2.1", default-features = false, features = ["count", "timer"], optional = true }
+# `Keys::vault`. Default features off: only the OS fetcher, whose platform
+# calls are declared in key-vault itself.
+key-vault = { version = "1.3", default-features = false, features = ["std", "fetcher-os"], optional = true }
 
 
 # The `passkey` and `audit-export` features build crypt-io's AWS-LC backend;
@@ -256,3 +263,8 @@ required-features = ["content"]
 name = "alloc"
 harness = false
 required-features = ["auth", "content"]
+
+[[test]]
+name = "keys_vault"
+harness = false
+required-features = ["auth", "vault"]

@@ -36,7 +36,7 @@ jobs:
           - rust: stable
             all-features: --all-features
           - rust: "1.85"
-            all-features: --features auth,content,split-auth,metrics,audit-export,totp,passkey,mfa
+            all-features: --features auth,content,split-auth,metrics,audit-export,totp,passkey,mfa,vault
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master

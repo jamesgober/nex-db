@@ -96,6 +96,17 @@ impl CommitLog {
         Ok(())
     }
 
+    /// The last record of the log, with its log offset; `None` for a log
+    /// that holds none. Reads that one record only: the open has already
+    /// checked every record from the start (strict policy), and a full
+    /// [`replay`](Self::replay) is the check of the whole log.
+    pub(crate) fn last(&self) -> Result<Option<(u64, Vec<u8>)>> {
+        Ok(self
+            .wal
+            .last()?
+            .map(|record| (record.lsn().get(), record.into_data())))
+    }
+
     /// As [`replay`](Self::replay), from the record at log offset `from`
     /// on; from the log's start when the records below `from` were
     /// dropped, so the caller checks the first record it gets.

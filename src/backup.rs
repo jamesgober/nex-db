@@ -324,14 +324,13 @@ fn seq_of(bytes: &[u8], at: u64) -> Result<Seq> {
         .ok_or(Error::corrupt("a log record", at))
 }
 
-/// The last record of `log`: its sequence number and bytes.
+/// The last record of `log`: its sequence number and bytes. Reads that one
+/// record; opening the log checked every record before it.
 fn last_record(log: &CommitLog) -> Result<Option<(Seq, Vec<u8>)>> {
-    let mut last = None;
-    log.replay(|at, bytes| {
-        last = Some((seq_of(bytes, at)?, bytes.to_vec()));
-        Ok(())
-    })?;
-    Ok(last)
+    match log.last()? {
+        Some((at, bytes)) => Ok(Some((seq_of(&bytes, at)?, bytes))),
+        None => Ok(None),
+    }
 }
 
 /// Back up the database (its directory `root`) into `to`; see
@@ -355,10 +354,10 @@ pub(crate) fn backup(
     }
     let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
     // A later backup does most of its work before writes wait: it opens
-    // the archive (the open flushes what it cannot vouch for, and the
-    // first sync the names of its directories), reads it whole to find its
-    // last record, and copies the commits durable by then. Nothing else
-    // writes to the archive while the lock is held.
+    // the archive (the open reads and checks every record, flushes what it
+    // cannot vouch for, and leaves the names of its directories to the
+    // first sync), reads its last record, and copies the commits durable by
+    // then. Nothing else writes to the archive while the lock is held.
     let later = match existing {
         Some(manifest) => {
             let archive = CommitLog::open(&to.join(ARCHIVE))?;

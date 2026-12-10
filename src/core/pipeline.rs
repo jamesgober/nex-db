@@ -847,12 +847,10 @@ impl Core {
             .checkpointing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut last = None;
-        self.log.replay(|at, bytes| {
-            last = Some((record::decode(bytes, at)?.seq, bytes.to_vec()));
-            Ok(())
-        })?;
-        Ok(last)
+        match self.log.last()? {
+            Some((at, bytes)) => Ok(Some((record::decode(&bytes, at)?.seq, bytes))),
+            None => Ok(None),
+        }
     }
 
     /// Replay the log into the engines. Returns the last sequence number

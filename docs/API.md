@@ -1717,7 +1717,7 @@ until the first is done.
 
 A backup directory's log holds every commit since its base and is never
 shortened, so it grows with every commit the database makes. Each later
-backup reads it whole to find where it ends: since 0.9.36 while writes go
+backup opens it, which reads and checks it whole: since 0.9.36 while writes go
 on, but the read still takes longer as the history grows (and the directory
 takes more space). Only a new base bounds it: back up into a new directory
 from time to time (each one starts with a full backup, which holds writes

@@ -324,14 +324,13 @@ fn seq_of(bytes: &[u8], at: u64) -> Result<Seq> {
         .ok_or(Error::corrupt("a log record", at))
 }
 
-/// The last record of `log`: its sequence number and bytes.
+/// The last record of `log`: its sequence number and bytes. Reads that one
+/// record; opening the log checked every record before it.
 fn last_record(log: &CommitLog) -> Result<Option<(Seq, Vec<u8>)>> {
-    let mut last = None;
-    log.replay(|at, bytes| {
-        last = Some((seq_of(bytes, at)?, bytes.to_vec()));
-        Ok(())
-    })?;
-    Ok(last)
+    match log.last()? {
+        Some((at, bytes)) => Ok(Some((seq_of(&bytes, at)?, bytes))),
+        None => Ok(None),
+    }
 }
 
 /// Back up the database (its directory `root`) into `to`; see
@@ -342,25 +341,50 @@ pub(crate) fn backup(
     root: &Path,
     to: &Path,
 ) -> Result<BackupInfo> {
+    // One backup at a time into a directory, from any process: the archive
+    // is opened before writes wait, and two handles on it would interleave.
+    nfs::create_dir(to)?;
+    let _lock = nfs::DirLock::acquire(to)?;
     let existing = Manifest::read(to)?;
-    if existing.is_none()
-        && to.exists()
-        && fs::read_dir(to)
-            .map_err(io("reading the backup directory"))?
-            .next()
-            .is_some()
-    {
+    if existing.is_none() && holds_more_than_its_lock(to)? {
         return Err(Error::invalid(
             "backup directory",
             "not empty and not a backup",
         ));
     }
+    let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
+    // A later backup does most of its work before writes wait: it opens
+    // the archive (the open reads and checks every record, flushes what it
+    // cannot vouch for, and leaves the names of its directories to the
+    // first sync), reads its last record, and copies the commits durable by
+    // then. Nothing else writes to the archive while the lock is held.
+    let later = match existing {
+        Some(manifest) => {
+            let archive = CommitLog::open(&to.join(ARCHIVE))?;
+            let (seq, bytes) =
+                last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
+            let mut tail = Tail {
+                seq,
+                bytes,
+                at: None,
+            };
+            let durable = core.visible();
+            // Read after `durable`: a re-key writes the new key check
+            // before anything commits under the new keys, so while it still
+            // matches, every commit up to `durable` is under this backup's.
+            same_keys(to, &key_check)?;
+            copy_durable(core, &archive, &mut tail, durable)?;
+            archive.sync()?;
+            Some((manifest, archive, tail))
+        }
+        None => None,
+    };
+    // A crash here leaves a backup that restores up to the commits copied.
+    crash_point!();
     let frozen = core.freeze()?;
     let last = frozen.last();
-    let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
-    match existing {
+    match later {
         None => {
-            fs::create_dir_all(to).map_err(io("creating the backup directory"))?;
             frozen.checkpoint(engines)?;
             let mut sink = Sink {
                 root,
@@ -400,6 +424,9 @@ pub(crate) fn backup(
                 holds_key,
                 items: sink.items,
             };
+            // The manifest holds nothing the log changes, and the lock keeps
+            // other backups out: writes go on while it is written.
+            drop(frozen);
             nfs::write_atomic(&to.join(MANIFEST), &manifest.encode()?)?;
             Ok(BackupInfo {
                 position: Position(last),
@@ -408,38 +435,28 @@ pub(crate) fn backup(
                 holds_key,
             })
         }
-        Some(manifest) => {
-            let theirs = nfs::read_optional(&under(&to.join(BASE), "auth/key.check"))?;
-            let ours = nfs::read_optional(&key_check)?;
-            if theirs != ours {
-                return Err(Error::invalid(
-                    "backup directory",
-                    "a backup of another database, or from before a re-key: back up into a new directory",
-                ));
-            }
-            let archive = CommitLog::open(&to.join(ARCHIVE))?;
-            let (archived, bytes) =
-                last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
+        Some((manifest, archive, tail)) => {
+            same_keys(to, &key_check)?;
             // The live log must still hold the archive's last record, the
-            // same bytes, so nothing between them is missing.
+            // same bytes, so nothing between them is missing. Only the
+            // commits made since it was copied are left to append.
             let mut found = false;
-            let mut appended = 0u64;
-            frozen.records(|at, record| {
+            let mut scan = |at, record: &[u8]| {
                 let seq = seq_of(record, at)?;
-                if seq == archived {
-                    if record != bytes.as_slice() {
-                        return Err(Error::invalid(
-                            "backup directory",
-                            "a backup of another database",
-                        ));
+                if seq == tail.seq {
+                    if record != tail.bytes.as_slice() {
+                        return Err(another_database());
                     }
                     found = true;
-                } else if seq > archived && found {
+                } else if seq > tail.seq && found {
                     archive.append(record)?;
-                    appended += 1;
                 }
                 Ok(())
-            })?;
+            };
+            match tail.at {
+                Some(at) => frozen.records_from(at, &mut scan)?,
+                None => frozen.records(&mut scan)?,
+            }
             if !found {
                 return Err(Error::invalid(
                     "backup directory",
@@ -467,16 +484,91 @@ pub(crate) fn backup(
                 holds_key: manifest.holds_key,
                 items: sink.items,
             };
+            drop(frozen);
             nfs::write_atomic(&to.join(MANIFEST), &next.encode()?)?;
-            let _ = appended;
             Ok(BackupInfo {
-                position: Position(last.max(archived)),
+                position: Position(last.max(tail.seq)),
                 base: Position(manifest.base),
                 incremental: true,
                 holds_key: manifest.holds_key,
             })
         }
     }
+}
+
+/// The last record of a later backup's archive: its sequence number, its
+/// bytes, and its offset in the live log once found there.
+struct Tail {
+    seq: Seq,
+    bytes: Vec<u8>,
+    at: Option<u64>,
+}
+
+fn another_database() -> Error {
+    Error::invalid("backup directory", "a backup of another database")
+}
+
+/// Refuse a later backup into `to` unless its base has the key check the
+/// database has now (`key_check`).
+fn same_keys(to: &Path, key_check: &Path) -> Result<()> {
+    let theirs = nfs::read_optional(&under(&to.join(BASE), "auth/key.check"))?;
+    let ours = nfs::read_optional(key_check)?;
+    if theirs != ours {
+        return Err(Error::invalid(
+            "backup directory",
+            "a backup of another database, or from before a re-key: back up into a new directory",
+        ));
+    }
+    Ok(())
+}
+
+/// Copy to `archive` the live log's commits after the archive's last one
+/// (`tail`) up to `durable`, while commits go on, and move `tail` to the
+/// last one copied. Commits up to `durable` are synced and stay as read.
+/// A checkpoint that drops records while they are read ends the copy
+/// early: the backup finds the rest with writes held.
+fn copy_durable(core: &Core, archive: &CommitLog, tail: &mut Tail, durable: Seq) -> Result<()> {
+    let mut found = false;
+    let mut failed = None;
+    let read = core.records(|at, record| {
+        let seq = seq_of(record, at)?;
+        if seq == tail.seq {
+            if record != tail.bytes.as_slice() {
+                failed = Some(another_database());
+                return Err(another_database());
+            }
+            found = true;
+            tail.at = Some(at);
+        } else if found && seq > tail.seq && seq <= durable {
+            if let Err(err) = archive.append(record) {
+                failed = Some(err);
+                return Err(Error::corrupt("the backup log", at));
+            }
+            tail.seq = seq;
+            record.clone_into(&mut tail.bytes);
+            tail.at = Some(at);
+        }
+        Ok(())
+    });
+    match (read, failed) {
+        (_, Some(err)) => Err(err),
+        (Ok(()), None) => Ok(()),
+        (Err(_), None) => {
+            tail.at = None;
+            Ok(())
+        }
+    }
+}
+
+/// True when `dir` holds anything but the lock file of a backup into it.
+fn holds_more_than_its_lock(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir).map_err(io("reading the backup directory"))? {
+        let entry = entry.map_err(io("reading the backup directory"))?;
+        if entry.file_name() != nfs::LOCK_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Restore the backup in `backup` into the new directory `into`, up to

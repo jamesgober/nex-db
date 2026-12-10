@@ -1707,9 +1707,22 @@ slow work to another thread. `Recovering` is not seen through this API in
 A backup is taken while the database runs. The first one into an empty
 directory copies every engine's files as of the last commit: writes wait
 while it is taken, reads go on. Each later backup into the same directory
-adds the commits made since (quick; writes wait only while the new log
-records are copied), so a restore can reach any commit from the first backup
-to the last. If a checkpoint has dropped log records the backup lacks, the
+adds the commits made since, so a restore can reach any commit from the
+first backup to the last. Since 0.9.36 it copies the commits already made
+while writes go on, and writes wait only for the commits made meanwhile and
+for the key files; before, they waited while the whole backup log was read
+again, which grows with every backup. One backup at a time goes into a
+directory: a second one, from any process, fails with `Error::Locked`
+until the first is done.
+
+A backup directory's log holds every commit since its base and is never
+shortened, so it grows with every commit the database makes. Each later
+backup opens it, which reads and checks it whole: since 0.9.36 while writes go
+on, but the read still takes longer as the history grows (and the directory
+takes more space). Only a new base bounds it: back up into a new directory
+from time to time (each one starts with a full backup, which holds writes
+while it is taken) and remove an old one once its restore points are no
+longer needed. nex-db does not rotate backup directories itself. If a checkpoint has dropped log records the backup lacks, the
 call fails and a new directory is needed: back up more often than the log
 fills `checkpoint_every`. Auth data stays sealed as the database stores it;
 content is copied as stored. The root key is in the backup only for a
@@ -1808,7 +1821,7 @@ ever contains a token, password, hash, or key.
 | `Busy { what }` | NEX-1003 | 0.1 | a bounded resource is full: hashing slots, the session table; from 0.3 the commit queue; from 0.9.14 a realm's listing budget | back off |
 | `Invalid { field, reason }` | NEX-1004 | 0.1 | a value breaks its rule | fix the input |
 | `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read, or is not the database's; from 0.9.15 also a replica received a commit under keys of a re-key it has not had | restore the key or its source; re-key the replica |
-| `Locked` | NEX-1006 | 0.1 | another owner holds the directory | stop it, or use another directory |
+| `Locked` | NEX-1006 | 0.1 | another owner holds the directory: a process with the database open, or (since 0.9.36) a backup into the backup directory | stop it, wait for the backup, or use another directory |
 | `Corrupt { what, at }` | NEX-1007 | 0.1 | stored data failed a check | restore from a backup |
 | `Storage { what, source }` | NEX-1008 | 0.1 | the operating system refused, or a write could not be made durable | check the disk; restart |
 | `SnapshotTooOld` | NEX-1009 | 0.3 | a `db.read` outlived its age limit, or was ended early to keep snapshot memory under its cap | read again |

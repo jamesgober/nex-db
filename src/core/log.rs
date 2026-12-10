@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use wal_db::{OpenPolicy, SegmentedStore, Wal, WalConfig};
+use wal_db::{Lsn, OpenPolicy, SegmentedStore, Wal, WalConfig};
 
 use crate::error::{Error, Result};
 
@@ -90,6 +90,32 @@ impl CommitLog {
     /// Call `f` with each record in log order, with its log offset.
     pub(crate) fn replay(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         for entry in self.wal.iter()? {
+            let record = entry.map_err(Error::from)?;
+            f(record.lsn().get(), record.data())?;
+        }
+        Ok(())
+    }
+
+    /// The last record of the log, with its log offset; `None` for a log
+    /// that holds none. Reads that one record only: the open has already
+    /// checked every record from the start (strict policy), and a full
+    /// [`replay`](Self::replay) is the check of the whole log.
+    pub(crate) fn last(&self) -> Result<Option<(u64, Vec<u8>)>> {
+        Ok(self
+            .wal
+            .last()?
+            .map(|record| (record.lsn().get(), record.into_data())))
+    }
+
+    /// As [`replay`](Self::replay), from the record at log offset `from`
+    /// on; from the log's start when the records below `from` were
+    /// dropped, so the caller checks the first record it gets.
+    pub(crate) fn replay_from(
+        &self,
+        from: u64,
+        mut f: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        for entry in self.wal.iter_from(Lsn::new(from))? {
             let record = entry.map_err(Error::from)?;
             f(record.lsn().get(), record.data())?;
         }

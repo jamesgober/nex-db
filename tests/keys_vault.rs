@@ -2,15 +2,14 @@
 //! store. Windows stores the test key with `cmdkey`; on Linux the test runs
 //! itself again with `$CREDENTIALS_DIRECTORY` set to a directory of its own,
 //! as systemd sets it for a service. On macOS a Keychain item another
-//! program stored (the `security` tool) asks before this one reads it, and
-//! a test cannot answer, so there only what needs no stored item is
-//! checked; key-vault's own tests read the Keychain with an item they
-//! store.
+//! program stored (the `security` tool) needs approval before this one
+//! reads it, which no one gives in a test: there the test checks that such
+//! an item, a missing name, and refused names keep the database closed at
+//! once. key-vault's own tests read the Keychain with an item they store.
 
 #![cfg(feature = "vault")]
 
 use std::path::PathBuf;
-#[cfg(not(target_os = "macos"))]
 use std::process::Command;
 
 use nex_db::{Database, Error, Keys};
@@ -233,6 +232,35 @@ fn run() {
         );
     }
     eprintln!("test a name the Keychain does not hold is KeyUnavailable ... ok");
+
+    // An item the `security` tool stored trusts only that tool: the read
+    // needs approval, and is refused at once instead of waiting for it.
+    let name = format!("nex-db-test-{}.approval", std::process::id());
+    let stored = Command::new("security")
+        .args([
+            "add-generic-password",
+            "-s",
+            &name,
+            "-a",
+            "nex-db-test",
+            "-w",
+            &"ab".repeat(32),
+        ])
+        .output()
+        .unwrap()
+        .status;
+    assert!(stored.success(), "security could not store {name}");
+    let opened = Database::builder(&t.0)
+        .keys(Keys::vault(name.clone()))
+        .open();
+    let _ = Command::new("security")
+        .args(["delete-generic-password", "-s", &name])
+        .output();
+    assert!(
+        matches!(opened, Err(Error::KeyUnavailable)),
+        "an item that needs approval opened the database or failed otherwise"
+    );
+    eprintln!("test an item that needs approval is KeyUnavailable at once ... ok");
 }
 
 /// On Linux the tests run again in a child with `$CREDENTIALS_DIRECTORY`

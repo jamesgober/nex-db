@@ -1496,7 +1496,45 @@ fn test_device_bound_sessions_while_split() {
     assert!(db.auth().device_challenge(&rotated).unwrap().is_none());
 }
 
+/// Rotations through the auth process keep a constant entry count, and a
+/// replaced token presented after its successor was used revokes the
+/// session there too.
+fn test_rotations_stay_bounded_while_split() {
+    let t = TempDir::new("rotations");
+    let db = split(&t.at("db"));
+    let _ = sign_up(&db, "ann@example.com");
+    let mut tokens = vec![token_of(sign_in(&db, "ann@example.com"))];
+    for _ in 0..50 {
+        let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
+        tokens.push(next);
+    }
+    let n = tokens.len();
+    assert_eq!(
+        db.auth().validate(&tokens[n - 4]).unwrap(),
+        Validation::Unknown
+    );
+    let current = &tokens[n - 1];
+    assert!(matches!(
+        db.auth().validate(current).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(matches!(
+        db.auth().validate(&tokens[n - 3]).unwrap(),
+        Validation::Revoked { .. }
+    ));
+    assert!(matches!(
+        db.auth().validate(current).unwrap(),
+        Validation::Revoked {
+            reason: RevokeReason::Revoked
+        }
+    ));
+}
+
 const TESTS: &[Test] = &[
+    (
+        "rotations_stay_bounded_while_split",
+        test_rotations_stay_bounded_while_split,
+    ),
     ("external_identities", test_external_identities),
     ("commit_keys_while_split", test_commit_keys_while_split),
     ("sealed_audit_while_split", test_sealed_audit_while_split),

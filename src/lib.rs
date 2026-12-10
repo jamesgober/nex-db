@@ -121,7 +121,9 @@ macro_rules! crash_point {
     () => {
         #[cfg(outage)]
         {
-            let _ = outage::failpoint::hit("nex.crash");
+            if outage::failpoint::hit("nex.crash").is_err() {
+                panic!("crash point `nex.crash`");
+            }
         }
     };
 }

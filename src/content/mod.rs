@@ -561,6 +561,8 @@ impl ContentEngine {
         shares: crate::budget::Shares,
     ) -> Result<Self> {
         let store = Store::open(Lsm::open_with(dir, store)?, collection, keys)?;
+        // lsm-db syncs what is inside the store; its name is ours to sync.
+        crate::core::fs::sync_parent(dir)?;
         // A store under keyed digests needs the index key.
         if store.index().is_none() && applied_is_keyed(&store)? {
             return Err(Error::KeyUnavailable);

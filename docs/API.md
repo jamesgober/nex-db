@@ -252,7 +252,9 @@ hexadecimal characters, from the operating system's credential store under
 On macOS the Keychain asks before a program reads an item another program
 stored, such as the `security` tool. Allow the program that opens the
 database once, where someone can answer: run it and choose Always Allow. A
-service started where no one can answer the prompt cannot read the key.
+service started where no one can answer gets `Error::KeyUnavailable` at
+once (since 0.9.35, through key-vault 1.3.1; before, the read waited for an
+answer that never came).
 
 The name is all the configuration holds. Names that mean different things on
 different platforms are refused: empty, over 255 bytes, with a control
@@ -521,7 +523,7 @@ opaque to nex-db.
 | `issue_session(account, spec) -> Result<Token>` | 0.1 | P0 | durable; since 0.9 refused (`Invalid`, `reason = "may not sign in"`) for an account whose standing blocks sign-in now (locked out, suspended, banned), a standing changed earlier in the same transaction included |
 | `revoke(token) -> Result<bool>` | 0.1 | P0 | takes effect ahead of ordinary commits; `false` when the token names no session or one already revoked; on a decoy (0.8), `false`, `SecurityEvent::DecoyPresented`, and the decoy stays planted |
 | `retire_decoy(token) -> Result<bool>` | 0.8 | defence | removes a planted decoy; `false` when the token is not one; also in a transaction |
-| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }` |
+| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below) |
 | `revoke_all(account) -> Result<u32>` | 0.3 | P0 | signs the account out everywhere; returns how many sessions ended |
 | `sessions(account) -> Result<Vec<SessionInfo>>` | 0.4 | P2 | newest first; `SessionInfo`: `id()`, `created_at()`, `expires_at()`, `last_used_at()`, `idle_limit()`; never tokens or digests; single-use tokens are not listed |
 | `revoke_session(account, SessionId) -> Result<bool>` | 0.4 | P2 | for "sign out that device"; a `SessionId` (32 hex digits as text) is a keyed digest of the session's digest: random to anyone without the keys and no way to the token; also in a transaction |
@@ -1025,6 +1027,22 @@ Proofs are held in memory by the process that checks them, never logged or
 checkpointed, so a restart, a read replica, or another node asks for a new
 proof; under split auth the auth process holds them. `rotate` keeps the
 binding and the proof, and refuses a bound session with no fresh proof.
+
+Rotating after every proof (0.9.35): a session keeps itself and the two
+tokens it replaced last, so its cost in the session table stays at three
+entries however often it rotates. Before 0.9.35 every rotation left a
+tombstone until the session's expiry (a session proven every four minutes
+for 30 days left about 10,800), and a full table refuses new sessions
+(`Busy`). A replaced token reads as `Revoked { Rotated }` while kept and as
+`Unknown` after. A kept token presented after its successor was used
+revokes the session (`Revoked { Revoked }`) and raises
+`SecurityEvent::RotatedTokenReused { account }`: the token replaced last
+gets a minute after its rotation for a request already in flight, the one
+before it gets none, because its successor was presented to rotate. The
+links between a session's tokens are kept in memory and rebuilt from the log
+at open; a restart from a checkpoint leaves the tokens replaced before it
+unlinked (refused, not counted as reuse), at most two per session, gone
+within a day.
 
 Once a device is bound, versions before 0.9.25 do not open the database
 (see `docs/release/v0.9.25.md`). A database that binds no device keeps the
@@ -1675,7 +1693,7 @@ path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
 redeemed), since 0.9.13 `Sealed` and `Unsealed`, since 0.9.14
 `ListingBudgetExhausted` (an admin listing was refused by its realm's
-listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process), and since 0.9.28 `ExternalLinked { account }` and `ExternalUnlinked { account }` (an external identity was linked or unlinked; raised once the commit lands, in the application's process with split auth). Observers run on the calling thread, so they hand
+listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process), and since 0.9.28 `ExternalLinked { account }` and `ExternalUnlinked { account }` (an external identity was linked or unlinked; raised once the commit lands, in the application's process with split auth), and since 0.9.35 `RotatedTokenReused { account }` (a token `rotate` replaced was presented after its successor was used, and the session was revoked; see [Device-bound sessions](#device-bound-sessions-0925)). Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 

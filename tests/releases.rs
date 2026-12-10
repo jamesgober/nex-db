@@ -51,6 +51,20 @@ impl Runs {
     fn all(&self) -> Vec<ReleaseEvent> {
         self.0.lock().unwrap().clone()
     }
+
+    /// The runs reported, once there are at least `n` or after 10 s. A run
+    /// is reported after its commit lands, so a release can read as run or
+    /// failed a moment before its report arrives.
+    fn wait(&self, n: usize) -> Vec<ReleaseEvent> {
+        for _ in 0..200 {
+            let all = self.all();
+            if all.len() >= n {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.all()
+    }
 }
 
 fn open(path: &std::path::Path, runs: &Runs) -> Database {
@@ -312,7 +326,7 @@ fn test_a_scheduled_release_runs_once() {
     );
     assert_eq!(state(&db, cancelled), ReleaseState::Open);
     assert!(!served(&db, "/b"));
-    let all = runs.all();
+    let all = runs.wait(1);
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].release, soon);
     assert_eq!(all[0].published, 1);
@@ -349,7 +363,9 @@ fn test_a_missed_release_runs_at_the_next_open_and_is_reported_late() {
     let db = open(&path, &runs);
     assert!(matches!(settled(&db, id), ReleaseState::Published { .. }));
     assert!(served(&db, "/a"));
-    let (before, after) = (first.all(), runs.all());
+    // The first handle is closed, so its reports are all in.
+    let before = first.all();
+    let after = runs.wait(1 - before.len().min(1));
     assert_eq!(before.len() + after.len(), 1, "{before:?} {after:?}");
     // Unless closing took longer than the second before its time, it ran
     // at the open, late by the time it waited.
@@ -392,7 +408,7 @@ fn test_a_failed_scheduled_release_is_kept_and_reported() {
     };
     assert!(!reason.is_empty());
     assert!(!served(&db, "/a"));
-    let all = runs.all();
+    let all = runs.wait(1);
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].failed.as_deref(), Some(reason.as_str()));
     // The report names the item that failed.
@@ -406,7 +422,7 @@ fn test_a_failed_scheduled_release_is_kept_and_reported() {
         .unwrap();
     assert!(matches!(settled(&db, id), ReleaseState::Published { .. }));
     assert!(served(&db, "/a"));
-    assert_eq!(runs.all().len(), 2);
+    assert_eq!(runs.wait(2).len(), 2);
 }
 
 /// The size limits: 1,000 items at most, and items counted at about twice
@@ -568,7 +584,7 @@ fn test_a_draft_grown_after_scheduling_is_named_when_the_run_fails() {
         panic!("not failed: {:?}", state(&db, id));
     };
     assert!(reason.contains(&grows.to_string()), "{reason}");
-    let all = runs.all();
+    let all = runs.wait(1);
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].item, Some(grows));
     assert!(!served(&db, "/grows") && !served(&db, "/big/0"));

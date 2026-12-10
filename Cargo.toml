@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "nex-db"
-version = "0.9.34"
+version = "0.9.35"
 
 # Minimum Supported Rust Version (MSRV)
 # 1.85: the baseline of the db-collection crates nex-db builds on.
@@ -91,7 +91,7 @@ vault = ["dep:key-vault"]
 # runtime dependency of nex-db's own; the ones these crates bring are recorded
 # as temporary exceptions in dev/PLAN.md (OD-5).
 [dependencies]
-wal-db = "1.6"
+wal-db = "1.6.1"
 id-forge = { version = "1.0", default-features = false, features = ["ulid"] }
 crypt-io = { version = "1.11.1", default-features = false, features = [
     "std",
@@ -110,7 +110,7 @@ audit-trail = { version = "1.1", default-features = false, features = ["std"], o
 metrics-lib = { version = "2.1", default-features = false, features = ["count", "timer"], optional = true }
 # `Keys::vault`. Default features off: only the OS fetcher, whose platform
 # calls are declared in key-vault itself.
-key-vault = { version = "1.3", default-features = false, features = ["std", "fetcher-os"], optional = true }
+key-vault = { version = "1.3.1", default-features = false, features = ["std", "fetcher-os"], optional = true }
 
 
 # The `passkey` and `audit-export` features build crypt-io's AWS-LC backend;
@@ -119,10 +119,12 @@ key-vault = { version = "1.3", default-features = false, features = ["std", "fet
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 crypt-io = { version = "1.11.1", default-features = false, features = ["prebuilt-nasm"] }
 
-# The crash points (`crash_point!`), built only for the crash tests:
-# `RUSTFLAGS="--cfg outage" cargo test --test crash`. No dependency of its own.
+# The crash points (`crash_point!`) and the simulated disk of the power-cut
+# tests, built only for the crash tests:
+# `RUSTFLAGS="--cfg outage" cargo test --test crash` and `--lib power_cut`.
+# No dependency of its own.
 [target.'cfg(outage)'.dependencies]
-outage = "0.1"
+outage = "0.9"
 
 
 # DEV DEPENDENCIES

@@ -151,6 +151,7 @@ pub(crate) mod op {
     pub(crate) const REMOVE_DEVICE: u16 = 91;
     pub(crate) const LINK_EXTERNAL: u16 = 92;
     pub(crate) const UNLINK_EXTERNAL: u16 = 93;
+    pub(crate) const REVOKE_REUSED: u16 = 94;
 
     /// True for a transaction operation.
     pub(crate) fn is_tx(op: u16) -> bool {

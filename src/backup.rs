@@ -564,7 +564,7 @@ pub fn restore(
             }
         }
     };
-    fs::create_dir_all(into).map_err(io("creating the restore directory"))?;
+    nfs::create_dir(into)?;
     let base = backup.join(BASE);
     for (kind, rel) in &manifest.items {
         match *kind {
@@ -652,8 +652,9 @@ fn reapply_records(_db: &crate::Database, records: &[Vec<u8>]) -> Result<()> {
 /// Rebuild the store in `dir` from the dump in `dump`.
 #[cfg(any(feature = "auth", feature = "content"))]
 fn restore_store(dump: &Path, dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).map_err(io("creating a restored store"))?;
+    nfs::create_dir(dir)?;
     let store = lsm_db::Lsm::open_with(dir, lsm_db::LsmConfig::new().secure_delete(true))?;
+    nfs::sync_parent(dir)?;
     let log = CommitLog::open(dump)?;
     let mut batch = lsm_db::Batch::new();
     let mut failed = None;

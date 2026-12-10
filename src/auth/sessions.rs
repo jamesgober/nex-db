@@ -55,8 +55,18 @@ const NO_BINDING: Bound = Bound {
     every_ms: 0,
 };
 
-/// How long a tombstone of a session whose expiry is unknown is kept.
+/// How long a tombstone of a session whose expiry is unknown is kept, and
+/// the longest a rotated token's tombstone is kept (0.9.35).
 const TOMBSTONE_MS: u64 = 24 * 60 * 60 * 1000;
+/// Tokens a rotation replaced that are kept per session, as tombstones
+/// linked to the session's current token: one more rotation removes the
+/// oldest, so a session holds at most this many plus itself however often
+/// it rotates.
+pub(crate) const ROTATED_KEPT: usize = 2;
+/// How long after a rotation the token it replaced may still be presented
+/// without counting as reuse: a request sent before the rotation, still in
+/// flight.
+pub(crate) const ROTATION_GRACE_MS: u64 = 60 * 1000;
 /// Shards of the table, and the slots in the first index of each.
 const SHARDS: usize = 16;
 const BASE_SLOTS: usize = 512;
@@ -264,6 +274,43 @@ struct Binding {
     last_challenge: AtomicU64,
 }
 
+/// Rotations: which token replaced which. Held in this process only and
+/// rebuilt from the log at open (a rotation's revoke and issue are one
+/// commit), so links of rotations before a checkpoint are not restored;
+/// their tombstones then end by time.
+#[derive(Debug, Default)]
+struct Links {
+    /// A replaced token's successor, and when the rotation was.
+    next: HashMap<[u8; 32], ([u8; 32], u64)>,
+    /// A token's predecessor.
+    prev: HashMap<[u8; 32], [u8; 32]>,
+}
+
+impl Links {
+    /// Forget `digest`, whose slot is gone.
+    fn unlink(&mut self, digest: &[u8; 32]) {
+        if let Some((next, _)) = self.next.remove(digest) {
+            if self.prev.get(&next) == Some(digest) {
+                let _ = self.prev.remove(&next);
+            }
+        }
+        if let Some(prev) = self.prev.remove(digest) {
+            if self.next.get(&prev).is_some_and(|(n, _)| n == digest) {
+                let _ = self.next.remove(&prev);
+            }
+        }
+    }
+}
+
+/// What presenting a rotated token found: the live session its rotations
+/// lead to, and whether it was presented within the grace after the
+/// rotation that replaced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reuse {
+    pub(crate) current: [u8; 32],
+    pub(crate) in_grace: bool,
+}
+
 /// Sessions by token digest.
 #[derive(Debug)]
 pub(crate) struct SessionTable {
@@ -272,6 +319,8 @@ pub(crate) struct SessionTable {
     /// The bindings of bound sessions, by token digest: one entry for each
     /// live slot with [`FLAG_BOUND`]. Written under the writer's lock.
     bindings: RwLock<HashMap<[u8; 32], Binding>>,
+    /// Rotations, written under the writer's lock.
+    links: RwLock<Links>,
 }
 
 impl SessionTable {
@@ -284,7 +333,72 @@ impl SessionTable {
                 accounts: HashMap::new(),
             }),
             bindings: RwLock::new(HashMap::new()),
+            links: RwLock::new(Links::default()),
         }
+    }
+
+    fn links(&self) -> std::sync::RwLockWriteGuard<'_, Links> {
+        self.links.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that `new` replaced `old` at `at_ms`, a rotation, once both
+    /// are in the table. Only the [`ROTATED_KEPT`] tokens the session
+    /// replaced last stay: an older one's tombstone is removed, so its token
+    /// reads as never issued.
+    pub(crate) fn link(&self, old: [u8; 32], new: [u8; 32], at_ms: u64) {
+        let _w = self.writer();
+        let mut links = self.links();
+        let _ = links.next.insert(old, (new, at_ms));
+        let _ = links.prev.insert(new, old);
+        // Walk back past the kept ones; drop the rest of the chain.
+        let mut kept = new;
+        for _ in 0..ROTATED_KEPT {
+            match links.prev.get(&kept) {
+                Some(prev) => kept = *prev,
+                None => return,
+            }
+        }
+        let mut gone = links.prev.remove(&kept);
+        while let Some(digest) = gone {
+            let _ = links.next.remove(&digest);
+            gone = links.prev.remove(&digest);
+            if let Some(found) = self.table.get(&digest) {
+                if kind(&found.words) == KIND_REVOKED {
+                    let _ = self.table.remove(found.at);
+                }
+            }
+        }
+    }
+
+    /// For a rotated token's `digest`: the live session its rotations lead
+    /// to at `now_ms`, if it is still live. Reads the links under their
+    /// read lock: only for a token already refused.
+    pub(crate) fn reuse_of(&self, digest: &[u8; 32], now_ms: u64) -> Option<Reuse> {
+        let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
+        let (mut current, at_ms) = *links.next.get(digest)?;
+        for _ in 0..=ROTATED_KEPT {
+            let found = self.table.get(&current)?;
+            if kind(&found.words) == KIND_LIVE {
+                return Some(Reuse {
+                    current,
+                    in_grace: now_ms.saturating_sub(at_ms) < ROTATION_GRACE_MS
+                        && links.prev.get(&current) == Some(digest),
+                });
+            }
+            current = links.next.get(&current)?.0;
+        }
+        None
+    }
+
+    /// How many rotations are linked: at most [`ROTATED_KEPT`] per live
+    /// session, plus those of sessions that ended since.
+    #[cfg(test)]
+    pub(crate) fn links_len(&self) -> usize {
+        self.links
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next
+            .len()
     }
 
     fn writer(&self) -> MutexGuard<'_, Writer> {
@@ -507,8 +621,18 @@ impl SessionTable {
                     self.unbind(&digest, &found.words);
                 }
                 // The wheel's timer for the slot is no later than the
-                // session's expiry; it is set again when it fires.
-                let words = encode_revoked(account, reason, found.words[3]);
+                // session's expiry; it is set again when it fires. A rotated
+                // token's tombstone ends a day after the rotation at the
+                // latest (0.9.35): before, a session proven every few
+                // minutes kept one per rotation for its whole life.
+                let until = if reason == RevokeReason::Rotated {
+                    let until = found.words[3].min(now_ms.saturating_add(TOMBSTONE_MS));
+                    let _ = w.wheel.insert(until, found.at.to_u64());
+                    until
+                } else {
+                    found.words[3]
+                };
+                let words = encode_revoked(account, reason, until);
                 let _ = self.table.update(found.at, &words, None);
                 Ok(())
             }
@@ -567,6 +691,7 @@ impl SessionTable {
                     reclaimed += 1;
                 }
                 self.unbind(&digest, &found.words);
+                self.links().unlink(&digest);
             } else {
                 // Used since the timer was set, or a tombstone now: later.
                 let _ = w.wheel.insert(when, place);
@@ -613,6 +738,7 @@ impl SessionTable {
                 w.unindex(account_of(&found.words), found.at);
                 let _ = self.table.remove(found.at);
                 self.unbind(&digest, &found.words);
+                self.links().unlink(&digest);
             }
         }
     }
@@ -683,17 +809,26 @@ impl SessionTable {
 
     /// Put an entry back as a checkpoint held it, with its time (see
     /// [`snapshot`](Self::snapshot)); `epoch` is the account's current one.
+    /// A rotated token's tombstone is kept a day from `now_ms` at most, so
+    /// the ones a checkpoint before 0.9.35 holds (one per rotation, each
+    /// until its session's expiry) drain within a day.
     pub(crate) fn restore(
         &self,
         digest: [u8; 32],
         slot: Slot,
         time: u64,
         epoch: u32,
+        now_ms: u64,
     ) -> Result<(), Full> {
         match slot {
             Slot::Live(session) => self.put(digest, session, time, epoch),
             Slot::Revoked(reason) => {
                 let mut w = self.writer();
+                let time = if reason == RevokeReason::Rotated {
+                    time.min(now_ms.saturating_add(TOMBSTONE_MS))
+                } else {
+                    time
+                };
                 self.put_tombstone(&mut w, digest, reason, time)
             }
             Slot::Decoy => self.plant_decoy(digest),
@@ -829,7 +964,7 @@ mod tests {
             assert_eq!(table.get_seen(&digest(5)).map(|(_, seen, _)| seen), Some(7));
             let other = SessionTable::new(10_000, 0);
             for (digest, slot, seen) in table.snapshot() {
-                other.restore(digest, slot, seen, 0).unwrap();
+                other.restore(digest, slot, seen, 0, 0).unwrap();
             }
             assert_eq!(
                 other.get_seen(&digest(5)).map(|(s, seen, _)| (s, seen)),
@@ -975,10 +1110,126 @@ mod tests {
         assert!(!table.accept_proof(&digest(3), 901, 80_000));
         let other = SessionTable::new(10_000, 0);
         for (digest, slot, seen) in table.snapshot() {
-            other.restore(digest, slot, seen, 0).unwrap();
+            other.restore(digest, slot, seen, 0, 0).unwrap();
         }
         assert_eq!(other.get(&digest(3)), table.get(&digest(3)));
         assert!(!other.proven(&digest(3), 1));
+    }
+
+    /// Rotate the session at `digest(from)` into `digest(to)` at `at`, as
+    /// a commit applies a rotation.
+    fn rotate(table: &SessionTable, from: u8, to: u8, at: u64) {
+        table
+            .revoke(digest(from), RevokeReason::Rotated, at)
+            .unwrap();
+        table.insert(digest(to), session(), 0).unwrap();
+        table.link(digest(from), digest(to), at);
+    }
+
+    #[test]
+    fn test_rotations_keep_a_constant_number_of_entries() {
+        let table = table();
+        table.insert(digest(1), session(), 0).unwrap();
+        for n in 1..60u8 {
+            rotate(&table, n, n + 1, u64::from(n) * 1000);
+            assert!(table.len() <= 1 + ROTATED_KEPT, "{} after {n}", table.len());
+            assert!(table.links_len() <= ROTATED_KEPT);
+        }
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+        // The two kept read as rotated; older ones as never issued.
+        for n in [58, 59] {
+            assert_eq!(
+                table.get(&digest(n)),
+                Some(Slot::Revoked(RevokeReason::Rotated))
+            );
+        }
+        assert_eq!(table.get(&digest(57)), None);
+        assert!(matches!(table.get(&digest(60)), Some(Slot::Live(_))));
+    }
+
+    #[test]
+    fn test_a_rotated_token_leads_to_its_session_with_a_grace_for_the_last() {
+        let table = table();
+        table.insert(digest(1), session(), 0).unwrap();
+        rotate(&table, 1, 2, 1_000);
+        rotate(&table, 2, 3, 5_000);
+        // The token replaced last: in grace for a minute after its rotation.
+        let last = table.reuse_of(&digest(2), 5_000 + ROTATION_GRACE_MS - 1);
+        assert_eq!(
+            last,
+            Some(Reuse {
+                current: digest(3),
+                in_grace: true
+            })
+        );
+        assert!(
+            !table
+                .reuse_of(&digest(2), 5_000 + ROTATION_GRACE_MS)
+                .unwrap()
+                .in_grace
+        );
+        // The one before it: no grace, its successor was used to rotate.
+        assert_eq!(
+            table.reuse_of(&digest(1), 1_001),
+            Some(Reuse {
+                current: digest(3),
+                in_grace: false
+            })
+        );
+        // The session itself, or a token no rotation replaced: nothing.
+        assert_eq!(table.reuse_of(&digest(3), 5_000), None);
+        assert_eq!(table.reuse_of(&digest(9), 5_000), None);
+        // Once the session ends, nothing to revoke.
+        table
+            .revoke(digest(3), RevokeReason::Revoked, 6_000)
+            .unwrap();
+        assert_eq!(table.reuse_of(&digest(1), 7_000), None);
+    }
+
+    #[test]
+    fn test_a_rotated_tombstone_ends_a_day_after_the_rotation() {
+        let table = table();
+        let long = Session {
+            expires_ms: 30 * TOMBSTONE_MS,
+            ..session()
+        };
+        table.insert(digest(1), long, 0).unwrap();
+        table.revoke(digest(1), RevokeReason::Rotated, 500).unwrap();
+        table.insert(digest(2), long, 0).unwrap();
+        table.revoke(digest(2), RevokeReason::Revoked, 500).unwrap();
+        assert_eq!(table.reclaim(500 + TOMBSTONE_MS - 1), 0);
+        assert_eq!(table.reclaim(500 + TOMBSTONE_MS + TICK_MS), 1);
+        assert_eq!(table.get(&digest(1)), None);
+        // Another reason keeps its tombstone until the session's expiry.
+        assert_eq!(
+            table.get(&digest(2)),
+            Some(Slot::Revoked(RevokeReason::Revoked))
+        );
+        // A checkpoint's rotated tombstones (as before 0.9.35, one per
+        // rotation until the session's expiry) are kept a day from the
+        // restore at most.
+        let other = SessionTable::new(10_000, 0);
+        other
+            .restore(
+                digest(3),
+                Slot::Revoked(RevokeReason::Rotated),
+                30 * TOMBSTONE_MS,
+                0,
+                100,
+            )
+            .unwrap();
+        other
+            .restore(
+                digest(4),
+                Slot::Revoked(RevokeReason::Revoked),
+                30 * TOMBSTONE_MS,
+                0,
+                100,
+            )
+            .unwrap();
+        let _ = other.reclaim(100 + TOMBSTONE_MS + TICK_MS);
+        assert_eq!(other.get(&digest(3)), None);
+        assert!(other.get(&digest(4)).is_some());
     }
 
     #[test]

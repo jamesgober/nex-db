@@ -149,7 +149,9 @@ impl Keys {
     /// - Windows: `cmdkey /generic:nex-db.site /user:nex-db /pass:<hex>`
     /// - macOS: `security add-generic-password -s nex-db.site -a nex-db -w
     ///   <hex>`, then run the program once where someone can answer the
-    ///   Keychain's prompt and choose Always Allow
+    ///   Keychain's prompt and choose Always Allow. The read never prompts
+    ///   itself: a program not yet allowed, or a locked keychain, gets
+    ///   `KeyUnavailable` at once
     /// - Linux: `LoadCredential=nex-db.site:/path/to/key` or
     ///   `LoadCredentialEncrypted=` (from `systemd-creds encrypt`) in the
     ///   service's unit

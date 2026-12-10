@@ -132,7 +132,8 @@ jobs:
   # Fault injection: the library's crash points (`crash_point!`, built only
   # with `--cfg outage`) stop a child process at each one in turn, through
   # collection definitions, checkpoints and log truncation; the database
-  # must then open and hold every commit acknowledged before the stop.
+  # must then open and hold every commit acknowledged before the stop. The
+  # power-cut tests run the directory helpers on outage's simulated disk.
   crash:
     name: Crash points (${{ matrix.os }} / ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
@@ -158,6 +159,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Crash-point sweep
         run: cargo test --test crash -- --nocapture
+      - name: Power cuts on the simulated disk (directory names)
+        run: cargo test --lib power_cut
 
   loom:
     name: Loom models

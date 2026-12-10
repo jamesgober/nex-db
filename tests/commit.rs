@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -11,8 +11,8 @@ use std::{
 };
 
 use nex_db::{
-    Database, Entity, Error, PasswordCheck, RevokeReason, SessionSpec, SignIn, Standing,
-    Validation, Value,
+    Database, Entity, Error, Observer, PasswordCheck, RevokeReason, SecurityEvent, SessionSpec,
+    SignIn, Standing, Validation, Value,
 };
 
 struct TempDir(PathBuf);
@@ -442,6 +442,107 @@ fn test_rotate_replaces_the_token_and_keeps_the_expiry() {
         db.auth().rotate("not a token"),
         Err(Error::Invalid { .. })
     ));
+}
+
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<SecurityEvent>>>);
+
+impl Observer for Events {
+    fn on_security_event(&self, event: &SecurityEvent) {
+        self.0.lock().unwrap().push(*event);
+    }
+}
+
+/// A session rotated on every request (as after each device proof) holds
+/// itself and the two tokens it replaced last, however often it rotates,
+/// also after a reopen; a replaced token presented after its successor was
+/// used revokes the session.
+#[test]
+fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
+    let dir = TempDir::new("rotations");
+    let events = Events::default();
+    let open = || {
+        Database::builder(&dir.0)
+            .observer(events.clone())
+            .open()
+            .unwrap()
+    };
+    let db = open();
+    let password = db.auth().hash_password("pw").unwrap();
+    let ann = db
+        .auth()
+        .create_account("ann@example.com", &password)
+        .unwrap();
+    let mut tokens = vec![db.auth().issue_session(ann, SessionSpec::web()).unwrap()];
+    let base = db.memory().sessions();
+    for n in 0..200 {
+        let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
+        tokens.push(next);
+        assert!(db.memory().sessions() <= base + 2, "after {n} rotations");
+    }
+    assert_eq!(db.memory().sessions(), base + 2);
+    drop(db);
+
+    // After a reopen the next rotations still remove the oldest. The links
+    // of rotations a checkpoint holds are not saved, so the two tokens
+    // replaced before the close stay until their day is out, refused but
+    // no longer linked: at most two more per session per restart.
+    let db = open();
+    assert!(db.memory().sessions() <= base + 2);
+    for _ in 0..20 {
+        let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
+        tokens.push(next);
+        assert!(db.memory().sessions() <= base + 4);
+    }
+    assert!(db.memory().sessions() <= base + 4);
+
+    let n = tokens.len();
+    let current = &tokens[n - 1];
+    let rotated = Validation::Revoked {
+        reason: RevokeReason::Rotated,
+    };
+    // The token replaced last, a moment after its rotation: a request in
+    // flight. Refused, and the session stays.
+    assert_eq!(db.auth().validate(&tokens[n - 2]).unwrap(), rotated);
+    assert!(matches!(
+        db.auth().validate(current).unwrap(),
+        Validation::Valid(_)
+    ));
+    // A token older than the last rotation reads as never issued.
+    assert_eq!(
+        db.auth().validate(&tokens[n - 4]).unwrap(),
+        Validation::Unknown
+    );
+    assert!(matches!(
+        db.auth().validate(current).unwrap(),
+        Validation::Valid(_)
+    ));
+    // The one before the last: its successor was presented to rotate, so
+    // someone else holds it. Refused, and the session ends.
+    assert_eq!(db.auth().validate(&tokens[n - 3]).unwrap(), rotated);
+    assert_eq!(
+        db.auth().validate(current).unwrap(),
+        Validation::Revoked {
+            reason: RevokeReason::Revoked
+        }
+    );
+    assert!(
+        events
+            .0
+            .lock()
+            .unwrap()
+            .contains(&SecurityEvent::RotatedTokenReused { account: ann })
+    );
+    // Presented again, nothing more to revoke.
+    assert_eq!(db.auth().validate(&tokens[n - 3]).unwrap(), rotated);
+    drop(db);
+    let db = open();
+    assert_eq!(
+        db.auth().validate(current).unwrap(),
+        Validation::Revoked {
+            reason: RevokeReason::Revoked
+        }
+    );
 }
 
 #[test]

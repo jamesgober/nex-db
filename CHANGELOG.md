@@ -6,6 +6,28 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.35] - 2026-12-10
+
+Sessions rotated after every request no longer fill the session table.
+
+### Upgrading
+
+- No format change and no one-way step: 0.9.34 opens a database 0.9.35 wrote. Tombstones of rotated tokens that an older version left (one per rotation, each until its session's expiry) are kept at most a day after the first open with 0.9.35.
+- A token `rotate` replaced, presented after its successor was used, now revokes the session. A client that keeps sending the old token more than a minute after a rotation is signed out: send the new token from the rotation on.
+
+### Fixed
+
+- `rotate` left a tombstone for every replaced token until the session's expiry. A session rotated after each device proof (every four minutes for 30 days) held about 10,800 entries, and a full table refuses new sessions with `Busy`. A session now keeps the two tokens it replaced last, for a day at most; an older one reads as `Unknown`.
+
+### Added
+
+- Reuse of a rotated token: a kept token presented to `validate` or `prove_device` after its successor was used revokes the session (`Revoked { reason: Revoked }`) in a commit of its own and raises `SecurityEvent::RotatedTokenReused { account }`, counted as `rotated_token_reused` by the metrics recorder. The token replaced last gets a minute after its rotation for a request in flight. With split auth through a new channel operation.
+
+### Tests
+
+- 200 rotations of one session leave three entries, also after a reopen (at most two more there, from before the close); the token replaced last is refused without ending the session, an older one reads as `Unknown`, and the one before the last ends the session and raises the event. The same through split auth.
+- Unit tests: a constant entry count over 60 rotations, the grace and the links, and the one-day limit at revoke and at restore.
+
 ## [0.9.34] - 2026-12-10
 
 The root key from the operating system's credential store.
@@ -843,7 +865,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.34...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.35...HEAD
+[0.9.35]: https://github.com/jamesgober/nex-db/compare/v0.9.34...v0.9.35
 [0.9.34]: https://github.com/jamesgober/nex-db/compare/v0.9.33...v0.9.34
 [0.9.33]: https://github.com/jamesgober/nex-db/compare/v0.9.32...v0.9.33
 [0.9.32]: https://github.com/jamesgober/nex-db/compare/v0.9.31...v0.9.32

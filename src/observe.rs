@@ -389,6 +389,14 @@ pub enum SecurityEvent {
         /// The account.
         account: AccountId,
     },
+    /// A token that [`AuthTx::rotate`](crate::AuthTx::rotate) replaced was
+    /// presented after its session moved on (0.9.35), so two parties hold
+    /// the session: the session was revoked
+    /// (`Revoked { reason: Revoked }`), and `account` signs in again.
+    RotatedTokenReused {
+        /// The account.
+        account: AccountId,
+    },
 }
 
 /// A scheduled content release ran, or could not (0.9.30): raised after

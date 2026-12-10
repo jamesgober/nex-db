@@ -1135,7 +1135,7 @@ impl AuthEngine {
                     other => (other, 0),
                 };
                 self.sessions
-                    .restore(digest, slot, time, epoch)
+                    .restore(digest, slot, time, epoch, now_ms())
                     .map_err(|_| table_full())?;
             }
             if self.sealing.load(Ordering::Acquire) {
@@ -3333,6 +3333,10 @@ impl Engine for AuthEngine {
         // account, the device, and the state, for the session that
         // replaces each.
         let mut rotated: Vec<(AccountId, [u8; 16], (u64, u64))> = Vec::new();
+        // The tokens this commit rotates out, each with its account and
+        // when: `rotate` stages the revoke, then the account's next session
+        // issued in the commit is the one that replaces it.
+        let mut replaced: Vec<(AccountId, [u8; 32], u64)> = Vec::new();
         for (n, op) in ops.into_iter().enumerate() {
             let n = u32::try_from(n).map_err(|_| Error::corrupt("an auth section", seq))?;
             self.audit_op(seq, n, &op)?;
@@ -3353,6 +3357,13 @@ impl Engine for AuthEngine {
                     self.sessions
                         .insert(digest, session, epoch)
                         .map_err(|_| table_full())?;
+                    if session.idle_ms != sessions::SINGLE_USE_IDLE {
+                        if let Some(at) = replaced.iter().position(|(a, ..)| *a == session.account)
+                        {
+                            let (_, old, at_ms) = replaced.remove(at);
+                            self.sessions.link(old, digest, at_ms);
+                        }
+                    }
                     if let Some(bound) = session.bound {
                         if let Some(at) = rotated
                             .iter()
@@ -3375,14 +3386,12 @@ impl Engine for AuthEngine {
                     at_ms,
                 } => {
                     if reason == RevokeReason::Rotated {
-                        if let Some(Slot::Live(Session {
-                            account,
-                            bound: Some(bound),
-                            ..
-                        })) = self.sessions.get(&digest)
-                        {
-                            if let Some(state) = self.sessions.proof_of(&digest) {
-                                rotated.push((account, bound.device, state));
+                        if let Some(Slot::Live(session)) = self.sessions.get(&digest) {
+                            replaced.push((session.account, digest, at_ms));
+                            if let Some(bound) = session.bound {
+                                if let Some(state) = self.sessions.proof_of(&digest) {
+                                    rotated.push((session.account, bound.device, state));
+                                }
                             }
                         }
                     }
@@ -4663,6 +4672,13 @@ impl AuthTx<'_, '_> {
     /// session bound to a device stays bound to it, and a proof of the
     /// device's key that holds carries over.
     ///
+    /// Since 0.9.35 a session keeps the two tokens it replaced last, for a
+    /// day at most: rotating as often as every request costs it at most two
+    /// more table entries. An older replaced token reads as `Unknown`. A
+    /// kept one presented after its successor was used (more than a minute
+    /// after its rotation, or the one before the last) revokes the session:
+    /// see [`Auth::validate`].
+    ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when the token names no valid session.
@@ -4671,6 +4687,18 @@ impl AuthTx<'_, '_> {
             AuthPart::Local(staged) => LocalTx { staged }.rotate(token.as_ref()),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.rotate(token.as_ref()),
+        }
+    }
+
+    /// For a token a rotation replaced and that was presented again: revoke
+    /// the session it was rotated into, unless it was presented within the
+    /// grace after its rotation. Returns the account when a session was
+    /// revoked.
+    pub(crate) fn revoke_reused(&mut self, token: &str) -> Result<Option<AccountId>> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.revoke_reused(token),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.revoke_reused(token),
         }
     }
 
@@ -5856,6 +5884,40 @@ impl LocalTx<'_, '_> {
         })
     }
 
+    fn revoke_reused(&mut self, token: &str) -> Result<Option<AccountId>> {
+        let engine = self.staged.engine;
+        let Some(random) = token::parse(token) else {
+            return Ok(None);
+        };
+        let digest = engine.token_digest(&random)?;
+        self.staged.note(session_key(&digest));
+        if engine.sessions.get(&digest) != Some(Slot::Revoked(RevokeReason::Rotated)) {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let Some(reuse) = engine.sessions.reuse_of(&digest, now) else {
+            return Ok(None);
+        };
+        self.staged.note(session_key(&reuse.current));
+        if reuse.in_grace
+            || self.staged.ops.iter().any(
+                |op| matches!(op, StagedOp::RevokeSession { digest: d, .. } if *d == reuse.current),
+            )
+        {
+            return Ok(None);
+        }
+        let Some(Slot::Live(session)) = engine.sessions.get(&reuse.current) else {
+            return Ok(None);
+        };
+        self.staged.writes.push(session_key(&reuse.current));
+        self.staged.ops.push(StagedOp::RevokeSession {
+            digest: reuse.current,
+            reason: RevokeReason::Revoked,
+            at_ms: now,
+        });
+        Ok(Some(session.account))
+    }
+
     fn set_standing(
         &mut self,
         account: AccountId,
@@ -6900,6 +6962,14 @@ impl Auth<'_> {
     /// # }
     /// ```
     ///
+    /// A token that [`AuthTx::rotate`] replaced gives
+    /// `Revoked { reason: Rotated }`. Since 0.9.35, presented more than a
+    /// minute after its rotation (a request still in flight gets that
+    /// minute), it also revokes the session it was rotated into, in a commit
+    /// of its own, and raises [`SecurityEvent::RotatedTokenReused`]: two
+    /// parties hold the session. The two tokens a session replaced last are
+    /// kept for this, for a day at most; an older one reads as `Unknown`.
+    ///
     /// # Errors
     ///
     /// None embedded. With split auth, where the check is one round trip to
@@ -6908,12 +6978,32 @@ impl Auth<'_> {
         let (validation, decoy) = self.engine().validate(token.as_ref())?;
         if decoy {
             self.db.observers().security(SecurityEvent::DecoyPresented);
-        } else if matches!(validation, Validation::Revoked { .. }) {
-            self.db
-                .observers()
-                .security(SecurityEvent::RevokedSessionPresented);
+        } else if let Validation::Revoked { reason } = validation {
+            self.revoked_presented(token.as_ref(), reason);
         }
         Ok(validation)
+    }
+
+    /// A revoked token was presented: raise the event, and when a rotation
+    /// replaced it, revoke the session it was rotated into. The token is
+    /// refused either way, so a commit that fails (a replica, a sealed
+    /// engine, a full queue) leaves only the revocation undone.
+    fn revoked_presented(&self, token: &str, reason: RevokeReason) {
+        self.db
+            .observers()
+            .security(SecurityEvent::RevokedSessionPresented);
+        if reason != RevokeReason::Rotated {
+            return;
+        }
+        let collection = self.engine.collection();
+        if let Ok(Some(account)) = self
+            .db
+            .commit(|tx| tx.auth_of(collection).revoke_reused(token))
+        {
+            self.db
+                .observers()
+                .security(SecurityEvent::RotatedTokenReused { account });
+        }
     }
 
     /// Plant a decoy token in its own commit. See [`AuthTx::plant_decoy`].
@@ -7562,10 +7652,8 @@ impl Auth<'_> {
                 .prove_device(token.as_ref(), challenge, signature)?;
         if let Some(event) = event {
             self.db.observers().security(event);
-        } else if matches!(validation, Validation::Revoked { .. }) {
-            self.db
-                .observers()
-                .security(SecurityEvent::RevokedSessionPresented);
+        } else if let Validation::Revoked { reason } = validation {
+            self.revoked_presented(token.as_ref(), reason);
         }
         Ok(validation)
     }

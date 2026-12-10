@@ -757,6 +757,7 @@ impl<'h> State<'h> {
             }
             op::REVOKE_ALL => w.u32(tx.revoke_all(wire::get_account(r)?)?),
             op::ROTATE => wire::put_token(w, &tx.rotate(get_str(r)?)?)?,
+            op::REVOKE_REUSED => wire::put_opt_account(w, tx.revoke_reused(get_str(r)?)?),
             op::SET_STANDING => {
                 let account = wire::get_account(r)?;
                 let standing = wire::get_standing(r)?;

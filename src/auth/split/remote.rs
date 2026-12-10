@@ -627,6 +627,14 @@ impl<'db> RemoteStaged<'db> {
         self.tx(op::ROTATE, |w| put_str(w, token), wire::get_token)
     }
 
+    pub(crate) fn revoke_reused(&mut self, token: &str) -> Result<Option<AccountId>> {
+        self.tx(
+            op::REVOKE_REUSED,
+            |w| put_str(w, token),
+            wire::get_opt_account,
+        )
+    }
+
     pub(crate) fn set_standing(
         &mut self,
         account: AccountId,

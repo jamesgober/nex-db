@@ -19,6 +19,10 @@ The root key from the operating system's credential store.
 - `Keys::vault(name)` (feature `vault`): the root key read from the operating system's own credential store under `name`, as 64 hexadecimal characters. Credential Manager on Windows (a generic credential), the Keychain on macOS (a generic password whose service is `name`), and systemd credentials on Linux and other Unix systems (`$CREDENTIALS_DIRECTORY/name`, from `LoadCredential=` or `LoadCredentialEncrypted=`). Only the name is in the configuration. A missing secret, a name the store cannot hold, or a secret of the wrong form keeps the database closed with `Error::KeyUnavailable`. With split auth the auth process reads the store itself, so the application never holds the key.
 - Built on key-vault 1.3's `OsFetch` with key-vault's default features off: the feature adds key-vault and no other crate to the build (checked with `cargo tree` on Windows, Linux, and macOS).
 
+### Fixed
+
+- wal-db 1.6 (from 1.5): after a failed sync, opening the log again in the same boot could acknowledge records that were not on the disk. nex-db now needs wal-db 1.6. No API or format change.
+
 ### Tests
 
 - `tests/keys_vault.rs` on each platform's own store (Windows through `cmdkey`, macOS through `security`, Linux by running again with `$CREDENTIALS_DIRECTORY` set): a database created with a stored key opens with it again, and not with another stored key, a missing name, a name the store cannot hold, a secret one byte short, or the default key file. With split auth the auth process reads the store, the application process loads no key, and a missing name keeps the database closed. On Linux an unset `$CREDENTIALS_DIRECTORY` is `KeyUnavailable`.

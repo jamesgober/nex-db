@@ -6,7 +6,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
-## [0.9.34] - 2026-12-09
+## [0.9.34] - 2026-12-10
 
 The root key from the operating system's credential store.
 

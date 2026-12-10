@@ -1,7 +1,7 @@
 //! File helpers: atomic replacement and the directory lock.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -183,8 +183,8 @@ fn lock_file(path: &Path) -> Result<File> {
         .map_err(|e| Error::storage("opening the lock file", e))?;
     match file.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(Error::Locked),
-        Err(fs::TryLockError::Error(e)) => {
+        Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Locked),
+        Err(std::fs::TryLockError::Error(e)) => {
             return Err(Error::storage("locking the database directory", e));
         }
     }
@@ -277,7 +277,7 @@ impl Drop for DirLock {
         if let Ok(Some(bytes)) = read_optional(&self.path) {
             let own = std::process::id().to_string();
             if std::str::from_utf8(&bytes).map(str::trim) == Ok(own.as_str()) {
-                let _ = fs::remove_file(&self.path);
+                let _ = std::fs::remove_file(&self.path);
             }
         }
     }
@@ -366,6 +366,7 @@ mod power_cut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

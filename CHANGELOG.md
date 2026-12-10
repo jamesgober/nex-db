@@ -20,6 +20,7 @@ Sessions rotated after every request no longer fill the session table.
 - `rotate` left a tombstone for every replaced token until the session's expiry. A session rotated after each device proof (every four minutes for 30 days) held about 10,800 entries, and a full table refuses new sessions with `Busy`. A session now keeps the two tokens it replaced last, for a day at most; an older one reads as `Unknown`.
 
 - A new database's directories (the database directory, `core`, `auth`, each realm's and space's) were created without syncing the directory holding them, and neither were the store directories lsm-db creates in them. On Linux and macOS a power cut soon after a database was created could take a whole directory with acknowledged commits in it. Each directory an open creates is now synced into its parent, the database directory's own name at every open, and each store's name after the store opens, in an open and in a restore. Windows was not affected: NTFS journals names.
+- `Keys::vault` on macOS: a program not yet allowed to read the Keychain item, or a locked keychain, made the open wait for an answer to the Keychain's prompt, forever for a service with no one at the screen. It is now `Error::KeyUnavailable` at once: nex-db needs key-vault 1.3.1, whose read turns prompts off for its one call (for the whole process, for that moment).
 - wal-db 1.6.1 (from 1.6.0): the log directory's name was synced only by the open that created it, and directories created above it never; a power cut could take the log directory with acknowledged records in it. nex-db now needs wal-db 1.6.1. No API or format change.
 
 ### Added
@@ -30,6 +31,7 @@ Sessions rotated after every request no longer fill the session table.
 
 - 200 rotations of one session leave three entries, also after a reopen (at most two more there, from before the close); the token replaced last is refused without ending the session, an older one reads as `Unknown`, and the one before the last ends the session and raises the event. The same through split auth.
 - Unit tests: a constant entry count over 60 rotations, the grace and the links, and the one-day limit at revoke and at restore.
+- `tests/keys_vault.rs` on macOS: a Keychain item the `security` tool stored, which this program needs approval to read, keeps the database closed with `KeyUnavailable` at once.
 - Power-cut tests on the simulated disk of the `outage` crash-test kit (`RUSTFLAGS="--cfg outage" cargo test --lib power_cut`): a new database's directories and an acknowledged file in them survive every state a power cut could leave, and a directory an earlier version created without syncing is made durable at the next open. Both failed before the fix. The crash-point sweep moves to `outage` 0.9.
 
 ## [0.9.34] - 2026-12-10
@@ -51,7 +53,7 @@ The root key from the operating system's credential store.
 
 ### Tests
 
-- `tests/keys_vault.rs` on each platform's own store (Windows through `cmdkey`, macOS through `security`, Linux by running again with `$CREDENTIALS_DIRECTORY` set): a database created with a stored key opens with it again, and not with another stored key, a missing name, a name the store cannot hold, a secret one byte short, or the default key file. With split auth the auth process reads the store, the application process loads no key, and a missing name keeps the database closed. On Linux an unset `$CREDENTIALS_DIRECTORY` is `KeyUnavailable`.
+- `tests/keys_vault.rs` on the platform's own store (Windows through `cmdkey`, Linux by running again with `$CREDENTIALS_DIRECTORY` set): a database created with a stored key opens with it again, and not with another stored key, a missing name, a name the store cannot hold, a secret one byte short, or the default key file. With split auth the auth process reads the store, the application process loads no key, and a missing name keeps the database closed. On Linux an unset `$CREDENTIALS_DIRECTORY` is `KeyUnavailable`. On macOS, where the Keychain asks before a test reads an item the `security` tool stored, a name it does not hold and refused names are `KeyUnavailable`; key-vault's own tests read the Keychain.
 
 ## [0.9.33] - 2026-12-09
 

@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.36] - 2026-12-10
+
+Later backups no longer hold writes while they read the backup's log.
+
 ### Changed
 
 - A later backup into a directory copies the commits already made while writes go on; writes wait only for the commits made meanwhile, the key files, and one sync. Before, writes waited while the backup's whole log was read again (it grows with every backup), the live log was read from its start, and the backup directory's name was flushed. Measured on Windows with a 20 MiB backup log in a debug build: the longest commit wait during the backup went from about 345 ms to about 100 ms.
@@ -19,6 +23,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - A later backup over a 20 MiB backup log reports the longest commit wait during it, and a commit never waits for the whole backup.
 - A crash-point sweep over a full backup and two later ones: after a crash at any point, the backup directory restores every commit the last backup that returned holds, and the next backup into it works.
+- A directory holding only a `LOCK` file takes a first backup; one whose lock is held is refused with `Error::Locked`.
 
 ## [0.9.35] - 2026-12-10
 
@@ -886,7 +891,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.35...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.36...HEAD
+[0.9.36]: https://github.com/jamesgober/nex-db/compare/v0.9.35...v0.9.36
 [0.9.35]: https://github.com/jamesgober/nex-db/compare/v0.9.34...v0.9.35
 [0.9.34]: https://github.com/jamesgober/nex-db/compare/v0.9.33...v0.9.34
 [0.9.33]: https://github.com/jamesgober/nex-db/compare/v0.9.32...v0.9.33

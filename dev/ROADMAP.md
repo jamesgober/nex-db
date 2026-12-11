@@ -172,6 +172,7 @@ What a first production deploy on a shared host needs.
 - [x] 0.9.33: `related(id, limit)`: declared relations, then shared terms from the term listing rows; a `related` field detaches a deleted entity by default (D-175).
 - [x] 0.9.36: a later backup copies commits before writes wait; one backup at a time per directory (D-180).
 - [x] 0.9.37: every revocation's tombstone ends a day after it at the latest (D-181).
+- [x] 0.9.38: `Memory::session_bytes`, the session table's heap (D-182).
 - [x] 0.9.35: rotation without growth: a session keeps the two tokens it replaced last, for a day at most; a kept one presented after its successor was used revokes the session (D-177). Directory names made durable at open, wal-db 1.6.1 (D-178). `Keys::vault` on macOS fails closed instead of waiting for a Keychain prompt, key-vault 1.3.1 (D-179).
 - [x] 0.9.34: `Keys::vault(name)` behind feature `vault`: the root key from Credential Manager, the Keychain, or systemd credentials through key-vault 1.3's `OsFetch`; no crate but key-vault added (D-176).
 - [x] 0.9.32: assets: the `Asset` builder, `Entry::asset()`, `assets_with_hash` from keyed hash rows written with the head, and variants deleted with their original (D-174).

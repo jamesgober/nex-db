@@ -55,6 +55,7 @@ pub struct Memory {
     pub(crate) snapshot_keys: usize,
     pub(crate) snapshot_bytes: usize,
     pub(crate) sessions: usize,
+    pub(crate) session_bytes: usize,
     pub(crate) stores: usize,
     pub(crate) store_buffer_bytes: usize,
     pub(crate) store_write_buffer_bytes: usize,
@@ -203,6 +204,19 @@ impl Memory {
     #[must_use]
     pub const fn sessions(&self) -> usize {
         self.sessions
+    }
+
+    /// The heap the session tables hold, estimated: the
+    /// [`sessions`](Self::sessions) and revocation tombstones in their
+    /// cells (a payload past 56 bytes in a block of its own), the index
+    /// over them, the timers that reclaim them, the per-account index,
+    /// device bindings, and the links between rotated tokens. Cells and
+    /// index stay allocated when entries go and are reused, so this follows
+    /// the most entries held at once, as the process's heap does. The
+    /// allocator's own overhead is not counted. Since 0.9.38.
+    #[must_use]
+    pub const fn session_bytes(&self) -> usize {
+        self.session_bytes
     }
 
     /// Stores open (one per realm and per space).

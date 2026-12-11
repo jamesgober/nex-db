@@ -793,6 +793,36 @@ impl SessionTable {
         self.table.len()
     }
 
+    /// The heap the table holds, estimated: the cells, index, extension
+    /// blocks, and bookkeeping of the entries (allocated, used or not), the
+    /// timer wheel, the per-account index, the bindings, and the rotation
+    /// links. A hash map is counted by its buckets (a key, a value, and a
+    /// control byte each); the allocator's own overhead is not counted.
+    /// Takes each lock in turn, never two at once; visits each account in
+    /// the per-account index, nothing else per entry.
+    pub(crate) fn memory(&self) -> usize {
+        fn map<K, V>(map: &HashMap<K, V>) -> usize {
+            // The map keeps at most seven of every eight buckets full.
+            map.capacity().div_ceil(7) * 8 * (std::mem::size_of::<(K, V)>() + 1)
+        }
+        let table = self.table.memory();
+        let writer = {
+            let w = self.writer();
+            w.wheel.memory()
+                + map(&w.accounts)
+                + w.accounts
+                    .values()
+                    .map(|places| places.capacity() * std::mem::size_of::<u64>())
+                    .sum::<usize>()
+        };
+        let bindings = map(&self.bindings());
+        let links = {
+            let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
+            map(&links.next) + map(&links.prev)
+        };
+        table + writer + bindings + links
+    }
+
     /// Every entry, for a checkpoint: the digest, the slot, and a time (when
     /// a live session was last used; until when a tombstone is kept).
     pub(crate) fn snapshot(&self) -> Vec<([u8; 32], Slot, u64)> {
@@ -1261,5 +1291,52 @@ mod tests {
             table.get(&digest(1)),
             Some(Slot::Revoked(RevokeReason::Revoked))
         );
+    }
+
+    /// A digest spread like a MAC output, from a wider number.
+    fn wide(n: u64) -> [u8; 32] {
+        let mut d = [0; 32];
+        for (i, chunk) in d.chunks_exact_mut(8).enumerate() {
+            let word = (n + 1)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(16 * i as u32);
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn test_memory_follows_the_most_entries_held() {
+        let table = table();
+        let empty = table.memory();
+        let long = Session {
+            expires_ms: 30 * TOMBSTONE_MS,
+            ..session()
+        };
+        for n in 0..5_000u64 {
+            table.insert(wide(n), long, 0).unwrap();
+        }
+        let full = table.memory();
+        // At least a cell, an index slot, and a timer per entry.
+        assert!(full - empty >= 5_000 * (24 + 8 * WORDS + 4 + 16), "{full}");
+        // Tombstones hold what their sessions held; a timer each more.
+        for n in 0..5_000u64 {
+            table.revoke(wide(n), RevokeReason::Revoked, 500).unwrap();
+        }
+        let revoked = table.memory();
+        assert!(revoked >= full, "{revoked} < {full}");
+        // Reclaimed, the cells stay allocated (a list of the free ones
+        // grows, a few bytes each), and new entries reuse them.
+        assert_eq!(table.reclaim(500 + TOMBSTONE_MS + TICK_MS), 5_000);
+        let reclaimed = table.memory();
+        assert!(
+            reclaimed >= revoked && reclaimed <= revoked + 5_000 * 16,
+            "{reclaimed}"
+        );
+        for n in 5_000..10_000u64 {
+            table.insert(wide(n), long, 0).unwrap();
+        }
+        let again = table.memory();
+        assert!(again <= reclaimed + reclaimed / 10, "{again} > {reclaimed}");
     }
 }

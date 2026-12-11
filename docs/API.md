@@ -209,7 +209,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
 | `.max_snapshot_age(Duration)` | planned (fixed at the default until then) | 60 s |
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes | 0.3 | 64 MiB |
-| `.max_sessions(n)`: sessions and revocations held at once; past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
+| `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | planned (fixed at the defaults until then) | 4,096; one per CPU |
 | `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |
 | `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
@@ -500,6 +500,16 @@ assert_eq!(db.auth().validate("not a token")?, Validation::Malformed);
 
 Every outcome except `Valid` means the caller is a guest. The reason is there
 so an application can score suspicious traffic.
+
+A revoked token reads as `Revoked { reason }` for a day after the revocation
+(never past its session's expiry) and as `Unknown` after; its entry in the
+session table goes then. Since 0.9.37 this holds for every reason; before,
+only a rotated token's entry ended after a day, and a sign-out, a sign-out
+everywhere, an erasure, or a displaced session held its entry until the
+session's absolute expiry, past its idle limit and counted against
+`max_sessions`. The entry only says why the token stopped working: tokens are
+random and a revocation is always applied after the issue it ends, so no
+replay, restore, or replica can bring the session back once the entry is gone.
 
 `Session` gives `account()`, `created_at()`, `expires_at()`, from 0.3
 `idle_limit()`, `recheck_at()`, and `payload() -> &[u8]`, and from 0.9 `id()`:

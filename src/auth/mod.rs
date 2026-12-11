@@ -3401,9 +3401,13 @@ impl Engine for AuthEngine {
                         .revoke(digest, reason, at_ms)
                         .map_err(|_| table_full())?;
                 }
-                Op::RaiseEpoch { account, epoch, .. } => {
+                Op::RaiseEpoch {
+                    account,
+                    epoch,
+                    at_ms,
+                } => {
                     self.epochs.raise(account, epoch);
-                    self.sessions.raise(account, epoch);
+                    self.sessions.raise(account, epoch, at_ms);
                 }
                 Op::CreateAccount { .. }
                 | Op::CreateSealedAccount { .. }
@@ -5240,7 +5244,9 @@ impl AuthTx<'_, '_> {
 
     /// Revoke the session `token` names. Returns `true` when a session was
     /// revoked, `false` when the token names no session or one already
-    /// revoked. A revoked session never validates again. A decoy answers
+    /// revoked. A revoked session never validates again; its token reads as
+    /// [`Validation::Revoked`] for a day (never past the session's expiry)
+    /// and as [`Validation::Unknown`] after. A decoy answers
     /// `false`, as a token never issued would, and stays planted;
     /// [`Auth::revoke`] also raises [`SecurityEvent::DecoyPresented`] for it.
     ///

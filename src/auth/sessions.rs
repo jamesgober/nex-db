@@ -5,7 +5,8 @@
 //! inline, the rest in an extension block). Each slot keeps its last use in
 //! the word readers may raise, saved by checkpoints. The timer wheel
 //! reclaims a slot when its time passes: a session at its expiry (or idle
-//! limit), a tombstone when its session would have expired.
+//! limit), a tombstone a day after it was made or at its session's expiry,
+//! whichever is first.
 //!
 //! The table is read-latest by design: a revocation is visible to every
 //! reader at once, so no snapshot can revive a revoked session. Signing an
@@ -55,8 +56,13 @@ const NO_BINDING: Bound = Bound {
     every_ms: 0,
 };
 
-/// How long a tombstone of a session whose expiry is unknown is kept, and
-/// the longest a rotated token's tombstone is kept (0.9.35).
+/// The longest a tombstone is kept: a day from when it was made, never
+/// past its session's expiry (for a rotated token from 0.9.35, for every
+/// reason from 0.9.37). A tombstone only says why a token stopped working.
+/// It never keeps a session from coming back: tokens are random, and a
+/// revocation is logged after the issue it ends, so every replay, restore,
+/// and replica applies the two in that order; once the tombstone is gone
+/// the token reads as unknown.
 const TOMBSTONE_MS: u64 = 24 * 60 * 60 * 1000;
 /// Tokens a rotation replaced that are kept per session, as tombstones
 /// linked to the session's current token: one more rotation removes the
@@ -535,10 +541,10 @@ impl SessionTable {
             encode_live(&session)
         } else {
             let reason = ended_by(epoch);
-            (
-                encode_revoked(session.account, reason, session.expires_ms),
-                None,
-            )
+            let until = session
+                .expires_ms
+                .min(session.created_ms.saturating_add(TOMBSTONE_MS));
+            (encode_revoked(session.account, reason, until), None)
         };
         match self.table.insert(&digest, &words, ext.as_ref(), seen) {
             Ok(at) => {
@@ -598,9 +604,9 @@ impl SessionTable {
         }
     }
 
-    /// Replace the session with a tombstone, kept until the session would
-    /// have expired (or a day, when it is not known). `now_ms` is the
-    /// revocation's own time, so a replay keeps the same tombstone.
+    /// Replace the session with a tombstone, kept a day from `now_ms` and
+    /// never past the session's expiry. `now_ms` is the revocation's own
+    /// time, so a replay keeps the same tombstone.
     pub(crate) fn revoke(
         &self,
         digest: [u8; 32],
@@ -620,18 +626,14 @@ impl SessionTable {
                     w.unindex(account, found.at);
                     self.unbind(&digest, &found.words);
                 }
-                // The wheel's timer for the slot is no later than the
-                // session's expiry; it is set again when it fires. A rotated
-                // token's tombstone ends a day after the rotation at the
-                // latest (0.9.35): before, a session proven every few
-                // minutes kept one per rotation for its whole life.
-                let until = if reason == RevokeReason::Rotated {
-                    let until = found.words[3].min(now_ms.saturating_add(TOMBSTONE_MS));
-                    let _ = w.wheel.insert(until, found.at.to_u64());
-                    until
-                } else {
-                    found.words[3]
-                };
+                // A tombstone ends a day after the revocation at the latest:
+                // for a rotated token from 0.9.35 (a session proven every
+                // few minutes kept one per rotation for its whole life), for
+                // every reason from 0.9.37 (a sign-out held its slot for the
+                // session's whole lifetime, past its idle limit). The slot's
+                // earlier timer may be later than that, so set one at the end.
+                let until = found.words[3].min(now_ms.saturating_add(TOMBSTONE_MS));
+                let _ = w.wheel.insert(until, found.at.to_u64());
                 let words = encode_revoked(account, reason, until);
                 let _ = self.table.update(found.at, &words, None);
                 Ok(())
@@ -640,9 +642,10 @@ impl SessionTable {
         }
     }
 
-    /// The account was signed out everywhere at `epoch`: every live session
-    /// it has from an earlier epoch becomes a tombstone.
-    pub(crate) fn raise(&self, account: AccountId, epoch: u32) {
+    /// The account was signed out everywhere (or erased) at `epoch`, at
+    /// `now_ms`: every live session it has from an earlier epoch becomes a
+    /// tombstone, kept as [`revoke`](Self::revoke) keeps one.
+    pub(crate) fn raise(&self, account: AccountId, epoch: u32, now_ms: u64) {
         let mut w = self.writer();
         let Some(places) = w.accounts.remove(&account) else {
             return;
@@ -655,8 +658,10 @@ impl SessionTable {
             };
             match decode(&found.words, found.ext.as_ref()) {
                 Some(Slot::Live(session)) if session.epoch < epoch => {
-                    let words = encode_revoked(account, ended_by(epoch), session.expires_ms);
+                    let until = session.expires_ms.min(now_ms.saturating_add(TOMBSTONE_MS));
+                    let words = encode_revoked(account, ended_by(epoch), until);
                     let _ = self.table.update(at, &words, None);
+                    let _ = w.wheel.insert(until, place);
                     self.unbind(&digest, &found.words);
                 }
                 Some(Slot::Live(_)) => kept.push(place),
@@ -809,9 +814,10 @@ impl SessionTable {
 
     /// Put an entry back as a checkpoint held it, with its time (see
     /// [`snapshot`](Self::snapshot)); `epoch` is the account's current one.
-    /// A rotated token's tombstone is kept a day from `now_ms` at most, so
-    /// the ones a checkpoint before 0.9.35 holds (one per rotation, each
-    /// until its session's expiry) drain within a day.
+    /// A tombstone is kept a day from `now_ms` at most, so the ones a
+    /// checkpoint from an earlier version holds (each until its session's
+    /// expiry: rotated ones before 0.9.35, the rest before 0.9.37) drain
+    /// within a day.
     pub(crate) fn restore(
         &self,
         digest: [u8; 32],
@@ -824,11 +830,7 @@ impl SessionTable {
             Slot::Live(session) => self.put(digest, session, time, epoch),
             Slot::Revoked(reason) => {
                 let mut w = self.writer();
-                let time = if reason == RevokeReason::Rotated {
-                    time.min(now_ms.saturating_add(TOMBSTONE_MS))
-                } else {
-                    time
-                };
+                let time = time.min(now_ms.saturating_add(TOMBSTONE_MS));
                 self.put_tombstone(&mut w, digest, reason, time)
             }
             Slot::Decoy => self.plant_decoy(digest),
@@ -1003,7 +1005,7 @@ mod tests {
         let account = AccountId::from_bytes([7; 16]);
         table.insert(digest(1), session(), 0).unwrap();
         table.insert(digest(2), session(), 0).unwrap();
-        table.raise(account, 1);
+        table.raise(account, 1, 5);
         let out = Some(Slot::Revoked(RevokeReason::SignedOutEverywhere));
         assert_eq!(table.get(&digest(1)), out);
         assert_eq!(table.get(&digest(2)), out);
@@ -1072,7 +1074,7 @@ mod tests {
         table.evict(digest(2));
         assert_eq!(table.bindings_len(), 3);
         // Signed out everywhere: both of the account's.
-        table.raise(AccountId::from_bytes([7; 16]), 1);
+        table.raise(AccountId::from_bytes([7; 16]), 1, 5);
         assert_eq!(table.bindings_len(), 1);
         // Expired: the wheel takes the last.
         assert_eq!(table.reclaim(20_000), 5);
@@ -1187,49 +1189,66 @@ mod tests {
     }
 
     #[test]
-    fn test_a_rotated_tombstone_ends_a_day_after_the_rotation() {
+    fn test_every_tombstone_ends_a_day_after_it_was_made() {
         let table = table();
+        let account = AccountId::from_bytes([7; 16]);
         let long = Session {
             expires_ms: 30 * TOMBSTONE_MS,
             ..session()
         };
-        table.insert(digest(1), long, 0).unwrap();
-        table.revoke(digest(1), RevokeReason::Rotated, 500).unwrap();
-        table.insert(digest(2), long, 0).unwrap();
-        table.revoke(digest(2), RevokeReason::Revoked, 500).unwrap();
+        let reasons = [
+            RevokeReason::Rotated,
+            RevokeReason::Revoked,
+            RevokeReason::Displaced,
+        ];
+        for (n, reason) in (1..).zip(reasons) {
+            table.insert(digest(n), long, 0).unwrap();
+            table.revoke(digest(n), reason, 500).unwrap();
+        }
+        // Signed out everywhere at the same time.
+        table.insert(digest(4), long, 0).unwrap();
+        table.raise(account, 1, 500);
+        // Issued before a sign-out everywhere, applied after it: a day from
+        // its creation.
+        let late = Session {
+            created_ms: 500,
+            ..long
+        };
+        table.insert(digest(5), late, 1).unwrap();
+        // A short session's tombstone still ends at its expiry.
+        table.insert(digest(6), session(), 1).unwrap();
+        table.revoke(digest(6), RevokeReason::Revoked, 500).unwrap();
+        assert_eq!(table.len(), 6);
+        assert_eq!(table.reclaim(20_000), 1);
+        assert_eq!(table.get(&digest(6)), None);
         assert_eq!(table.reclaim(500 + TOMBSTONE_MS - 1), 0);
-        assert_eq!(table.reclaim(500 + TOMBSTONE_MS + TICK_MS), 1);
-        assert_eq!(table.get(&digest(1)), None);
-        // Another reason keeps its tombstone until the session's expiry.
         assert_eq!(
             table.get(&digest(2)),
             Some(Slot::Revoked(RevokeReason::Revoked))
         );
-        // A checkpoint's rotated tombstones (as before 0.9.35, one per
-        // rotation until the session's expiry) are kept a day from the
-        // restore at most.
+        assert_eq!(
+            table.get(&digest(4)),
+            Some(Slot::Revoked(RevokeReason::SignedOutEverywhere))
+        );
+        // The wheel rounds up to its next tick.
+        assert_eq!(table.reclaim(500 + TOMBSTONE_MS + TICK_MS), 5);
+        assert_eq!(table.len(), 0);
+        // Revoking a tombstone again never makes it last longer.
+        table.insert(digest(7), long, 0).unwrap();
+        table.revoke(digest(7), RevokeReason::Revoked, 500).unwrap();
+        table.revoke(digest(7), RevokeReason::Revoked, 900).unwrap();
+        assert_eq!(table.reclaim(500 + TOMBSTONE_MS + TICK_MS), 1);
+        // A checkpoint's tombstones from an earlier version (each until its
+        // session's expiry) are kept a day from the restore at most.
         let other = SessionTable::new(10_000, 0);
-        other
-            .restore(
-                digest(3),
-                Slot::Revoked(RevokeReason::Rotated),
-                30 * TOMBSTONE_MS,
-                0,
-                100,
-            )
-            .unwrap();
-        other
-            .restore(
-                digest(4),
-                Slot::Revoked(RevokeReason::Revoked),
-                30 * TOMBSTONE_MS,
-                0,
-                100,
-            )
-            .unwrap();
-        let _ = other.reclaim(100 + TOMBSTONE_MS + TICK_MS);
-        assert_eq!(other.get(&digest(3)), None);
-        assert!(other.get(&digest(4)).is_some());
+        for (n, reason) in (8..).zip(reasons) {
+            other
+                .restore(digest(n), Slot::Revoked(reason), 30 * TOMBSTONE_MS, 0, 100)
+                .unwrap();
+        }
+        assert_eq!(other.reclaim(100 + TOMBSTONE_MS - 1), 0);
+        assert_eq!(other.reclaim(100 + TOMBSTONE_MS + TICK_MS), 3);
+        assert_eq!(other.len(), 0);
     }
 
     #[test]

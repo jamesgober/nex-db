@@ -3401,9 +3401,13 @@ impl Engine for AuthEngine {
                         .revoke(digest, reason, at_ms)
                         .map_err(|_| table_full())?;
                 }
-                Op::RaiseEpoch { account, epoch, .. } => {
+                Op::RaiseEpoch {
+                    account,
+                    epoch,
+                    at_ms,
+                } => {
                     self.epochs.raise(account, epoch);
-                    self.sessions.raise(account, epoch);
+                    self.sessions.raise(account, epoch, at_ms);
                 }
                 Op::CreateAccount { .. }
                 | Op::CreateSealedAccount { .. }
@@ -5240,7 +5244,9 @@ impl AuthTx<'_, '_> {
 
     /// Revoke the session `token` names. Returns `true` when a session was
     /// revoked, `false` when the token names no session or one already
-    /// revoked. A revoked session never validates again. A decoy answers
+    /// revoked. A revoked session never validates again; its token reads as
+    /// [`Validation::Revoked`] for a day (never past the session's expiry)
+    /// and as [`Validation::Unknown`] after. A decoy answers
     /// `false`, as a token never issued would, and stays planted;
     /// [`Auth::revoke`] also raises [`SecurityEvent::DecoyPresented`] for it.
     ///
@@ -9139,5 +9145,197 @@ mod tests {
         // Another key does not verify it either.
         assert!(audit::verify_file(&chain, &[9; 32]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The engine behind an embedded database's or a replica's auth.
+    fn local_engine<'a>(auth: &Auth<'a>) -> &'a AuthEngine {
+        #[allow(irrefutable_let_patterns)]
+        let AuthRef::Local(engine) = auth.engine else {
+            unreachable!("an embedded database")
+        };
+        engine
+    }
+
+    /// Two days on: every tombstone made now has gone (D-181), and a
+    /// 30-day session has not.
+    fn age(auth: &Auth<'_>) {
+        let _ = local_engine(auth)
+            .sessions
+            .reclaim(now_ms() + 2 * 24 * 60 * 60 * 1000);
+    }
+
+    /// The tokens of [`revoked_pair`]: two revoked 30-day sessions and a
+    /// live one.
+    struct Tokens {
+        early: Token,
+        late: Token,
+        live: Token,
+    }
+
+    impl Tokens {
+        /// Neither revoked token validates; the live one does. With
+        /// `aged`, the revoked ones have no tombstone left.
+        fn check(&self, auth: &Auth<'_>, aged: bool, path: &str) {
+            for token in [&self.early, &self.late] {
+                let validation = auth.validate(token).unwrap();
+                if aged {
+                    assert_eq!(validation, Validation::Unknown, "{path}");
+                } else {
+                    assert!(
+                        matches!(validation, Validation::Revoked { .. }),
+                        "{path}: {validation:?}"
+                    );
+                }
+            }
+            assert!(
+                matches!(auth.validate(&self.live).unwrap(), Validation::Valid(_)),
+                "{path}"
+            );
+        }
+
+        /// [`check`](Self::check) as found (`replayed`: the revocations were
+        /// applied again, so their tombstones are back for a day), then two
+        /// days on.
+        fn check_then_age(&self, auth: &Auth<'_>, replayed: bool, path: &str) {
+            self.check(auth, !replayed, path);
+            age(auth);
+            self.check(auth, true, path);
+        }
+    }
+
+    /// A database at `dir` with a backup at `before` taken before any
+    /// session, then: `early` issued, a session checkpoint holding it live
+    /// copied to `live_checkpoint`, `early` revoked, and `late` issued and
+    /// revoked after that checkpoint. Every session lives 30 days, so one
+    /// brought back would validate.
+    fn revoked_pair(dir: &Path, before: &Path, live_checkpoint: &Path) -> (Database, Tokens) {
+        let db = crate::open(dir).unwrap();
+        let pw = db.auth().hash_password("pw").unwrap();
+        let ann = db.auth().create_account("ann@example.com", &pw).unwrap();
+        let _ = db.backup(before).unwrap();
+        let early = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let live = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let engine = local_engine(&db.auth());
+        engine
+            .save_sessions(engine.sessions_through.load(Ordering::Acquire))
+            .unwrap();
+        let _ = std::fs::copy(&engine.sessions_file, live_checkpoint).unwrap();
+        assert!(db.auth().revoke(&early).unwrap());
+        let late = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        assert!(db.auth().revoke(&late).unwrap());
+        let tokens = Tokens { early, late, live };
+        tokens.check(&db.auth(), false, "revoked");
+        (db, tokens)
+    }
+
+    /// A revoked session's tombstone goes a day after the revocation
+    /// (D-181). Once it has gone the token reads `Unknown`, and no path
+    /// that rebuilds the session table brings the session back: the table
+    /// lives in memory, rebuilt from the session checkpoint and the log
+    /// after it, and a revocation is always logged after the issue it ends.
+    /// A restore to a point before the revocation brings it back, as it
+    /// should; that is not tried here.
+    #[test]
+    fn test_a_revoked_session_never_comes_back_once_its_tombstone_is_gone() {
+        let root = std::env::temp_dir().join(format!(
+            "nex-db-tombstone-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let at = |name: &str| root.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A compaction: a checkpoint, the log cut, the stores compacted.
+        {
+            let (db, tokens) =
+                revoked_pair(&at("compact"), &at("compact.bak"), &at("compact.ckpt"));
+            age(&db.auth());
+            tokens.check(&db.auth(), true, "aged");
+            db.compact().unwrap();
+            tokens.check(&db.auth(), true, "compacted");
+            drop(db);
+            let db = crate::open(at("compact")).unwrap();
+            tokens.check_then_age(&db.auth(), false, "reopened after a compaction");
+        }
+
+        // A reopen whose checkpoint was written after the tombstones went,
+        // over a log that still holds every issue and revocation (a clean
+        // close keeps the whole log).
+        {
+            let (db, tokens) = revoked_pair(&at("after"), &at("after.bak"), &at("after.ckpt"));
+            age(&db.auth());
+            drop(db);
+            let db = crate::open(at("after")).unwrap();
+            tokens.check_then_age(&db.auth(), false, "checkpoint after the tombstones went");
+        }
+
+        // A reopen that replays the whole log: no session checkpoint.
+        {
+            let (db, tokens) = revoked_pair(&at("start"), &at("start.bak"), &at("start.ckpt"));
+            age(&db.auth());
+            let file = local_engine(&db.auth()).sessions_file.clone();
+            drop(db);
+            std::fs::remove_file(&file).unwrap();
+            let db = crate::open(at("start")).unwrap();
+            tokens.check_then_age(&db.auth(), true, "replay from the start of the log");
+        }
+
+        // A reopen from a checkpoint that holds `early` live: a crash after
+        // the revocations, before the next checkpoint.
+        {
+            let (db, tokens) = revoked_pair(&at("crash"), &at("crash.bak"), &at("crash.ckpt"));
+            age(&db.auth());
+            let file = local_engine(&db.auth()).sessions_file.clone();
+            drop(db);
+            let _ = std::fs::copy(at("crash.ckpt"), &file).unwrap();
+            let db = crate::open(at("crash")).unwrap();
+            tokens.check_then_age(
+                &db.auth(),
+                true,
+                "replay from a checkpoint before the revocation",
+            );
+        }
+
+        // Backups taken after the revocations, restored; and a replica
+        // made from a backup taken before any session, catching up.
+        {
+            let (db, tokens) = revoked_pair(&at("primary"), &at("base"), &at("primary.ckpt"));
+            let _ = crate::restore(at("base"), at("replica"), crate::RestorePoint::Latest).unwrap();
+            // The base again: a later backup, its log holding the issues and
+            // the revocations.
+            let _ = db.backup(at("base")).unwrap();
+            let _ = db.backup(at("revoked.bak")).unwrap();
+            age(&db.auth());
+            let _ = db.backup(at("aged.bak")).unwrap();
+            for (backup, replayed, path) in [
+                (
+                    "base",
+                    true,
+                    "a later backup over a base before the sessions",
+                ),
+                ("revoked.bak", true, "a backup with the tombstones"),
+                (
+                    "aged.bak",
+                    false,
+                    "a backup taken after the tombstones went",
+                ),
+            ] {
+                let into = at(&format!("{backup}.restored"));
+                let _ = crate::restore(at(backup), &into, crate::RestorePoint::Latest).unwrap();
+                let restored = crate::open(&into).unwrap();
+                tokens.check_then_age(&restored.auth(), replayed, path);
+            }
+            let replica = crate::open_replica(at("replica")).unwrap();
+            loop {
+                let mut shipment = Vec::new();
+                let shipped = db.ship(replica.position(), &mut shipment).unwrap();
+                let _ = replica.receive(&mut shipment.as_slice()).unwrap();
+                if shipped == db.position() {
+                    break;
+                }
+            }
+            tokens.check_then_age(&replica.auth(), true, "a replica caught up");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

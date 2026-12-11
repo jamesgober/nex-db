@@ -596,6 +596,10 @@ pub enum Validation {
     /// The session's lifetime has passed.
     Expired,
     /// The session was revoked. A revoked session never validates again.
+    /// Its token reads as `Revoked` for a day after the revocation (never
+    /// past the session's expiry; for every reason since 0.9.37, before
+    /// that only for [`RevokeReason::Rotated`]) and as
+    /// [`Unknown`](Self::Unknown) after.
     Revoked {
         /// Why it was revoked.
         reason: RevokeReason,

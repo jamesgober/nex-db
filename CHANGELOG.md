@@ -6,6 +6,23 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.37] - 2026-12-11
+
+A signed-out session no longer holds its place in the session table for its whole lifetime.
+
+### Upgrading
+
+- No format change and no one-way step: 0.9.36 opens a database 0.9.37 wrote. Revocations an older version left (each until its session's expiry) are kept at most a day after the first open with 0.9.37.
+- A revoked token reads as `Revoked { reason }` for a day after the revocation and as `Unknown` after, for every reason. Before, only a rotated token turned `Unknown` after a day; the rest read as `Revoked` until the session's expiry.
+
+### Fixed
+
+- A sign-out (`revoke`), a sign-out everywhere, an erased account, or a session displaced under `max_per_account` kept its entry in the session table until the session's absolute expiry (30 days by default), long after a live session would have been reclaimed at its idle limit (7 days by default), and each one counted against `max_sessions`. A site that signs users in and out grew by about 1 KiB of memory per sign-out for a month. Every revocation's entry now ends a day after it at the latest, never past the session's expiry, as a rotated token's has since 0.9.35.
+
+### Tests
+
+- Once a revoked 30-day session's entry has gone, its token reads `Unknown` and never validates again: after a compaction, after a reopen from a checkpoint written later, from one holding the session live, or from no checkpoint at all, after a restore of a backup taken after the revocation, and on a replica catching up. A restore to a point before the revocation brings the session back, as it should.
+
 ## [0.9.36] - 2026-12-10
 
 Later backups no longer hold writes while they read the backup's log.
@@ -893,7 +910,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.36...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.37...HEAD
+[0.9.37]: https://github.com/jamesgober/nex-db/compare/v0.9.36...v0.9.37
 [0.9.36]: https://github.com/jamesgober/nex-db/compare/v0.9.35...v0.9.36
 [0.9.35]: https://github.com/jamesgober/nex-db/compare/v0.9.34...v0.9.35
 [0.9.34]: https://github.com/jamesgober/nex-db/compare/v0.9.33...v0.9.34

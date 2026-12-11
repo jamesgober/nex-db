@@ -817,6 +817,7 @@ impl Builder {
     /// Most sessions (and revocation tombstones) the auth engine holds at
     /// once (default 1,000,000; at most 4,294,967,295). Past it, issuing a
     /// session fails with [`Error::Busy`] until expired ones are reclaimed.
+    /// A revocation is held a day at most, never past its session's expiry.
     /// Memory follows the sessions held, not this limit, so a high limit
     /// costs nothing until it is used; the limit keeps a flood of sign-ins
     /// from taking all of it. One account holds at most 1,000 live sessions

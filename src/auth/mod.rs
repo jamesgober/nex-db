@@ -3500,6 +3500,7 @@ impl Engine for AuthEngine {
 
     fn memory(&self, out: &mut crate::observe::Memory) {
         out.sessions += self.sessions.len();
+        out.session_bytes += self.sessions.memory();
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
         crate::engine::add_store(out, &self.accounts);

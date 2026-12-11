@@ -6,6 +6,19 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.38] - 2026-12-11
+
+The memory report gives the session table's heap.
+
+### Added
+
+- `Memory::session_bytes`: the heap the session tables hold, estimated: the sessions and revocation entries `sessions` counts, the index over them, the timers that reclaim them, the per-account index, device bindings, and the links between rotated tokens. Freed cells are kept for reuse, so it follows the most entries held at once, as the process's heap does; the allocator's own overhead is not counted. A process that judges its heap can now subtract the session table, which grows with sign-ins and with revocations kept for a day. One reading of `Database::memory` with 20,000 entries took about 2 µs in a release build on Windows.
+
+### Tests
+
+- With 20,000 sessions, half of them revoked, `session_bytes` counts 374 bytes an entry where the counting allocator shows 438 held by the database (the rest is the log's and the stores'); the test requires it between half the heap held and all of it.
+- The session table's own figure grows with entries, moves only by its list of free cells when they are reclaimed, and barely moves while new entries reuse those cells.
+
 ## [0.9.37] - 2026-12-11
 
 A signed-out session no longer holds its place in the session table for its whole lifetime.
@@ -910,7 +923,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.37...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.38...HEAD
+[0.9.38]: https://github.com/jamesgober/nex-db/compare/v0.9.37...v0.9.38
 [0.9.37]: https://github.com/jamesgober/nex-db/compare/v0.9.36...v0.9.37
 [0.9.36]: https://github.com/jamesgober/nex-db/compare/v0.9.35...v0.9.36
 [0.9.35]: https://github.com/jamesgober/nex-db/compare/v0.9.34...v0.9.35

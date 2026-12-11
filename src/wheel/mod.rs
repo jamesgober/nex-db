@@ -85,6 +85,13 @@ impl<T> Wheel<T> {
         self.len
     }
 
+    /// Heap bytes the wheel holds: its timer nodes (used or free; a freed
+    /// node is reused, never returned) and its list heads.
+    pub(crate) fn memory(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<Node<T>>()
+            + self.heads.capacity() * std::mem::size_of::<u32>()
+    }
+
     /// Set a timer for `due_ms` carrying `value`.
     pub(crate) fn insert(&mut self, due_ms: u64, value: T) -> Timer {
         // Round up: a timer never fires early. Past the span it fires at the

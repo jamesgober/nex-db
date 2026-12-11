@@ -19,6 +19,10 @@ A signed-out session no longer holds its place in the session table for its whol
 
 - A sign-out (`revoke`), a sign-out everywhere, an erased account, or a session displaced under `max_per_account` kept its entry in the session table until the session's absolute expiry (30 days by default), long after a live session would have been reclaimed at its idle limit (7 days by default), and each one counted against `max_sessions`. A site that signs users in and out grew by about 1 KiB of memory per sign-out for a month. Every revocation's entry now ends a day after it at the latest, never past the session's expiry, as a rotated token's has since 0.9.35.
 
+### Tests
+
+- Once a revoked 30-day session's entry has gone, its token reads `Unknown` and never validates again: after a compaction, after a reopen from a checkpoint written later, from one holding the session live, or from no checkpoint at all, after a restore of a backup taken after the revocation, and on a replica catching up. A restore to a point before the revocation brings the session back, as it should.
+
 ## [0.9.36] - 2026-12-10
 
 Later backups no longer hold writes while they read the backup's log.

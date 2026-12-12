@@ -26,6 +26,7 @@ A publish can write a draft's fields once instead of twice.
 - With the feature off, a head encodes to the same bytes as 0.9.38's encoding of it (a golden test taken from that version); 0.9.38 itself refuses a database with the feature on as made by a newer nex-db.
 - Marked drafts read back through a path move, an edit, a translation, an unpublish, a revert, a reopen, a delete seen from an earlier snapshot, a replica, and a restore. A mark is refused when its revision is missing, its draft is not published, or its byte is unknown.
 - Built with `--cfg nex_draft_marks`, every head is written with marks: the whole test suite passes that way too, and CI runs it.
+- `test_scheduled_publishing_fires_on_time` no longer races the clock: it checked that a schedule due 800 ms ahead had not fired right after a reopen, which a slow runner's reopen could outlast. The schedule is now 3 s ahead, the check runs only while well before it, and every wait allows 20 s.
 
 ## [0.9.38] - 2026-12-11
 

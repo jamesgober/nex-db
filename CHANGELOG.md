@@ -6,6 +6,27 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.39] - 2026-12-12
+
+A publish can write a draft's fields once instead of twice.
+
+### Upgrading
+
+- Nothing changes until `Database::enable(Feature::DraftReferences)` is called. Without it, heads are written byte for byte as 0.9.38 wrote them.
+- Enabling it is a one-way step for older versions: 0.9.29 to 0.9.38 report the database as made by a newer nex-db (`NewerFormat`, NEX-1015), 0.9.28 and older as corrupt. It is not corrupt; it needs 0.9.39 or later. Take a backup first.
+
+### Added
+
+- `Feature::DraftReferences`: a draft that has not changed since it was published is stored as a mark naming its published revision, in place of a second copy of its fields. A publish then writes the fields once, in the revision, and a head carries only the drafts that differ from what their locale publishes. A change to a draft's fields stores them again; a change of its path alone does not.
+- Benchmarks `content/draft_read` and `content/draft_read_references`: a draft read of a 4 KiB page took 5.9 µs, and 8.9 µs with draft references on, which reads the marked revision too. Published reads do not read drafts and are unchanged.
+
+### Tests
+
+- Log bytes measured (`tests/write_cost.rs`, run by name): saving then publishing a 267 KiB field writes 802 KiB to the log without the feature and 535 KiB with it; saving and publishing it in one commit writes 535 KiB and 267 KiB. A save of a 1,200-byte body writes about 1,470 bytes either way. On ext4 about 5,550 bytes of disk writes are charged to the process for that save (`/proc/self/io`): each commit's flush writes at least one 4 KiB page. The file system's journal comes on top and is not counted there.
+- With the feature off, a head encodes to the same bytes as 0.9.38's encoding of it (a golden test taken from that version); 0.9.38 itself refuses a database with the feature on as made by a newer nex-db.
+- Marked drafts read back through a path move, an edit, a translation, an unpublish, a revert, a reopen, a delete seen from an earlier snapshot, a replica, and a restore. A mark is refused when its revision is missing, its draft is not published, or its byte is unknown.
+- Built with `--cfg nex_draft_marks`, every head is written with marks: the whole test suite passes that way too, and CI runs it.
+
 ## [0.9.38] - 2026-12-11
 
 The memory report gives the session table's heap.
@@ -923,7 +944,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.38...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.39...HEAD
+[0.9.39]: https://github.com/jamesgober/nex-db/compare/v0.9.38...v0.9.39
 [0.9.38]: https://github.com/jamesgober/nex-db/compare/v0.9.37...v0.9.38
 [0.9.37]: https://github.com/jamesgober/nex-db/compare/v0.9.36...v0.9.37
 [0.9.36]: https://github.com/jamesgober/nex-db/compare/v0.9.35...v0.9.36

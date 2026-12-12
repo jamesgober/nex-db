@@ -69,7 +69,7 @@ fn rows(index: Option<&IndexKey>, collection: u32, head: &Head) -> Vec<Vec<u8>> 
     let mut rows: Vec<Vec<u8>> = head
         .variants
         .iter()
-        .filter_map(|v| v.draft.path.as_deref())
+        .filter_map(|v| v.draft_path())
         .map(|path| {
             let mut key = path_prefix(index, collection, &head.site, path);
             key.extend_from_slice(head.rid.as_bytes());

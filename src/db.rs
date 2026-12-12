@@ -2214,6 +2214,15 @@ impl Database {
     ///   0.9.31 do not know: 0.9.29 and 0.9.30 report the database as made
     ///   by a newer nex-db, 0.9.28 and older as corrupt. It is not corrupt;
     ///   it needs 0.9.31 or later.
+    /// - [`Feature::DraftReferences`] stores a content draft that has not
+    ///   changed since it was published as a mark naming its published
+    ///   revision, in place of a second copy of its fields: a publish
+    ///   writes its fields once, in the revision, and a head carries only
+    ///   the drafts that differ from what is published. Heads are then
+    ///   written in a format versions before 0.9.39 cannot read, and the
+    ///   catalog with a bit they do not know: 0.9.29 to 0.9.38 report the
+    ///   database as made by a newer nex-db, 0.9.28 and older as corrupt.
+    ///   It is not corrupt; it needs 0.9.39 or later.
     ///
     /// A database where no feature was enabled opens in any version.
     ///
@@ -2245,6 +2254,16 @@ impl Database {
             Feature::SealedAudit => Err(Error::invalid(
                 "feature",
                 "sealed audit records need the auth feature of nex-db",
+            )),
+            #[cfg(feature = "content")]
+            Feature::DraftReferences => self.inner.core.enable_features(
+                &self.inner.engines,
+                crate::core::catalog::FEATURE_DRAFT_REFERENCES,
+            ),
+            #[cfg(not(feature = "content"))]
+            Feature::DraftReferences => Err(Error::invalid(
+                "feature",
+                "draft references need the content feature of nex-db",
             )),
         }
     }
@@ -2612,16 +2631,25 @@ pub enum Feature {
     /// Sealed audit records (0.9.31): each realm's audit chain seals the
     /// action and target of every record of a later commit.
     SealedAudit,
+    /// Draft references (0.9.39): a content draft unchanged since its
+    /// publish is stored as a mark naming its published revision.
+    DraftReferences,
 }
 
 impl Feature {
-    const ALL: [Feature; 3] = [Feature::CommitKeys, Feature::Releases, Feature::SealedAudit];
+    const ALL: [Feature; 4] = [
+        Feature::CommitKeys,
+        Feature::Releases,
+        Feature::SealedAudit,
+        Feature::DraftReferences,
+    ];
 
     fn bit(self) -> u64 {
         match self {
             Feature::CommitKeys => crate::core::catalog::FEATURE_COMMIT_KEYS,
             Feature::Releases => crate::core::catalog::FEATURE_RELEASES,
             Feature::SealedAudit => crate::core::catalog::FEATURE_SEALED_AUDIT,
+            Feature::DraftReferences => crate::core::catalog::FEATURE_DRAFT_REFERENCES,
         }
     }
 }
@@ -2769,13 +2797,17 @@ impl<'db> Transaction<'db> {
         {
             Some(at) => at,
             None => {
-                let releases = db.inner.core.catalog().features()
-                    & crate::core::catalog::FEATURE_RELEASES
-                    != 0;
+                let features = db.inner.core.catalog().features();
                 self.content.push(
                     ContentStaged::new(engine)
                         .serializable(self.serializable)
-                        .releases(releases),
+                        .releases(features & crate::core::catalog::FEATURE_RELEASES != 0)
+                        // `--cfg nex_draft_marks` runs a test suite on
+                        // marked heads without enabling the feature.
+                        .draft_marks(
+                            cfg!(nex_draft_marks)
+                                || features & crate::core::catalog::FEATURE_DRAFT_REFERENCES != 0,
+                        ),
                 );
                 self.content.len() - 1
             }

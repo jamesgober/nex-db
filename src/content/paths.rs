@@ -137,7 +137,7 @@ pub(crate) fn put(
         .iter()
         .flat_map(|v| {
             [
-                v.draft.path.as_deref(),
+                v.draft_path(),
                 v.published.as_ref().and_then(|p| p.path.as_deref()),
             ]
         })

@@ -57,7 +57,11 @@ pub(crate) const FEATURE_RELEASES: u64 = 1 << 1;
 /// that set it (0.9.31). The checkpoint keeps that commit's sequence number
 /// after the mask.
 pub(crate) const FEATURE_SEALED_AUDIT: u64 = 1 << 2;
-const KNOWN_FEATURES: u64 = FEATURE_COMMIT_KEYS | FEATURE_RELEASES | FEATURE_SEALED_AUDIT;
+/// Feature bit: a content draft whose fields are its published revision's
+/// is stored as a mark in its head (0.9.39).
+pub(crate) const FEATURE_DRAFT_REFERENCES: u64 = 1 << 3;
+const KNOWN_FEATURES: u64 =
+    FEATURE_COMMIT_KEYS | FEATURE_RELEASES | FEATURE_SEALED_AUDIT | FEATURE_DRAFT_REFERENCES;
 
 /// The format a catalog of `collections` with the feature mask `features`
 /// is written in.

@@ -36,6 +36,16 @@ const HEAD_FORMAT_5: u8 = 5;
 /// its schedule; then the authors, the parent, the order among its
 /// siblings, and the flags (bit 0: sticky).
 const HEAD_FORMAT: u8 = 6;
+/// As [`HEAD_FORMAT`], where a locale's draft whose fields are its
+/// published revision's stores a mark in their place, written once
+/// [`Feature::DraftReferences`](crate::Feature::DraftReferences) is
+/// enabled (0.9.39).
+const HEAD_FORMAT_REFS: u8 = 7;
+/// Draft mark of [`HEAD_FORMAT_REFS`]: the fields follow.
+const DRAFT_FIELDS: u8 = 0;
+/// Draft mark of [`HEAD_FORMAT_REFS`]: the fields are the published
+/// revision's.
+const DRAFT_PUBLISHED: u8 = 1;
 /// Head flag: listed first by [`Listing::sticky_first`](crate::Listing::sticky_first).
 const FLAG_STICKY: u8 = 1;
 /// Most authors one entity has.
@@ -370,6 +380,8 @@ impl Entity {
             variants: vec![Variant {
                 locale: self.locale.unwrap_or(default_locale),
                 draft: body,
+                same_as: None,
+                left_out: false,
                 source: 0,
                 published: None,
                 schedule: None,
@@ -762,13 +774,91 @@ pub(crate) fn ref_set(refs: impl Iterator<Item = EntityId>) -> Vec<EntityId> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Variant {
     pub(crate) locale: Locale,
-    pub(crate) draft: Body,
+    /// Changed only through [`draft_mut`](Self::draft_mut) and
+    /// [`set_draft`](Self::set_draft), which forget `same_as`.
+    draft: Body,
+    /// The revision whose fields the draft's are, set when the draft is
+    /// published: while it is the published revision, the head stores a
+    /// mark in place of the fields ([`HEAD_FORMAT_REFS`]).
+    same_as: Option<u32>,
+    /// A decode left the draft's fields out ([`DraftFields::Skip`]): they
+    /// are the published revision's, and the draft is not read.
+    left_out: bool,
     /// For a translation, the revision of the entity's own locale it was
     /// translated from; 0 for the entity's own locale.
     pub(crate) source: u32,
     pub(crate) published: Option<Published>,
     /// What happens to the locale at a time, in milliseconds.
     pub(crate) schedule: Option<(Action, u64)>,
+}
+
+impl Variant {
+    /// The working draft.
+    pub(crate) fn draft(&self) -> &Body {
+        debug_assert!(!self.left_out, "a draft read whose fields were left out");
+        &self.draft
+    }
+
+    /// The working draft's path, also when its fields were left out.
+    pub(crate) fn draft_path(&self) -> Option<&str> {
+        self.draft.path.as_deref()
+    }
+
+    /// The working draft, to change it: its fields are no longer taken to
+    /// be the published revision's.
+    pub(crate) fn draft_mut(&mut self) -> &mut Body {
+        debug_assert!(!self.left_out, "a draft changed whose fields were left out");
+        self.same_as = None;
+        &mut self.draft
+    }
+
+    /// Apply `patch` to the working draft. A patch that changes only the
+    /// path leaves the fields the published revision's.
+    pub(crate) fn patch(&mut self, patch: Patch) -> Result<()> {
+        debug_assert!(!self.left_out, "a draft changed whose fields were left out");
+        if !patch.set.is_empty() || !patch.remove.is_empty() {
+            self.same_as = None;
+        }
+        patch.apply(&mut self.draft)
+    }
+
+    /// Replace the working draft.
+    pub(crate) fn set_draft(&mut self, body: Body) {
+        self.same_as = None;
+        self.left_out = false;
+        self.draft = body;
+    }
+
+    /// Note that the draft was just published as it is: its fields are the
+    /// published revision's.
+    pub(crate) fn draft_is_published(&mut self) {
+        self.same_as = self.published.as_ref().map(|p| p.revision);
+    }
+
+    /// The draft's fields are stored as a mark: they are the published
+    /// revision's.
+    fn draft_by_mark(&self) -> bool {
+        match (&self.published, self.same_as) {
+            (Some(p), Some(n)) => p.revision == n,
+            _ => false,
+        }
+    }
+}
+
+/// `(entity, revision)` to the revision's fields, `None` when there is no
+/// such revision.
+pub(crate) type FieldsOf<'a> =
+    dyn FnMut(EntityId, u32) -> Result<Option<Vec<(String, Value)>>> + 'a;
+
+/// How [`Head::decode`] gets the fields of a draft stored as a mark
+/// ([`HEAD_FORMAT_REFS`]): those of the published revision.
+pub(crate) enum DraftFields<'a> {
+    /// Read them.
+    Load(&'a mut FieldsOf<'a>),
+    /// Leave them out: the reader uses no draft's fields. The references
+    /// stay right (a published draft refers to what its revision does), and
+    /// such a head encodes again as it was, but no draft is read or changed.
+    Skip,
 }
 
 /// What the store keeps per entity: its identity, and per locale its
@@ -823,11 +913,19 @@ impl Head {
         self.variants.push(Variant {
             locale,
             draft,
+            same_as: None,
+            left_out: false,
             source,
             published: None,
             schedule: None,
         });
         Ok(())
+    }
+
+    /// True when a decode left out the fields of a draft
+    /// ([`DraftFields::Skip`]).
+    pub(crate) fn drafts_left_out(&self) -> bool {
+        self.variants.iter().any(|v| v.left_out)
     }
 
     /// True when any locale is published.
@@ -859,10 +957,13 @@ impl Head {
             .unwrap_or(0)
     }
 
-    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+    /// Encode the head: in [`HEAD_FORMAT_REFS`] when `marks` (a draft
+    /// whose fields are its published revision's stores a mark in their
+    /// place), else in [`HEAD_FORMAT`].
+    pub(crate) fn encode(&self, marks: bool) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut w = Writer::new(&mut out);
-        w.u8(HEAD_FORMAT);
+        w.u8(if marks { HEAD_FORMAT_REFS } else { HEAD_FORMAT });
         w.bytes(self.rid.as_bytes());
         w.u64(self.created_ms);
         w.u64(self.updated_ms);
@@ -894,7 +995,18 @@ impl Head {
                 }
             }
             w.str16(v.draft.path.as_deref().unwrap_or(""))?;
-            write_fields(&mut w, &v.draft.fields)?;
+            if marks && v.draft_by_mark() {
+                w.u8(DRAFT_PUBLISHED);
+            } else {
+                if v.left_out {
+                    // Never written without its fields.
+                    return Err(Error::corrupt("a draft without its fields", 0));
+                }
+                if marks {
+                    w.u8(DRAFT_FIELDS);
+                }
+                write_fields(&mut w, &v.draft.fields)?;
+            }
             match v.schedule {
                 Some((action, at_ms)) => {
                     w.u8(action.code());
@@ -926,8 +1038,9 @@ impl Head {
 
     /// Decode a stored head. A record from 0.1 to 0.3 reads as an entity in
     /// [`Locale::EN`] published at revision 1, its draft the same; its body
-    /// is the record's own (see [`is_legacy`](Self::is_legacy)).
-    pub(crate) fn decode(bytes: &[u8], at: u64) -> Result<Head> {
+    /// is the record's own (see [`is_legacy`](Self::is_legacy)). The
+    /// fields of a draft stored as a mark come from `fields`.
+    pub(crate) fn decode(bytes: &[u8], at: u64, mut fields: DraftFields<'_>) -> Result<Head> {
         let mut r = Reader::new(bytes, "an entity record", at);
         match r.u8()? {
             RECORD_FORMAT => {
@@ -951,6 +1064,8 @@ impl Head {
                     first_published_ms: created_ms,
                     variants: vec![Variant {
                         locale: Locale::EN,
+                        same_as: None,
+                        left_out: false,
                         published: Some(Published {
                             revision,
                             at_ms: created_ms,
@@ -970,7 +1085,7 @@ impl Head {
                 .with_draft_refs())
             }
             format @ (HEAD_FORMAT_2 | HEAD_FORMAT_3 | HEAD_FORMAT_4 | HEAD_FORMAT_5
-            | HEAD_FORMAT) => {
+            | HEAD_FORMAT | HEAD_FORMAT_REFS) => {
                 let rid = EntityId::from_bytes(r.fixed()?);
                 let created_ms = r.u64()?;
                 let updated_ms = r.u64()?;
@@ -998,17 +1113,47 @@ impl Head {
                         }
                     }
                     let draft_path = Some(r.str16()?.to_owned()).filter(|p| !p.is_empty());
-                    let fields = read_fields(&mut r, at)?;
-                    let schedule = if format == HEAD_FORMAT || format == HEAD_FORMAT_5 {
-                        match Action::of(r.u8()?, at)? {
-                            Some(action) => Some((action, r.u64()?)),
-                            None => None,
-                        }
+                    let mut same_as = None;
+                    let mut left_out = false;
+                    let mark = if format == HEAD_FORMAT_REFS {
+                        r.u8()?
                     } else {
-                        None
+                        DRAFT_FIELDS
                     };
+                    let fields = match mark {
+                        DRAFT_FIELDS => read_fields(&mut r, at)?,
+                        DRAFT_PUBLISHED => {
+                            if revision == 0 {
+                                return Err(Error::corrupt("an unpublished draft's mark", at));
+                            }
+                            same_as = Some(revision);
+                            match &mut fields {
+                                DraftFields::Load(load) => {
+                                    load(rid, revision)?.ok_or_else(|| {
+                                        Error::corrupt("an entity draft without its revision", at)
+                                    })?
+                                }
+                                DraftFields::Skip => {
+                                    left_out = true;
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        _ => return Err(Error::corrupt("an entity draft mark", at)),
+                    };
+                    let schedule =
+                        if matches!(format, HEAD_FORMAT_5 | HEAD_FORMAT | HEAD_FORMAT_REFS) {
+                            match Action::of(r.u8()?, at)? {
+                                Some(action) => Some((action, r.u64()?)),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
                     variants.push(Variant {
                         locale,
+                        same_as,
+                        left_out,
                         schedule,
                         draft: Body {
                             path: draft_path,
@@ -1032,7 +1177,10 @@ impl Head {
                 let mut parent = None;
                 let mut order = 0;
                 let mut sticky = false;
-                if matches!(format, HEAD_FORMAT_4 | HEAD_FORMAT_5 | HEAD_FORMAT) {
+                if matches!(
+                    format,
+                    HEAD_FORMAT_4 | HEAD_FORMAT_5 | HEAD_FORMAT | HEAD_FORMAT_REFS
+                ) {
                     let count = usize::from(r.u8()?);
                     if count > MAX_AUTHORS {
                         return Err(Error::corrupt("an entity's authors", at));
@@ -1047,7 +1195,7 @@ impl Head {
                     };
                     order = r.i64()?;
                 }
-                if format == HEAD_FORMAT {
+                if matches!(format, HEAD_FORMAT | HEAD_FORMAT_REFS) {
                     let flags = r.u8()?;
                     if flags & !FLAG_STICKY != 0 {
                         return Err(Error::corrupt("an entity's flags", at));
@@ -1105,7 +1253,7 @@ impl Head {
     pub(crate) fn is_current(bytes: &[u8]) -> bool {
         matches!(
             bytes.first(),
-            Some(&(HEAD_FORMAT_3 | HEAD_FORMAT_4 | HEAD_FORMAT_5 | HEAD_FORMAT))
+            Some(&(HEAD_FORMAT_3 | HEAD_FORMAT_4 | HEAD_FORMAT_5 | HEAD_FORMAT | HEAD_FORMAT_REFS))
         )
     }
 
@@ -1624,7 +1772,7 @@ mod tests {
         head.sticky = true;
         head.variants[1].schedule = Some((Action::Unpublish, 99));
         head.first_published_ms = 4;
-        let back = Head::decode(&head.encode().unwrap(), 0).unwrap();
+        let back = Head::decode(&head.encode(false).unwrap(), 0, DraftFields::Skip).unwrap();
         assert_eq!(back, head);
         let entry = back.entry(Locale::EN, 2, back.base().draft.clone(), Some(fr));
         assert_eq!(entry.fallback(), Some(fr));
@@ -1657,7 +1805,7 @@ mod tests {
             .encode_v1(rid(), 7)
             .unwrap();
         assert!(Head::is_legacy(&bytes));
-        let head = Head::decode(&bytes, 0).unwrap();
+        let head = Head::decode(&bytes, 0, DraftFields::Skip).unwrap();
         assert_eq!(head.status, Status::Published);
         assert_eq!(head.base().published.as_ref().map(|p| p.revision), Some(1));
         assert_eq!(head.base().draft.path.as_deref(), Some("/n"));
@@ -1754,9 +1902,160 @@ mod tests {
             .path("/x")
             .into_head(rid(), 0, Locale::EN)
             .unwrap();
-        let bytes = head.encode().unwrap();
+        let bytes = head.encode(false).unwrap();
         for len in 0..bytes.len() {
-            assert!(Head::decode(&bytes[..len], 0).is_err(), "prefix {len}");
+            assert!(
+                Head::decode(&bytes[..len], 0, DraftFields::Skip).is_err(),
+                "prefix {len}"
+            );
         }
+    }
+
+    /// A head with a published draft, its fields the published revision's.
+    fn published_head() -> Head {
+        let mut head = Entity::new("page")
+            .field("title", "Hello")
+            .field("n", 7_i64)
+            .field("tags", [EntityId::from_bytes([8; 16])])
+            .site("example.com")
+            .path("/hello")
+            .into_head(rid(), 5, Locale::EN)
+            .unwrap();
+        head.variants[0].published = Some(Published {
+            revision: 2,
+            at_ms: 6,
+            path: Some("/hello".into()),
+            refs: vec![EntityId::from_bytes([8; 16])],
+        });
+        head.last_revision = 2;
+        head.authors = vec![AccountId::from_bytes([1; 16])];
+        head.sticky = true;
+        head
+    }
+
+    /// Without marks a head is written byte for byte as 0.9.38 wrote it
+    /// (these bytes are that version's encoding of the same head).
+    #[test]
+    fn test_a_head_without_marks_is_written_as_before() {
+        let golden: String = [
+            "0609090909090909090909090909090909050000000000000005000000000000",
+            "000400706167650b006578616d706c652e636f6d010102000000000000000000",
+            "00000102656e0000000002000000060000000000000006002f68656c6c6f0100",
+            "0808080808080808080808080808080806002f68656c6c6f030005007469746c",
+            "65010500000048656c6c6f01006e020700000000000000040074616773060100",
+            "0508080808080808080808080808080808000000010101010101010101010101",
+            "010101010100000000000000000001",
+        ]
+        .concat();
+        let mut head = published_head();
+        head.variants[0].draft_is_published();
+        let hex = head
+            .encode(false)
+            .unwrap()
+            .iter()
+            .fold(String::new(), |mut out, b| {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{b:02x}");
+                out
+            });
+        assert_eq!(hex, golden);
+    }
+
+    /// The fields the revision of [`published_head`] holds.
+    fn revision_fields(entity: EntityId, n: u32) -> Result<Option<Vec<(String, Value)>>> {
+        assert_eq!((entity, n), (rid(), 2));
+        Ok(Some(published_head().variants[0].draft.fields.clone()))
+    }
+
+    #[test]
+    fn test_a_published_draft_is_written_as_a_mark_and_read_back() {
+        let mut head = published_head();
+        let fr = Locale::new("fr").unwrap();
+        head.add_variant(fr, head.variants[0].draft.clone(), 2)
+            .unwrap();
+        head.variants[0].draft_is_published();
+        let unmarked = head.encode(false).unwrap();
+        let marked = head.encode(true).unwrap();
+        assert_eq!(marked[0], HEAD_FORMAT_REFS);
+        // The own locale's fields are gone; the translation's stay.
+        let fields_len = unmarked.len() - (marked.len() - 2);
+        assert!(fields_len > 20, "{fields_len}");
+        let back = Head::decode(&marked, 0, DraftFields::Load(&mut revision_fields)).unwrap();
+        assert_eq!(back, head);
+        assert_eq!(back.encode(true).unwrap(), marked);
+
+        // Left out, the head still knows its references and encodes again
+        // as it was.
+        let skipped = Head::decode(&marked, 0, DraftFields::Skip).unwrap();
+        assert!(skipped.drafts_left_out());
+        assert_eq!(skipped.refs(), head.refs());
+        assert_eq!(skipped.encode(true).unwrap(), marked);
+        assert!(skipped.encode(false).is_err());
+    }
+
+    #[test]
+    fn test_a_changed_draft_loses_its_mark_and_a_moved_one_keeps_it() {
+        let mut head = published_head();
+        head.variants[0].draft_is_published();
+        let marked = head.encode(true).unwrap();
+
+        let mut moved = head.clone();
+        moved.variants[0]
+            .patch(Patch::new().path("/elsewhere"))
+            .unwrap();
+        let bytes = moved.encode(true).unwrap();
+        assert_eq!(
+            bytes.len(),
+            marked.len() + "/elsewhere".len() - "/hello".len()
+        );
+
+        let mut edited = head.clone();
+        edited.variants[0]
+            .patch(Patch::new().set("title", "Bye"))
+            .unwrap();
+        assert!(edited.encode(true).unwrap().len() > marked.len() + 20);
+        let mut replaced = head.clone();
+        replaced.variants[0].set_draft(head.variants[0].draft.clone());
+        assert!(replaced.encode(true).unwrap().len() > marked.len() + 20);
+        let mut touched = head.clone();
+        let _ = touched.variants[0].draft_mut();
+        assert!(touched.encode(true).unwrap().len() > marked.len() + 20);
+
+        // Published again at another revision, the old mark no longer holds.
+        let mut republished = head;
+        if let Some(p) = &mut republished.variants[0].published {
+            p.revision = 3;
+        }
+        assert!(republished.encode(true).unwrap().len() > marked.len() + 20);
+    }
+
+    #[test]
+    fn test_a_bad_mark_or_a_missing_revision_is_refused() {
+        let mut head = published_head();
+        head.variants[0].draft_is_published();
+        let marked = head.encode(true).unwrap();
+        let mut none = |_: EntityId, _: u32| Ok(None);
+        assert!(Head::decode(&marked, 0, DraftFields::Load(&mut none)).is_err());
+        for len in 0..marked.len() {
+            assert!(
+                Head::decode(&marked[..len], 0, DraftFields::Load(&mut revision_fields)).is_err(),
+                "prefix {len}"
+            );
+        }
+        // The mark byte: after the draft's path, "/hello".
+        let at = marked.windows(6).rposition(|w| w == b"/hello").unwrap() + 6;
+        assert_eq!(marked[at], DRAFT_PUBLISHED);
+        let mut bad = marked.clone();
+        bad[at] = 2;
+        assert!(Head::decode(&bad, 0, DraftFields::Skip).is_err());
+
+        // A mark on a draft that is not published.
+        let mut unpublished = published_head();
+        unpublished.variants[0].published = None;
+        let mut bytes = unpublished.encode(true).unwrap();
+        let at = bytes.windows(6).rposition(|w| w == b"/hello").unwrap() + 6;
+        assert_eq!(bytes[at], DRAFT_FIELDS);
+        bytes[at] = DRAFT_PUBLISHED;
+        assert!(Head::decode(&bytes, 0, DraftFields::Skip).is_err());
     }
 }

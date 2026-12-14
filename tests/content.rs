@@ -1266,8 +1266,10 @@ fn test_scheduled_publishing_fires_on_time() {
     use nex_db::Action;
     use std::time::{Duration, SystemTime};
     let dir = TempDir::new("schedule");
+    // Polls with a generous bound: a loaded runner can take seconds to
+    // open a database or fire a schedule.
     let wait_for = |db: &Database, rid, published: bool| {
-        for _ in 0..100 {
+        for _ in 0..400 {
             if db.content().get(rid).unwrap().is_some() == published {
                 return true;
             }
@@ -1275,7 +1277,7 @@ fn test_scheduled_publishing_fires_on_time() {
         }
         false
     };
-    let (later, gone) = {
+    let (later, gone, due) = {
         let db = Database::open(&dir.0).unwrap();
         let soon = db
             .content()
@@ -1365,17 +1367,21 @@ fn test_scheduled_publishing_fires_on_time() {
 
         // Schedules survive a reopen.
         let later = db.content().create(Entity::new("post")).unwrap();
-        db.content()
-            .schedule(
-                later,
-                Action::Publish,
-                SystemTime::now() + Duration::from_millis(800),
-            )
-            .unwrap();
-        (later, soon)
+        let due = SystemTime::now() + Duration::from_secs(3);
+        db.content().schedule(later, Action::Publish, due).unwrap();
+        assert!(db.content().get(later).unwrap().is_none());
+        (later, soon, due)
     };
     let db = Database::open(&dir.0).unwrap();
-    assert!(db.content().get(later).unwrap().is_none());
+    // Not published before it is due. Checked only while well before the
+    // due time: a slow drop and reopen can take the clock past it.
+    let checked_at = SystemTime::now();
+    if due
+        .duration_since(checked_at)
+        .is_ok_and(|left| left > Duration::from_millis(500))
+    {
+        assert!(db.content().get(later).unwrap().is_none());
+    }
     assert!(wait_for(&db, later, true), "never published after reopen");
     assert!(db.content().get(gone).unwrap().is_none());
 }

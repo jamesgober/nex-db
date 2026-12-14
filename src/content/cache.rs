@@ -225,7 +225,7 @@ mod tests {
             .field("n", i64::from(n))
             .into_head(rid, 1, Locale::EN)
             .unwrap();
-        let entry = head.entry(Locale::EN, 1, head.base().draft.clone(), None);
+        let entry = head.entry(Locale::EN, 1, head.base().draft().clone(), None);
         (rid, entry)
     }
 
@@ -291,7 +291,7 @@ mod tests {
             .field("body", "x".repeat(64 * 1024))
             .into_head(rid, 1, Locale::EN)
             .unwrap();
-        let big = head.entry(Locale::EN, 1, head.base().draft.clone(), None);
+        let big = head.entry(Locale::EN, 1, head.base().draft().clone(), None);
         assert!(big.heap_estimate() > 64 * 1024);
         cache.set_capacity(1 << 20);
         cache.fill(cache.ticket(rid), rid, Locale::EN, &big);

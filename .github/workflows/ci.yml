@@ -162,6 +162,21 @@ jobs:
       - name: Power cuts on the simulated disk (directory names)
         run: cargo test --lib power_cut
 
+  # Every content head written with draft marks, as
+  # `Feature::DraftReferences` writes them: the whole suite on that format.
+  draft-marks:
+    name: Draft marks (suite on head format 7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-D warnings --cfg nex_draft_marks"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests with every head marked
+        run: cargo test --all-features
+
   loom:
     name: Loom models
     runs-on: ubuntu-latest

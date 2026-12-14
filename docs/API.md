@@ -414,7 +414,7 @@ Rules:
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
 | `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
 | `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
-| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit` | 0.9.30 | P2 |
+| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit`, from 0.9.39 `Feature::DraftReferences` | 0.9.30 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
@@ -1277,6 +1277,33 @@ assert_eq!(db.content().revisions(id)?.len(), 2);
 | `trash(id)`, `restore(id)`, `delete(id)` | P1 | `trash` takes every locale down and leaves its paths `Gone` (410); `restore` brings it back as a draft and frees them; `delete` removes the entity and its revisions for good, its paths `Gone` until another entity takes them; with references, `delete` applies their rules |
 | `revert(id, revision) -> Result<()>` | P2 | 0.9.26; copies the revision's fields and path into the working draft of the locale it was recorded in; records no revision, and readers see no change until a publish, which records a new revision with the same contents; refused for an entity in the trash or a revision it does not have |
 | `db.content().revisions(id)`, `revision(id, n)` | P1 | read |
+
+**Draft references** (0.9.39): `db.enable(Feature::DraftReferences)` stores
+a draft that has not changed since it was published as a mark naming its
+published revision, in place of a second copy of its fields.
+
+- A publish writes the draft's fields once, in the revision. Without the
+  feature the head written with it holds them again. A save and a publish
+  of a 267 KiB field write 535 KiB to the log in two commits or 267 KiB in
+  one, against 802 KiB and 535 KiB without it (`tests/write_cost.rs`).
+- A head carries only the drafts that differ from what their locale
+  publishes: an entity with several published locales and one edited
+  draft holds that one draft's fields.
+- A change to a draft's fields stores them again in the head. A change of
+  its path alone does not. After an unpublish the head holds the fields
+  again.
+- Cost: reading a marked draft reads its revision too. `draft` of a 4 KiB
+  page took 8.9 us against 5.9 us (`content/draft_read_references`,
+  `content/draft_read`), and a write to the entity reads each marked draft
+  it loads the same way. Published reads (`get`, `resolve`) do not read
+  drafts and are unchanged.
+- A one-way step for older versions: heads are written in a format they
+  cannot read, and the catalog with a feature bit they do not know. 0.9.29
+  to 0.9.38 report the database as made by a newer nex-db (`NewerFormat`,
+  NEX-1015); 0.9.28 and older report it as corrupt (NEX-1007). It is not
+  corrupt: it needs 0.9.39 or later. Heads written before it was enabled
+  stay as they are until the entity is next written. nex-db never enables
+  it on its own.
 
 `Status`: `Draft`, `Review`, `Published`, `Archived`, `Trashed`. Workflow
 stages beyond these are an application field. `Visibility`: `Public`,

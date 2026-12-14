@@ -470,7 +470,7 @@ fn rows(index: Option<&IndexKey>, collection: u32, head: &Head) -> Vec<Vec<u8>> 
     let mut hashes: Vec<[u8; 32]> = head
         .variants
         .iter()
-        .filter_map(|v| hash_of(&v.draft.fields))
+        .filter_map(|v| hash_of(&v.draft().fields))
         .collect();
     hashes.sort_unstable();
     hashes.dedup();
@@ -545,7 +545,7 @@ pub(crate) fn holds(head: &Head, hash: &[u8; 32]) -> bool {
         && head
             .variants
             .iter()
-            .any(|v| hash_of(&v.draft.fields).as_ref() == Some(hash))
+            .any(|v| hash_of(&v.draft().fields).as_ref() == Some(hash))
 }
 
 /// The variant name `head` has as a variant of `original`, in its own
@@ -554,7 +554,7 @@ pub(crate) fn variant_name(head: &Head, original: EntityId) -> Option<String> {
     if head.kind != KIND {
         return None;
     }
-    let fields: &[(String, Value)] = &head.base().draft.fields;
+    let fields: &[(String, Value)] = &head.base().draft().fields;
     match (original_of(fields), get(fields, VARIANT)) {
         (Some(rid), Some(Value::Text(name))) if rid == original => Some(name.clone()),
         _ => None,
@@ -564,7 +564,7 @@ pub(crate) fn variant_name(head: &Head, original: EntityId) -> Option<String> {
 /// Check every draft of an asset head.
 pub(crate) fn check_head(head: &Head) -> Result<()> {
     for variant in &head.variants {
-        check_body(&variant.draft)?;
+        check_body(variant.draft())?;
     }
     Ok(())
 }
@@ -584,7 +584,7 @@ mod tests {
             .into_head(EntityId::from_bytes([1; 16]), 0, Locale::EN)
             .unwrap()
             .base()
-            .draft
+            .draft()
             .fields
             .clone()
     }
@@ -719,9 +719,12 @@ mod tests {
         let index = IndexKey::new(Zeroizing::new([7; 32]));
         let hash: [u8; 32] = std::array::from_fn(|i| i as u8 + 100);
         let mut head = head(5, 0);
-        head.variants[0].draft.fields.retain(|(n, _)| n != HASH);
         head.variants[0]
-            .draft
+            .draft_mut()
+            .fields
+            .retain(|(n, _)| n != HASH);
+        head.variants[0]
+            .draft_mut()
             .fields
             .push((HASH.to_owned(), hex(&hash).into()));
         let rows = rows(Some(&index), 3, &head);

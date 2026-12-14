@@ -50,8 +50,8 @@ use store::{Batch, DUE_KEYED, DUE_SEALED, META_KEYED, Store};
 use self::{
     cache::EntryCache,
     entity::{
-        Action, Body, Entity, Entry, Head, Patch, Published, Revision, RevisionInfo, RouteEntry,
-        RouteKind, Status, Visibility, decode_route, encode_route, ref_set,
+        Action, Body, DraftFields, Entity, Entry, Head, Patch, Published, Revision, RevisionInfo,
+        RouteEntry, RouteKind, Status, Visibility, decode_route, encode_route, ref_set,
     },
     keyed::IndexKey,
     lists::{Cursor, Listing, Page},
@@ -661,7 +661,22 @@ impl ContentEngine {
             let mut last = None;
             for (key, value) in heads {
                 last = Some(key);
-                let head = Head::decode(&value, applied)?;
+                // An asset's draft rows hold its hash, from its draft's
+                // fields; nothing else here reads a draft's fields.
+                let mut head = Head::decode(&value, applied, DraftFields::Skip)?;
+                if reasset && head.kind == assets::KIND && head.drafts_left_out() {
+                    head = Head::decode(
+                        &value,
+                        applied,
+                        DraftFields::Load(&mut |rid, n| {
+                            Ok(store
+                                .get(revision_key(collection, rid, n))?
+                                .map(|bytes| Revision::decode(&bytes, applied))
+                                .transpose()?
+                                .map(|r| r.body.fields))
+                        }),
+                    )?;
+                }
                 let legacy = Head::is_legacy(&value);
                 if rebuild {
                     lists::change(&mut rows, store.index(), collection, None, Some(&head))?;
@@ -727,7 +742,7 @@ impl ContentEngine {
                 // record has taken the path since.
                 if Head::is_legacy(&value) {
                     let base = head.base();
-                    if let Some(path) = base.draft.path.as_deref() {
+                    if let Some(path) = base.draft_path() {
                         let key = stored_route_key(store.index(), collection, &head.site, path);
                         if store.get(&key)?.is_none() {
                             links.put(key, encode_route(&page(&head, base.locale, 1)));
@@ -1198,9 +1213,27 @@ impl ContentEngine {
     }
 
     fn head_at(&self, rid: EntityId, at: Seq) -> Result<Option<Head>> {
-        self.head_bytes_at(rid, at)?
-            .map(|bytes| Head::decode(&bytes, at))
-            .transpose()
+        let Some(bytes) = self.head_bytes_at(rid, at)? else {
+            return Ok(None);
+        };
+        let mut missing = false;
+        let head = Head::decode(
+            &bytes,
+            at,
+            DraftFields::Load(&mut |rid, n| {
+                let found = self.revision_at(rid, n, at)?;
+                missing |= found.is_none();
+                Ok(found.map(|r| r.body.fields))
+            }),
+        );
+        match head {
+            // As for a published body (see `published_from`): the head was
+            // read before a delete and the revision after it.
+            Err(_) if missing && self.store.get(entity_key(self.collection, rid))?.is_none() => {
+                Ok(None)
+            }
+            head => head.map(Some),
+        }
     }
 
     /// The head of `rid` as the store holds it. A head an apply in
@@ -1224,6 +1257,34 @@ impl ContentEngine {
             Lookup::Untracked => stored.map(|b| Revision::decode(&b, 0)).transpose(),
             Lookup::Tracked { value, .. } => value.map(|b| Revision::decode(&b, 0)).transpose(),
         }
+    }
+
+    /// Decode `bytes` for the rows derived from a head and for what an
+    /// apply reports: an asset's drafts' fields are read (its draft rows
+    /// hold its hash), from `written` (the revisions the applying commit
+    /// writes) or the store; no other row uses a draft's fields.
+    fn decode_derived(
+        &self,
+        bytes: &[u8],
+        at: Seq,
+        written: &HashMap<Vec<u8>, &[u8]>,
+    ) -> Result<Head> {
+        let head = Head::decode(bytes, at, DraftFields::Skip)?;
+        if head.kind != assets::KIND || !head.drafts_left_out() {
+            return Ok(head);
+        }
+        Head::decode(
+            bytes,
+            at,
+            DraftFields::Load(&mut |rid, n| {
+                let key = revision_key(self.collection, rid, n);
+                let found = match written.get(&key) {
+                    Some(bytes) => Some(Revision::decode(bytes, at)?),
+                    None => self.revision(rid, n)?,
+                };
+                Ok(found.map(|r| r.body.fields))
+            }),
+        )
     }
 
     fn revision(&self, rid: EntityId, n: u32) -> Result<Option<Revision>> {
@@ -1283,7 +1344,9 @@ impl ContentEngine {
             None => (self.store.get(key)?.map(Arc::from), false),
         };
         let legacy = old.as_deref().is_some_and(Head::is_legacy);
-        let old = old.map(|value| Head::decode(&value, seq)).transpose()?;
+        let old = old
+            .map(|value| self.decode_derived(&value, seq, &derived.written))
+            .transpose()?;
         let head = new.map(|(head, _)| head);
         lists::change(
             batch,
@@ -1401,7 +1464,8 @@ impl ContentEngine {
             let mut last = None;
             for (key, value) in heads {
                 last = Some(key);
-                let head = Head::decode(&value, seq)?;
+                // Unique values are in published bodies.
+                let head = Head::decode(&value, seq, DraftFields::Skip)?;
                 let legacy = Head::is_legacy(&value);
                 for (locale, n) in unique_published(types, &head) {
                     let keys = unique_keys_at(
@@ -1438,7 +1502,12 @@ impl ContentEngine {
         let start = entity_prefix(self.collection);
         self.store
             .scan_prefix(&start)?
-            .map(|(_, value)| Ok((Head::decode(&value, 0)?, Head::is_legacy(&value))))
+            .map(|(_, value)| {
+                Ok((
+                    Head::decode(&value, 0, DraftFields::Skip)?,
+                    Head::is_legacy(&value),
+                ))
+            })
             .collect()
     }
 
@@ -1491,7 +1560,9 @@ impl ContentEngine {
         let Some(bytes) = bytes else {
             return Ok(None);
         };
-        let head = Head::decode(&bytes, at)?;
+        // A record from 0.1 to 0.3 holds its draft whole; other drafts are
+        // not read.
+        let head = Head::decode(&bytes, at, DraftFields::Skip)?;
         let space = self.space();
         let found = space
             .order(asked)
@@ -1505,7 +1576,7 @@ impl ContentEngine {
         };
         // A record from 0.1 to 0.3 is its own published body.
         let mut body = if Head::is_legacy(&bytes) {
-            variant.draft.clone()
+            variant.draft().clone()
         } else {
             match self.revision_at(rid, published.revision, at)? {
                 Some(revision) => revision.body,
@@ -1538,7 +1609,7 @@ impl ContentEngine {
             Some(head.entry(
                 variant.locale,
                 head.last_revision,
-                variant.draft.clone(),
+                variant.draft().clone(),
                 None,
             ))
         }))
@@ -1629,7 +1700,7 @@ fn published_body(
     if legacy {
         return head
             .variant(locale)
-            .map(|v| v.draft.clone())
+            .map(|v| v.draft().clone())
             .ok_or_else(|| Error::corrupt("an entity record", 0));
     }
     match store.get(revision_key(collection, head.rid, n))? {
@@ -1707,7 +1778,7 @@ fn draft_page(head: &Head, site: &str, path: &str, locale: Option<Locale>) -> Op
     if !drafts::previewed(head.status) || head.site != site {
         return None;
     }
-    let sets = |v: &&entity::Variant| v.draft.path.as_deref() == Some(path);
+    let sets = |v: &&entity::Variant| v.draft_path() == Some(path);
     let variant = locale
         .and_then(|l| head.variant(l))
         .filter(sets)
@@ -1870,7 +1941,7 @@ impl Engine for ContentEngine {
         for op in &ops {
             match op {
                 Op::Create(record) => {
-                    let head = Head::decode(record, seq)?;
+                    let head = self.decode_derived(record, seq, &derived.written)?;
                     let key = entity_key(self.collection, head.rid);
                     let prior = self
                         .versions
@@ -1892,7 +1963,7 @@ impl Engine for ContentEngine {
                         revision: 1,
                     });
                     let base = head.base();
-                    if let Some(path) = base.draft.path.as_deref() {
+                    if let Some(path) = base.draft_path() {
                         let entry = page(&head, base.locale, 1);
                         let stored =
                             stored_route_key(self.store.index(), self.collection, &head.site, path);
@@ -1906,7 +1977,7 @@ impl Engine for ContentEngine {
                 }
                 Op::PutHead(rid, value) => {
                     let key = entity_key(self.collection, *rid);
-                    let head = Head::decode(value, seq)?;
+                    let head = self.decode_derived(value, seq, &derived.written)?;
                     let prior = self
                         .versions
                         .record_prior(&key, seq, Some(value), || self.store.get(&key))?;
@@ -1996,7 +2067,7 @@ impl Engine for ContentEngine {
                         None => old,
                     };
                     if let Some(removed) = &removed {
-                        deleted.push((*rid, Head::decode(removed, seq)?.kind));
+                        deleted.push((*rid, Head::decode(removed, seq, DraftFields::Skip)?.kind));
                     }
                     let _ = self.derive(&mut batch, &mut derived, &key, prior, None, seq)?;
                     batch.delete(key);
@@ -2327,6 +2398,9 @@ pub(crate) struct ContentStaged<'e> {
     release_items: std::collections::BTreeMap<(ReleaseId, EntityId), Option<releases::Item>>,
     /// True when the database has releases enabled.
     releases: bool,
+    /// True when the database has draft references enabled: heads are
+    /// written with draft marks (`Feature::DraftReferences`).
+    draft_marks: bool,
     writes: Vec<Vec<u8>>,
     /// Checked at commit as well as the writes: a serializable commit.
     serializable: bool,
@@ -2349,6 +2423,7 @@ impl<'e> ContentStaged<'e> {
             release_heads: Vec::new(),
             release_items: std::collections::BTreeMap::new(),
             releases: false,
+            draft_marks: false,
             writes: Vec::new(),
             serializable: false,
             reads: std::sync::Mutex::new(Vec::new()),
@@ -2364,6 +2439,13 @@ impl<'e> ContentStaged<'e> {
     /// Let this work create releases: the database has them enabled.
     pub(crate) fn releases(mut self, on: bool) -> Self {
         self.releases = on;
+        self
+    }
+
+    /// Write heads with draft marks: the database has draft references
+    /// enabled.
+    pub(crate) fn draft_marks(mut self, on: bool) -> Self {
+        self.draft_marks = on;
         self
     }
 
@@ -2499,7 +2581,7 @@ impl ContentStaged<'_> {
         for head in &self.heads {
             w.u8(OP_PUT_HEAD);
             w.bytes(head.rid.as_bytes());
-            w.bytes32(&head.encode()?)?;
+            w.bytes32(&head.encode(self.draft_marks)?)?;
         }
         for (id, head) in &self.release_heads {
             match head {
@@ -2597,7 +2679,7 @@ impl ContentTx<'_, '_> {
                 Ok(Some(head.entry(
                     base.locale,
                     head.last_revision,
-                    base.draft.clone(),
+                    base.draft().clone(),
                     None,
                 )))
             }
@@ -2618,7 +2700,7 @@ impl ContentTx<'_, '_> {
     fn put_head(&mut self, mut head: Head) -> Result<()> {
         let types = self.types();
         for variant in &head.variants {
-            types.check(&head.kind, &variant.draft)?;
+            types.check(&head.kind, variant.draft())?;
         }
         if head.kind == assets::KIND {
             assets::check_head(&head)?;
@@ -2652,7 +2734,7 @@ impl ContentTx<'_, '_> {
     /// taxonomy. Terms already there (in `old`) are not read again.
     fn check_terms(&self, types: &Types, head: &Head, old: &[EntityId]) -> Result<()> {
         for variant in &head.variants {
-            for (name, value) in &variant.draft.fields {
+            for (name, value) in &variant.draft().fields {
                 let Some(taxonomy) = types.taxonomy(&head.kind, name) else {
                     continue;
                 };
@@ -2681,7 +2763,7 @@ impl ContentTx<'_, '_> {
             return Ok(());
         }
         for variant in &head.variants {
-            let Some(original) = assets::original_of(&variant.draft.fields) else {
+            let Some(original) = assets::original_of(&variant.draft().fields) else {
                 continue;
             };
             if original == head.rid {
@@ -2715,21 +2797,22 @@ impl ContentTx<'_, '_> {
         let Some(bytes) = engine.head_bytes_at(rid, engine.latest())? else {
             return Ok(Vec::new());
         };
-        let stored = Head::decode(&bytes, 0)?;
+        // References and a record from 0.1 to 0.3, which holds its draft.
+        let stored = Head::decode(&bytes, 0, DraftFields::Skip)?;
         if Head::is_legacy(&bytes) {
             let base = stored.base();
             if let Some(published) = &base.published {
                 let revision =
-                    Revision::new(base.locale, stored.created_ms, "", base.draft.clone())?;
+                    Revision::new(base.locale, stored.created_ms, "", base.draft().clone())?;
                 self.staged.ops.push(StagedOp::Revision(
                     rid,
                     published.revision,
                     revision.encode()?,
                 ));
-                let _ = self
-                    .staged
-                    .revisions
-                    .insert((rid, published.revision), (base.locale, base.draft.clone()));
+                let _ = self.staged.revisions.insert(
+                    (rid, published.revision),
+                    (base.locale, base.draft().clone()),
+                );
             }
         }
         Ok(stored.refs())
@@ -2794,7 +2877,7 @@ impl ContentTx<'_, '_> {
         let keys: Vec<Vec<u8>> = locales
             .iter()
             .filter_map(|l| head.variant(*l))
-            .flat_map(|v| types.unique_keys(&head.kind, &v.draft))
+            .flat_map(|v| types.unique_keys(&head.kind, v.draft()))
             .collect();
         for key in keys {
             let holder = match self.staged.unique.get(&key) {
@@ -2951,7 +3034,7 @@ impl ContentTx<'_, '_> {
         let draft = head
             .variant(locale)
             .ok_or_else(|| Error::invalid("locale", "the entity has no such translation"))?
-            .draft
+            .draft()
             .clone();
         self.record_body(head, locale, draft, message)
     }
@@ -3027,7 +3110,7 @@ impl ContentTx<'_, '_> {
             let _ = self.check_parent(rid, parent)?;
         }
         let base = head.base();
-        if let Some(path) = base.draft.path.as_deref() {
+        if let Some(path) = base.draft_path() {
             self.check_free(&head.site, path, rid, base.locale)?;
         }
         self.put_head(head)?;
@@ -3065,7 +3148,7 @@ impl ContentTx<'_, '_> {
         let variant = head
             .variant_mut(locale)
             .ok_or_else(|| Error::invalid("locale", "the entity has no such translation"))?;
-        patch.apply(&mut variant.draft)
+        variant.patch(patch)
     }
 
     /// Change the draft of the `locale` translation, starting it when there
@@ -3086,7 +3169,7 @@ impl ContentTx<'_, '_> {
             None => {
                 let draft = Body {
                     path: None,
-                    fields: head.base().draft.fields.clone(),
+                    fields: head.base().draft().fields.clone(),
                 };
                 head.add_variant(locale, draft, source)?;
             }
@@ -3116,7 +3199,7 @@ impl ContentTx<'_, '_> {
             .ok_or_else(|| Error::invalid("revision", "the entity has no such revision"))?;
         head.variant_mut(locale)
             .ok_or_else(|| Error::invalid("locale", "the entity has no such translation"))?
-            .draft = body;
+            .set_draft(body);
         self.put_head(head)
     }
 
@@ -3178,7 +3261,7 @@ impl ContentTx<'_, '_> {
             ];
             for n in candidates.into_iter().flatten() {
                 if let Some((l, body)) = self.revision_body(rid, n)? {
-                    if l == locale && body == variant.draft {
+                    if l == locale && &body == variant.draft() {
                         keep = Some(n);
                         break;
                     }
@@ -3196,9 +3279,11 @@ impl ContentTx<'_, '_> {
             variant.published = Some(Published {
                 revision: n,
                 at_ms: now,
-                path: variant.draft.path.clone(),
-                refs: ref_set(variant.draft.refs()),
+                path: variant.draft_path().map(str::to_owned),
+                refs: ref_set(variant.draft().refs()),
             });
+            // The revision holds the draft's fields: the head marks them.
+            variant.draft_is_published();
             if head.first_published_ms == 0 {
                 head.first_published_ms = now;
             }
@@ -3286,7 +3371,7 @@ impl ContentTx<'_, '_> {
             .variant(locale)
             .map(|v| {
                 [
-                    v.draft.path.clone(),
+                    v.draft_path().map(str::to_owned),
                     v.published.as_ref().and_then(|p| p.path.clone()),
                 ]
             })
@@ -3344,7 +3429,7 @@ impl ContentTx<'_, '_> {
                 let Some(variant) = head.variant(locale) else {
                     continue;
                 };
-                let draft = moved(variant.draft.path.as_deref());
+                let draft = moved(variant.draft_path());
                 let published = moved(variant.published.as_ref().and_then(|p| p.path.as_deref()));
                 if draft.is_none() && published.is_none() {
                     continue;
@@ -3566,7 +3651,7 @@ impl ContentTx<'_, '_> {
         }
         let mut names: Vec<String> = Vec::new();
         for variant in &head.variants {
-            names.extend(variant.draft.fields_referring(target).map(str::to_owned));
+            names.extend(variant.draft().fields_referring(target).map(str::to_owned));
             let Some(published) = &variant.published else {
                 continue;
             };
@@ -3595,7 +3680,9 @@ impl ContentTx<'_, '_> {
         let mut head = self.head(source)?;
         let before = head.clone();
         for variant in &mut head.variants {
-            let _ = variant.draft.detach(target);
+            if variant.draft().fields_referring(target).next().is_some() {
+                let _ = variant.draft_mut().detach(target);
+            }
         }
         let published: Vec<(Locale, u32)> = head
             .variants
@@ -3611,7 +3698,7 @@ impl ContentTx<'_, '_> {
                 // A head from 0.1 to 0.3: its draft was its published body.
                 None => before
                     .variant(locale)
-                    .map(|v| v.draft.clone())
+                    .map(|v| v.draft().clone())
                     .ok_or_else(|| Error::corrupt("an entity without its revision", 0))?,
             };
             let _ = body.detach(target);
@@ -4094,7 +4181,7 @@ impl ContentTx<'_, '_> {
                 "the entity has no such translation",
             ));
         }
-        let bytes = releases::estimate(entity.encode()?.len());
+        let bytes = releases::estimate(entity.encode(false)?.len());
         let old = self.release_item(id, rid)?;
         let items = release.items + u32::from(old.is_none());
         if items as usize > releases::MAX_ITEMS {
@@ -4160,7 +4247,7 @@ impl ContentTx<'_, '_> {
         let mut total = 0u64;
         for (rid, mut item) in self.release_items(id)? {
             let bytes = match self.head(rid) {
-                Ok(entity) => releases::estimate(entity.encode()?.len()),
+                Ok(entity) => releases::estimate(entity.encode(false)?.len()),
                 // Skipped when the release runs.
                 Err(Error::Invalid { .. }) => 0,
                 Err(err) => return Err(err),
@@ -4294,7 +4381,7 @@ impl ContentTx<'_, '_> {
         let mut largest = 0u32;
         for (rid, _) in self.release_items(id)? {
             let bytes = match self.head(rid) {
-                Ok(entity) => releases::estimate(entity.encode()?.len()),
+                Ok(entity) => releases::estimate(entity.encode(false)?.len()),
                 Err(Error::Invalid { .. }) => 0,
                 Err(err) => return Err(err),
             };
@@ -5440,7 +5527,12 @@ impl ContentRead<'_> {
 pub(crate) fn fuzz(data: &[u8]) {
     let _ = decode_ops(1, FORMAT, data);
     let _ = decode_ops(1, FORMAT_CREATE_ONLY, data);
-    let _ = Head::decode(data, 0);
+    let _ = Head::decode(data, 0, DraftFields::Skip);
+    let _ = Head::decode(
+        data,
+        0,
+        DraftFields::Load(&mut |_, n| Ok((n % 2 == 0).then(Vec::new))),
+    );
     let _ = Revision::decode(data, 0);
     let _ = decode_route(data, 0);
     let _ = SpaceSpec::decode(data, 0);
@@ -5473,7 +5565,7 @@ mod tests {
             refs: Vec::new(),
         });
         let revision =
-            Revision::new(Locale::EN, u64::from(n), "", head.base().draft.clone()).unwrap();
+            Revision::new(Locale::EN, u64::from(n), "", head.base().draft().clone()).unwrap();
         let mut body = Vec::new();
         let mut w = Writer::new(&mut body);
         w.u8(OP_PUT_REVISION);
@@ -5482,7 +5574,7 @@ mod tests {
         w.bytes32(&revision.encode().unwrap()).unwrap();
         w.u8(OP_PUT_HEAD);
         w.bytes(rid.as_bytes());
-        w.bytes32(&head.encode().unwrap()).unwrap();
+        w.bytes32(&head.encode(false).unwrap()).unwrap();
         body
     }
 

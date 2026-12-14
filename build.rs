@@ -14,6 +14,9 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nex_latency)");
     // Set by the crash tests: builds the crash points (`outage` failpoints).
     println!("cargo::rustc-check-cfg=cfg(outage)");
+    // Set by a test run that writes every content head with draft marks, as
+    // `Feature::DraftReferences` does: `src/db.rs`.
+    println!("cargo::rustc-check-cfg=cfg(nex_draft_marks)");
     // Set by `cargo fuzz`: builds the hidden decoder entry points.
     println!("cargo::rustc-check-cfg=cfg(fuzzing)");
     println!("cargo::rerun-if-changed=build.rs");

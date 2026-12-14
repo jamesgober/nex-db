@@ -441,6 +441,7 @@ fn content(c: &mut Criterion) {
         });
     });
     let route_entity = route.entity();
+    draft_reads(c);
     c.bench_function("content/get_warm", |b| {
         b.iter(|| db.content().get(black_box(route.entity())).unwrap());
     });
@@ -890,6 +891,35 @@ fn replica(c: &mut Criterion) {
     drop(replica);
     drop(primary);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A working draft read of a published entity with a 4 KiB body, its draft
+/// unchanged since the publish: held whole in the head, and with draft
+/// references on, read from the published revision the head marks.
+fn draft_reads(c: &mut Criterion) {
+    for (name, references) in [
+        ("content/draft_read", false),
+        ("content/draft_read_references", true),
+    ] {
+        let t = TempDb::new(name.trim_start_matches("content/"));
+        let db = t.db();
+        if references {
+            db.enable(nex_db::Feature::DraftReferences).unwrap();
+        }
+        let rid = db
+            .content()
+            .create(
+                Entity::new("page")
+                    .field("title", "Draft")
+                    .field("body", "x".repeat(4096))
+                    .path("/d"),
+            )
+            .unwrap();
+        let _ = db.content().publish(rid).unwrap();
+        c.bench_function(name, |b| {
+            b.iter(|| db.content().draft(black_box(rid)).unwrap());
+        });
+    }
 }
 
 criterion_group!(

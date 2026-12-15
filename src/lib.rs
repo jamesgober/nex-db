@@ -210,6 +210,7 @@ pub use crate::core::keys::root_keys_loaded;
 pub use crate::{
     backup::{BackupInfo, RestorePoint, restore},
     core::keys::Keys,
+    core::log::{LogCut, preview_log_cut},
     db::{
         Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database, Feature, Read,
         Transaction, open,

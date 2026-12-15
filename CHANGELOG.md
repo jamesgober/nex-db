@@ -20,6 +20,9 @@ A content type, or a space by default, can keep only its newest revisions.
 
 - `Revisions`: `All` (the default) or `Keep(n)`. `Type::revisions(policy)` sets a type's; `ContentTx::set_default_revisions` and `Content::set_default_revisions` set the space's default for types that set none, and `SpaceSpec::default_revisions` reads it. A redefinition of a type that sets no policy keeps the one it had, and `set_space` keeps the space's default.
 - `Feature::RevisionPolicy`, needed to set a policy.
+- `Error::LogDamaged { at }` (NEX-1016): the commit log stops at a damaged record with whole records after it. A power cut while a group of commits is being written can leave this, with nothing acknowledged past the damage; damage to the files can leave the same with saved commits past it. Until 0.9.39 both were reported as `Corrupt` (NEX-1007).
+- `preview_log_cut(database, scratch)` and `LogCut`: copy the commit log, cut the copy at its first damaged record, and report what the cut drops (`damaged_at`, `kept_records`, `last_kept`, `cut_bytes`). The database's own files are only read.
+- `docs/RECOVERY.md`: the steps for a database that does not open, and for `LogDamaged` how to decide between cutting the log and restoring a backup.
 - Under `Keep(n)` the commit that records a revision, or that stops publishing one (an unpublish, or a publish of another revision), removes the entity's revisions past the newest `n`, except any a locale publishes. A revision the same commit records and would remove at once is never written. A read started before the removal still reads the removed revisions; replicas and restores remove the same ones.
 - Benchmarks `content/save_revision` and `content/save_revision_keep`: a draft save and a recorded revision in one commit took 2.34 ms, and under `Keep(2)`, removing one revision per commit, 2.44 ms (Windows, release build; the commit's flush to disk is most of both). Listing the revision keys on every commit instead had measured 2.57 ms.
 
@@ -31,10 +34,13 @@ A content type, or a space by default, can keep only its newest revisions.
 
 - Windows only: a power cut can lose data that a checkpoint already covered. A store's flush can return before its new manifest is durable, and the checkpoint then drops the commit log records the flush covered. Linux is not affected. The fix is planned for lsm-db.
 - A power cut during a new database's first commit can leave a log a strict open refuses. No acknowledged commit is lost, but that database does not open; it holds nothing yet and can be created again. The fix is planned for wal-db 1.8.1.
+- A power cut while a group of commits is being written can leave a torn record with a whole one after it, on every platform. The open refuses with `LogDamaged`; no acknowledged commit is lost, and `docs/RECOVERY.md` gives the steps to open it again. Telling this case apart from damage at open, so that it opens on its own, needs a change to the log record format and comes with the next one.
 
 ### Tests
 
 - With no policy set, types and space settings encode to the bytes 0.9.39 wrote (golden tests); 0.9.39 itself refuses a database with the feature on as made by a newer nex-db.
+- Power cuts on the simulated disk (`--cfg outage`) during groups of commits written before one flush, as the commit pipeline writes them: every state opens with every acknowledged commit, or refuses with `LogDamaged` and a cut at the damage keeps every acknowledged commit. Of 117 states, 29 refused.
+- `tests/recovery.rs`: damage in the middle of the log is `LogDamaged`; the preview reports the cut without changing the log and refuses an existing scratch directory; with the cut log in place, an open that would lose saved commits reports `Corrupt`.
 - `tests/revision_policy.rs`: the feature gate and `Keep(0)` refused; `Keep(2)` across saves, a publish that moves the protection, a revert to a removed revision refused, and a reopen; an unpublish and a publish of a recorded revision removing what they stop publishing; a narrowed policy and a 300-revision history; several revisions in one commit; a type's policy over the space's default, `set_space` and a redefinition keeping policies; a snapshot reading a removed revision as the published body and as a marked draft; a replica and a restore; a delete after removals.
 
 ## [0.9.39] - 2026-12-12

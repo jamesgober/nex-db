@@ -42,6 +42,7 @@ high value, **P3** nice to have. Every P0 and P1 item exists by 1.0.
 - [Health and observers](#health-and-observers)
 - [Backup and restore](#backup-and-restore)
 - [Read replica](#read-replica)
+- [When a database does not open](#when-a-database-does-not-open)
 - [Errors](#errors)
 - [Limits](#limits)
 - [What the API never offers](#what-the-api-never-offers)
@@ -1876,6 +1877,19 @@ assert!(replica.content().get(id)?.is_some());
   priority stream comes with replica groups), and neither side may run the
   auth engine in its own process.
 
+## When a database does not open
+
+The steps for each error that keeps a database closed are in
+[`RECOVERY.md`](./RECOVERY.md).
+
+| Item | Since | Notes |
+|---|---|---|
+| `nex_db::preview_log_cut(database, scratch) -> Result<LogCut>` | 0.9.40 | copies the commit log to `scratch` (which must not exist), cuts the copy at its first damaged record, and reports what the cut drops; the database's files are only read |
+| `LogCut::damaged_at() -> Option<u64>` | 0.9.40 | byte offset of the first damaged record; `None` when the log has none |
+| `LogCut::kept_records() -> u64` | 0.9.40 | records the cut log keeps |
+| `LogCut::last_kept() -> Option<Position>` | 0.9.40 | the last commit the cut log keeps; compare it with the last position known to be saved |
+| `LogCut::cut_bytes() -> u64` | 0.9.40 | bytes of log the cut removes |
+
 ## Errors
 
 Every fallible call returns `nex_db::Result<T>` with `nex_db::Error`, which is
@@ -1900,6 +1914,7 @@ ever contains a token, password, hash, or key.
 | `ReadOnlyReplica` | NEX-1013 | 0.8 | a write was asked of a read replica | send it to the primary |
 | `ReplicaBehind { oldest }` | NEX-1014 | 0.8 | the primary no longer holds the commits a replica needs | seed the replica again from a new backup |
 | `NewerFormat { what, format }` | NEX-1015 | 0.9.29 | the catalog was written by a newer nex-db, in a format this version does not know; the data is not damaged | open the database with that version or a later one |
+| `LogDamaged { at }` | NEX-1016 | 0.9.40 | the commit log stops at a damaged record with whole records after it: a power cut during a group of commits (nothing acknowledged lost) or damage to the files (saved commits after it) | follow `docs/RECOVERY.md`: preview the cut on a copy, compare positions, then cut or restore a backup |
 
 `error.code()` returns the code. `Display` gives the message; `source()` gives
 the operating-system error for `Storage`.

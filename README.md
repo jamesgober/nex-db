@@ -90,6 +90,7 @@ One gap after an upgrade to 0.9.27, or a return to it after running an older ver
 - [`docs/API.md`](./docs/API.md): the public API through 1.0, with the version each item arrives in.
 - [`docs/LOG_FORMAT.md`](./docs/LOG_FORMAT.md): the bytes of a commit log record.
 - [`docs/FILE_FORMATS.md`](./docs/FILE_FORMATS.md): the database directory and its files.
+- [`docs/RECOVERY.md`](./docs/RECOVERY.md): what to do when a database does not open.
 
 ## License
 

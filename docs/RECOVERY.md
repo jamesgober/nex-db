@@ -1,0 +1,82 @@
+# Recovering a database that does not open
+
+nex-db fails closed. When an open finds something it cannot prove is
+correct, the database stays closed and the files stay as they were. This
+document covers what to do for each such error.
+
+## The commit log stops at a damaged record (NEX-1016)
+
+```text
+NEX-1016: the commit log stops at a damaged record at byte N, with whole
+records after it; the database stays closed. ...
+```
+
+`Error::LogDamaged { at }`. The open read the commit log up to a record that
+fails its checksum, and found whole records after it.
+
+### What can cause it
+
+- **A power cut while a group of commits was being written.** Commits made
+  at the same time are written to the log together and flushed to disk once.
+  If the power fails before that flush ends, the disk can keep any part of
+  what was written: a later record whole and an earlier one torn. No commit
+  in that group was acknowledged, because a commit returns only after the
+  flush. Cutting the log at the damage loses nothing the application was
+  told was saved. A process that is killed, or that crashes, does not cause
+  this: only a power cut, or a crash of the operating system, does.
+- **Damage to the files**: a failing disk, a copy that went wrong, or a
+  change made to the files by hand. The records after the damage can then
+  be commits that were saved and acknowledged. **Cutting the log at the
+  damage drops them.**
+
+The log alone does not yet say which of the two it is, so nex-db leaves the
+choice to you. Do not delete or edit anything in the database directory
+before step 4.
+
+### Steps
+
+1. **Stop** every process that opens the database.
+2. **Copy** the whole database directory somewhere else, and keep that copy
+   unchanged until you are done. Everything below can be undone from it.
+3. **Preview the cut** with `nex_db::preview_log_cut(database, scratch)`.
+   It copies the commit log to `scratch` (a directory that does not exist
+   yet), cuts the copy at the damage, and reports:
+   - `damaged_at()`: where the damage is;
+   - `kept_records()`: how many records the cut log keeps;
+   - `last_kept()`: the last commit it keeps, as a `Position`;
+   - `cut_bytes()`: how much of the log the cut removes.
+
+   The database's own files are only read.
+4. **Compare** `last_kept()` with the last commit you know was saved: the
+   `db.position()` the application last recorded, a replica's position, or
+   the newest backup's `BackupInfo::position()`.
+   - If `last_kept()` is at or past every such position, the cut drops only
+     commits that were never acknowledged. Go on to step 5.
+   - If it is before any of them, the cut would drop saved commits. Do not
+     cut. Restore the newest backup instead (`nex_db::restore`) and keep the
+     damaged directory for inspection.
+   - If you have no position to compare with, treat the cut as dropping
+     saved commits.
+5. **Replace the log.** With the database still stopped, move
+   `<database>/core/log` aside (do not delete it), and move the cut copy
+   from `scratch` into its place as `<database>/core/log`.
+6. **Open** the database. If it opens, check the newest data the
+   application wrote, then delete the log you moved aside. If it reports
+   `Corrupt` (NEX-1007), the engines hold commits the cut log no longer
+   has: the cut dropped saved commits. Put the original log back and
+   restore from a backup as in step 4.
+
+### Cost
+
+A preview copies the whole commit log once, opens the copy twice (strict,
+then cutting), and reads it once more to count what is left. It needs free
+space for one more copy of the log.
+
+## Other errors that keep the database closed
+
+| Error | What to do |
+|---|---|
+| `Corrupt` (NEX-1007) | a file failed a check: restore from a backup |
+| `NewerFormat` (NEX-1015) | the database was written by a newer nex-db: open it with that version or a later one; the data is not damaged |
+| `Storage` (NEX-1008) | the operating system refused, or a write could not be made durable: check the disk, then open again |
+| `KeyUnavailable` (NEX-1005) | the root keys were not given or do not match: open with the right keys |

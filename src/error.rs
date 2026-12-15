@@ -52,6 +52,17 @@ pub enum Error {
     /// open (stop it, or open a different directory), or another backup
     /// into the backup directory is running (wait for it to finish).
     Locked,
+    /// The commit log stops at a damaged record and whole records follow
+    /// it (0.9.40). A power cut while a group of commits was being written
+    /// can leave this, with nothing the database acknowledged past the
+    /// damage; damage on disk can leave the same, with commits past it. The
+    /// database stays closed. Follow the recovery steps in
+    /// `docs/RECOVERY.md`: [`preview_log_cut`](crate::preview_log_cut) shows
+    /// what cutting the log there would drop, on a copy.
+    LogDamaged {
+        /// Byte offset of the damaged record in the log.
+        at: u64,
+    },
     /// Stored data failed a check. The database stays closed. Restore it from
     /// a backup.
     Corrupt {
@@ -139,6 +150,7 @@ impl Error {
             Error::ReadOnlyReplica => "NEX-1013",
             Error::ReplicaBehind { .. } => "NEX-1014",
             Error::NewerFormat { .. } => "NEX-1015",
+            Error::LogDamaged { .. } => "NEX-1016",
         }
     }
 
@@ -185,6 +197,13 @@ impl fmt::Display for Error {
                 f,
                 "{code}: another owner holds the directory (another process with the database \
                  open, or a backup into it running); stop it, wait for it, or use another directory"
+            ),
+            Error::LogDamaged { at } => write!(
+                f,
+                "{code}: the commit log stops at a damaged record at byte {at}, with whole \
+                 records after it; the database stays closed. A power cut during a group of \
+                 commits can leave this, and so can damage on disk: follow the recovery \
+                 steps (preview_log_cut on a copy) before cutting the log or restoring a backup"
             ),
             Error::Corrupt { what, at } => write!(
                 f,
@@ -243,6 +262,12 @@ impl StdError for Error {
 impl From<wal_db::WalError> for Error {
     fn from(err: wal_db::WalError) -> Self {
         match err {
+            // The strict open's refusal when whole records follow the
+            // damage (wal-db's reason text, part of its 1.x behaviour).
+            wal_db::WalError::Corruption {
+                offset,
+                reason: "intact data follows a damaged record",
+            } => Error::LogDamaged { at: offset },
             wal_db::WalError::Corruption { offset, .. } => Error::corrupt("the commit log", offset),
             other => Error::storage("writing the commit log", other),
         }

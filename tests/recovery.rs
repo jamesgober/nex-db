@@ -167,10 +167,44 @@ fn test_reopen_damage_before_the_tail_stays_closed_and_leaves_the_log() {
     bytes[middle] ^= 0xff;
     fs::write(&segment, &bytes).unwrap();
 
-    assert!(matches!(Database::open(&dir.0), Err(Error::Corrupt { .. })));
+    // Whole records follow the damage: named as such (0.9.40).
+    assert!(matches!(
+        Database::open(&dir.0),
+        Err(Error::LogDamaged { .. })
+    ));
     // Refused, not repaired: the records after the damage are still there.
     assert_eq!(fs::read(&segment).unwrap(), bytes);
+    assert!(matches!(
+        Database::open(&dir.0),
+        Err(Error::LogDamaged { .. })
+    ));
+
+    // The preview, on a copy, reports the cut and leaves the log as it is.
+    let scratch = dir.0.with_extension("cut");
+    let cut = nex_db::preview_log_cut(&dir.0, &scratch).unwrap();
+    assert!(cut.damaged_at().is_some());
+    assert!(cut.cut_bytes() > 0);
+    assert!(cut.kept_records() < 5);
+    assert_eq!(fs::read(&segment).unwrap(), bytes);
+    // An existing scratch directory is refused, not overwritten.
+    assert!(matches!(
+        nex_db::preview_log_cut(&dir.0, &scratch),
+        Err(Error::Invalid { .. })
+    ));
+
+    // This damage dropped saved commits: the stores hold more than the cut
+    // log, and an open with the cut log in place says so.
+    let log = dir.0.join("core").join("log");
+    let aside = dir.0.join("log.before-cut");
+    fs::rename(&log, &aside).unwrap();
+    fs::rename(&scratch, &log).unwrap();
     assert!(matches!(Database::open(&dir.0), Err(Error::Corrupt { .. })));
+    fs::remove_dir_all(&log).unwrap();
+    fs::rename(&aside, &log).unwrap();
+    assert!(matches!(
+        Database::open(&dir.0),
+        Err(Error::LogDamaged { .. })
+    ));
 }
 
 #[test]

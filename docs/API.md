@@ -414,7 +414,7 @@ Rules:
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
 | `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
 | `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
-| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit`, from 0.9.39 `Feature::DraftReferences` | 0.9.30 | P2 |
+| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit`, from 0.9.39 `Feature::DraftReferences`, from 0.9.40 `Feature::RevisionPolicy` | 0.9.30 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
@@ -1208,7 +1208,7 @@ A space declares its types. Undeclared fields are stored but not indexed.
 | `.reference(name, Rule::Restrict \| Rule::Detach \| Rule::Cascade)` | what deleting the target does |
 | `.searchable(weight)` | part of the text index, with a weight |
 | `.copied_from(reference, field)` | a copy of a field of the entity an `Entity` reference points at, kept current by the engine |
-| `.revisions(RevisionPolicy::keep(n) \| keep_for(Duration))` | how many revisions to keep |
+| `.revisions(Revisions::All \| Revisions::Keep(n))` | 0.9.40, with `Feature::RevisionPolicy`: how many revisions its entities keep, in place of the space's default; a redefinition that sets none keeps the type's |
 
 `db.content().define(Type) -> Result<()>` (P0), and `type_named(name)` to
 read one back. Changing a type adds fields or flags; a redefinition that drops
@@ -1276,7 +1276,7 @@ assert_eq!(db.content().revisions(id)?.len(), 2);
 | `set_status(id, Status)`, `set_visibility(id, Visibility)` | P1 | |
 | `trash(id)`, `restore(id)`, `delete(id)` | P1 | `trash` takes every locale down and leaves its paths `Gone` (410); `restore` brings it back as a draft and frees them; `delete` removes the entity and its revisions for good, its paths `Gone` until another entity takes them; with references, `delete` applies their rules |
 | `revert(id, revision) -> Result<()>` | P2 | 0.9.26; copies the revision's fields and path into the working draft of the locale it was recorded in; records no revision, and readers see no change until a publish, which records a new revision with the same contents; refused for an entity in the trash or a revision it does not have |
-| `db.content().revisions(id)`, `revision(id, n)` | P1 | read |
+| `db.content().revisions(id)`, `revision(id, n)` | P1 | read; with a revision policy, only the revisions it keeps |
 
 **Draft references** (0.9.39): `db.enable(Feature::DraftReferences)` stores
 a draft that has not changed since it was published as a mark naming its
@@ -1304,6 +1304,38 @@ published revision, in place of a second copy of its fields.
   corrupt: it needs 0.9.39 or later. Heads written before it was enabled
   stay as they are until the entity is next written. nex-db never enables
   it on its own.
+
+**Revision policies** (0.9.40): `db.enable(Feature::RevisionPolicy)` lets
+a type, or the space as a default, keep only its newest revisions.
+
+- `Type::revisions(Revisions::Keep(n))` for a type, and
+  `set_default_revisions(policy)` (on `ContentTx`, and on `Content` in a
+  commit of its own) for entities whose type sets none.
+  `SpaceSpec::default_revisions()` reads the default; `set_space` keeps it.
+  `Revisions::All`, keeping every revision, is the default for both.
+- `Keep(n)` keeps the newest `n` revisions (`n` at least 1) and any older
+  revision a locale publishes. The commit that records a revision (a save,
+  a publish, a translation), or that stops publishing one (an unpublish, or
+  a publish of another revision), removes the others. A revision
+  that commit records itself and would remove at once is never written. A
+  policy set on entities with many revisions removes them at the next such
+  commit of each, not before.
+- Removed revisions are gone: `revisions` no longer lists them,
+  `revision` returns `None`, and `revert` to one is refused. A read
+  started before the removal still reads them. Replicas and restores
+  remove the same ones.
+- Cost: under `Keep(n)` such a commit checks by key (without reading
+  values) the few revisions that can have left the policy: those past the
+  previous cutoff and those that were published. The first one after a
+  policy is set or narrowed lists the entity's revision keys once. Under
+  `All` nothing changes. A save and a recorded revision in one commit took 2.34 ms, and 2.44 ms under `Keep(2)` (`content/save_revision`, `content/save_revision_keep`).
+- A one-way step for older versions once a policy is set: types and space
+  settings are written in formats they cannot read, and commits that
+  remove revisions hold an operation they do not know. The catalog bit
+  makes 0.9.29 to 0.9.39 report the database as made by a newer nex-db
+  (`NewerFormat`, NEX-1015) from the moment the feature is enabled; 0.9.28
+  and older report it as corrupt (NEX-1007). It is not corrupt: it needs
+  0.9.40 or later.
 
 `Status`: `Draft`, `Review`, `Published`, `Archived`, `Trashed`. Workflow
 stages beyond these are an application field. `Visibility`: `Public`,

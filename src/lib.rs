@@ -202,7 +202,7 @@ pub use crate::content::{
     locale::{Locale, SpaceSpec},
     releases::{MAX_ITEMS as MAX_RELEASE_ITEMS, Release, ReleaseItem, ReleaseState, Released},
     search::{Hit, Hits, Search},
-    types::{FieldType, Rule, Type},
+    types::{FieldType, Revisions, Rule, Type},
 };
 #[cfg(feature = "split-auth")]
 #[doc(hidden)]

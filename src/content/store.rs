@@ -337,6 +337,23 @@ impl Store {
         self.opened(self.lsm.scan_limit(range, limit)?)
     }
 
+    /// True when `key` holds a value; the value is not opened.
+    pub(crate) fn contains(&self, key: &[u8]) -> Result<bool> {
+        Ok(self.lsm.get(key)?.is_some())
+    }
+
+    /// The keys in `range`, their values left unopened.
+    pub(crate) fn keys_in<R>(&self, range: R) -> Result<Vec<Vec<u8>>>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
+        Ok(self
+            .lsm
+            .scan_limit(range, usize::MAX)?
+            .map(|(key, _)| key)
+            .collect())
+    }
+
     pub(crate) fn scan_prefix(&self, prefix: &[u8]) -> Result<Pairs> {
         self.opened(self.lsm.scan_prefix(prefix)?)
     }

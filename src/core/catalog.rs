@@ -60,8 +60,14 @@ pub(crate) const FEATURE_SEALED_AUDIT: u64 = 1 << 2;
 /// Feature bit: a content draft whose fields are its published revision's
 /// is stored as a mark in its head (0.9.39).
 pub(crate) const FEATURE_DRAFT_REFERENCES: u64 = 1 << 3;
-const KNOWN_FEATURES: u64 =
-    FEATURE_COMMIT_KEYS | FEATURE_RELEASES | FEATURE_SEALED_AUDIT | FEATURE_DRAFT_REFERENCES;
+/// Feature bit: content types and spaces can keep fewer revisions, and
+/// commits can remove revisions (0.9.40).
+pub(crate) const FEATURE_REVISION_POLICY: u64 = 1 << 4;
+const KNOWN_FEATURES: u64 = FEATURE_COMMIT_KEYS
+    | FEATURE_RELEASES
+    | FEATURE_SEALED_AUDIT
+    | FEATURE_DRAFT_REFERENCES
+    | FEATURE_REVISION_POLICY;
 
 /// The format a catalog of `collections` with the feature mask `features`
 /// is written in.

@@ -442,6 +442,7 @@ fn content(c: &mut Criterion) {
     });
     let route_entity = route.entity();
     draft_reads(c);
+    revision_policy(c);
     c.bench_function("content/get_warm", |b| {
         b.iter(|| db.content().get(black_box(route.entity())).unwrap());
     });
@@ -918,6 +919,43 @@ fn draft_reads(c: &mut Criterion) {
         let _ = db.content().publish(rid).unwrap();
         c.bench_function(name, |b| {
             b.iter(|| db.content().draft(black_box(rid)).unwrap());
+        });
+    }
+}
+
+/// A recorded revision (a draft save and `save_revision` in one commit),
+/// keeping every revision and keeping the newest two: the second also
+/// lists the revisions past the policy and removes one per commit.
+fn revision_policy(c: &mut Criterion) {
+    use nex_db::{FieldType, Patch, Revisions, Type};
+    for (name, keep) in [
+        ("content/save_revision", None),
+        ("content/save_revision_keep", Some(Revisions::Keep(2))),
+    ] {
+        let t = TempDb::new(name.trim_start_matches("content/"));
+        let db = t.db();
+        let mut ty = Type::new("note").field("title", FieldType::Text);
+        if let Some(policy) = keep {
+            db.enable(nex_db::Feature::RevisionPolicy).unwrap();
+            ty = ty.revisions(policy);
+        }
+        db.content().define(ty).unwrap();
+        let rid = db
+            .content()
+            .create(Entity::new("note").field("title", "0").path("/n"))
+            .unwrap();
+        let _ = db.content().publish(rid).unwrap();
+        let mut i = 0u64;
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                i += 1;
+                db.commit(|tx| {
+                    let mut content = tx.content();
+                    content.save_draft(rid, Patch::new().set("title", i.to_string()))?;
+                    content.save_revision(black_box(rid), "")
+                })
+                .unwrap()
+            });
         });
     }
 }

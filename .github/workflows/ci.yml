@@ -46,6 +46,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
+      # lsm-db's `durability` feature must never be on in nex-db's build:
+      # with `secure_delete` it can lose acknowledged writes before lsm-db
+      # 1.13.1. Cargo unifies features, so one dependency or feature asking
+      # for it turns it on for every user of lsm-db in the build.
+      - name: lsm-db durability off
+        shell: bash
+        run: |
+          for set in "" "${{ matrix.all-features }}" "--no-default-features --features split-auth,totp,content"; do
+            tree=$(cargo tree -e features -i lsm-db $set)
+            if ! echo "$tree" | grep -q 'lsm-db feature "std"'; then
+              echo "lsm-db not found in the tree ($set): the check would pass without checking"
+              exit 1
+            fi
+            if echo "$tree" | grep -q 'lsm-db feature "durability"'; then
+              echo "lsm-db's durability feature is on ($set)"
+              echo "$tree"
+              exit 1
+            fi
+          done
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (all features)

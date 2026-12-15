@@ -175,7 +175,7 @@ What a first production deploy on a shared host needs.
 - [x] 0.9.38: `Memory::session_bytes`, the session table's heap (D-182).
 - [x] 0.9.39: `Feature::DraftReferences`: a draft unchanged since its publish stored as a mark naming the published revision, so a publish writes its fields once (D-183).
 - [x] 0.9.40: `Feature::RevisionPolicy`: a revision policy per type with a space default, `Revisions::All` (the default) or `Revisions::Keep(n)`; older revisions removed in the commit that records a revision, never one a locale publishes (D-184). `Error::LogDamaged` (NEX-1016), `preview_log_cut`, and `docs/RECOVERY.md` for a torn record with whole ones after it (D-186).
-- [ ] 0.9.41: large values in value files of their own, through lsm-db 1.13 (blocked on that release), and the write cost measured again with `tests/write_cost.rs`.
+- [ ] 0.9.41: large values in value files of their own, through lsm-db 1.13, requiring 1.13.1 at least (blocked on that release, D-187), and the write cost measured again with `tests/write_cost.rs`.
 - [x] 0.9.35: rotation without growth: a session keeps the two tokens it replaced last, for a day at most; a kept one presented after its successor was used revokes the session (D-177). Directory names made durable at open, wal-db 1.6.1 (D-178). `Keys::vault` on macOS fails closed instead of waiting for a Keychain prompt, key-vault 1.3.1 (D-179).
 - [x] 0.9.34: `Keys::vault(name)` behind feature `vault`: the root key from Credential Manager, the Keychain, or systemd credentials through key-vault 1.3's `OsFetch`; no crate but key-vault added (D-176).
 - [x] 0.9.32: assets: the `Asset` builder, `Entry::asset()`, `assets_with_hash` from keyed hash rows written with the head, and variants deleted with their original (D-174).

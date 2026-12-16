@@ -13,6 +13,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 - `docs/FILE_FORMATS.md` and `docs/LOG_FORMAT.md` checked against the code: the TOTP row is format 2 (since 0.8), and the formats, rows, ops, feature bits, and files added since 0.8 that were missing are described, with replica shipments and signed audit exports. Each format a version moves a database to now says what an older version does with it.
 - `docs/API.md`: the value, role, position, page, and patch accessors that were missing, the space's `default_locale()`, revision policies no longer listed as planned, the setup example on the current tag, and a program given to `separate_process_program` must be built from the same version.
 
+### Changed
+
+- `preview_log_cut` copies the log's `synced` file (how far wal-db knows the log is on the disk) after every other file of the log, so a copy of a log still being written never holds a mark taken after its segments. No other path copies log files: backups, restores, and replicas move log records, and store dumps are logs of their own. `docs/LOG_FORMAT.md` says so, and that copying the files of an open database's log is not a supported backup: a live copy goes through `Database::backup`.
+
 ### Tests
 
 - `write_cost_large_values` reports `wchar` on Linux, the same measure as the Windows figure, and `write_bytes` beside it, and writes mark files around the measured rounds so a trace of the write calls can split the bytes by file.

@@ -131,17 +131,18 @@ pub enum Error {
         /// The format number found.
         format: u16,
     },
-    /// A store's runs are missing or damaged, and the store's directory
-    /// holds another run file that may have the same data (0.9.41). A power
-    /// cut can leave this after lsm-db 1.12 to 1.13.0 wiped runs an older
-    /// manifest still named. Nothing was removed and the database stays
-    /// closed. Copy the whole database directory first, then follow
-    /// `docs/RECOVERY.md`: the steps rebuild the store's manifest on the
-    /// copy.
+    /// A store failed a check when it was opened: a run or its manifest is
+    /// missing or damaged (0.9.41; from 0.9.42 every such check, before
+    /// only the case where another run file may hold the same data). A
+    /// power cut can leave this after lsm-db 1.12 to 1.13.0 wiped runs an
+    /// older manifest still named, and so can damage on disk. Nothing was
+    /// removed and the database stays closed. Copy the whole database
+    /// directory first, then follow `docs/RECOVERY.md` on the copy.
     StoreDamaged {
         /// The store's directory.
         store: std::path::PathBuf,
-        /// lsm-db's account: the damaged runs and the steps.
+        /// lsm-db's account of what failed, and the steps when it names
+        /// them.
         reason: &'static str,
     },
 }
@@ -236,10 +237,10 @@ impl fmt::Display for Error {
             ),
             Error::StoreDamaged { store, reason } => write!(
                 f,
-                "{code}: the store at {} has missing or damaged runs, and another run file in it \
-                 may hold the same data; nothing was removed and the database stays closed. Copy \
-                 the whole database directory before anything else, then follow the recovery \
-                 steps on the copy. lsm-db reports: {reason}",
+                "{code}: the store at {} failed a check when it was opened (a run or its \
+                 manifest is missing or damaged); nothing was removed and the database stays \
+                 closed. Copy the whole database directory before anything else, then follow the \
+                 recovery steps on the copy. lsm-db reports: {reason}",
                 store.display()
             ),
             Error::Corrupt { what, at } => write!(

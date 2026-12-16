@@ -6,6 +6,28 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.42] - 2026-12-16
+
+Every check a store fails when it is opened is now `StoreDamaged` (NEX-1018), with its copy-first message. No format change.
+
+### Upgrading
+
+- Nothing to do but update. Databases are read and written as 0.9.41 reads and writes them, and 0.9.41 opens a database 0.9.42 has used.
+- Code that matches `Error::Storage` to detect a damaged store should match `Error::StoreDamaged`: a damaged run or a missing manifest no longer comes as `Storage`.
+
+### Changed
+
+- `Error::StoreDamaged` (NEX-1018) now covers every check a store fails at open: a run or its manifest missing or damaged, whether or not another run file may hold the same data. 0.9.41 gave it only in that last case; every other case (every run zeroed with nothing beside them, a missing manifest) came as `Storage` (NEX-1008). The open still removes nothing, and the message still says to copy the whole directory first. The mapping goes by lsm-db's error kind, not its wording. A damaged run found by a read after the open is still `Storage`.
+- The `StoreDamaged` message reads "failed a check when it was opened (a run or its manifest is missing or damaged)" in place of naming another run file.
+
+### Tests
+
+- `tests/recovery.rs`: a store with every run zeroed and no other run file, and a store whose manifest is missing, are refused with `StoreDamaged` naming the store, twice, with every file in the store left as it was; the missing manifest is rebuilt on a copy and every entity reads back.
+
+### Documentation
+
+- `docs/RECOVERY.md`: NEX-1018 covers every check a store fails at open; when every run is damaged and nothing is beside them, restore a backup.
+
 ## [0.9.41] - 2026-12-15
 
 Requires lsm-db 1.13.2 and wal-db 1.8.2, which fix data loss after a power cut. A store an earlier version left damaged is refused with an error of its own. No format change.
@@ -1029,7 +1051,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.41...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.42...HEAD
+[0.9.42]: https://github.com/jamesgober/nex-db/compare/v0.9.41...v0.9.42
 [0.9.41]: https://github.com/jamesgober/nex-db/compare/v0.9.40...v0.9.41
 [0.9.40]: https://github.com/jamesgober/nex-db/compare/v0.9.39...v0.9.40
 [0.9.39]: https://github.com/jamesgober/nex-db/compare/v0.9.38...v0.9.39

@@ -196,6 +196,7 @@ What a first production deploy on a shared host needs.
 - [x] Seal the audit chain once crypt-io offers deterministic sealing (0.9.31, D-173).
 - Format freeze rehearsal; documentation complete; `docs/STABILITY-1.0.md` drafted.
 - **Exit:** every 0.8 database opens, and a downgrade is refused cleanly.
+  - [x] Tested from 0.8.1 fixtures, closed and stopped without closing; 0.8.1 refuses an upgraded database without changing a file, with a message `docs/RECOVERY.md` explains (D-190).
 
 ## 0.10.x Review
 

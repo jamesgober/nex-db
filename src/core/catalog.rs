@@ -260,6 +260,7 @@ impl Catalog {
     }
 
     /// The backup taken before value files were enabled, once they are.
+    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn value_files_backup(&self) -> Option<SwitchBackup> {
         self.state
             .read()

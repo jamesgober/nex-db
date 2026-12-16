@@ -151,8 +151,8 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
 /// # }
 /// ```
 ///
-/// Its reads are the database's: [`auth`](Replica::auth),
-/// [`content`](Replica::content), [`read`](Replica::read), and
+/// Its reads are the database's: `auth`,
+/// `content`, [`read`](Replica::read), and
 /// [`feed`](Replica::feed). Every write fails with
 /// [`Error::ReadOnlyReplica`]. A replica's directory is a complete
 /// database: to promote it after losing the primary, drop the replica and
@@ -200,7 +200,7 @@ impl Replica {
     /// - [`Error::Corrupt`] when a frame fails its seal or does not decode.
     /// - [`Error::KeyUnavailable`] at the first commit under keys this
     ///   replica does not hold: the primary was re-keyed. The commits
-    ///   before it are held; [`rekey`](Self::rekey) the replica and receive
+    ///   before it are held; `rekey` the replica and receive
     ///   again.
     /// - [`Error::Storage`] when reading `from`, or writing the replica's
     ///   log, fails.

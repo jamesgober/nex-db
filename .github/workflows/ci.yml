@@ -108,6 +108,60 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  # Every supported feature set on its own: a `cfg` that names one engine
+  # where the code needs the other breaks only the build without that
+  # engine. The list is explicit; a new supported set is added here.
+  features:
+    name: Features (${{ matrix.set.name }} / ${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, "1.85"]
+        set:
+          - name: auth only
+            flags: --no-default-features --features auth
+          - name: content only
+            flags: --no-default-features --features content
+          - name: no engine
+            flags: --no-default-features
+          - name: default
+            flags: ""
+          - name: all
+            flags: --all-features
+        # `device` needs Rust 1.87: on 1.85, "all" is every other feature.
+        exclude:
+          - rust: "1.85"
+            set:
+              name: all
+              flags: --all-features
+        include:
+          - rust: "1.85"
+            set:
+              name: all
+              flags: --features auth,content,split-auth,metrics,audit-export,totp,passkey,mfa,vault
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.set.name }}
+      - name: Build
+        run: cargo build --all-targets ${{ matrix.set.flags }}
+      - name: Clippy
+        run: cargo clippy --all-targets ${{ matrix.set.flags }} -- -D warnings
+      - name: Test
+        run: cargo test ${{ matrix.set.flags }}
+        timeout-minutes: 25
+      - name: Doc
+        run: cargo doc --no-deps ${{ matrix.set.flags }}
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
   # The static build: TOTP on musl with no C compiler at all, so nothing in
   # the tree compiles C (AWS-LC comes only with `passkey` or `audit-export`).
   musl:

@@ -365,23 +365,23 @@ pub enum SecurityEvent {
     SignInBlocked,
     /// A revoked session's token was presented again.
     RevokedSessionPresented,
-    /// A canary path was resolved ([`ContentTx::add_canary`](crate::ContentTx::add_canary)):
+    /// A canary path was resolved (`ContentTx::add_canary`):
     /// most likely a scanner. The path is the one the application just
     /// resolved on this thread.
     CanaryRequested,
-    /// A decoy token was presented ([`AuthTx::plant_decoy`](crate::AuthTx::plant_decoy)):
+    /// A decoy token was presented (`AuthTx::plant_decoy`):
     /// someone is using a token that was only ever planted for attackers.
     DecoyPresented,
-    /// The database was sealed ([`Database::seal`](crate::Database::seal)):
+    /// The database was sealed (`Database::seal`):
     /// its auth keys are out of memory and auth calls are refused.
     Sealed,
-    /// The database was unsealed ([`Database::unseal`](crate::Database::unseal)).
+    /// The database was unsealed (`Database::unseal`).
     Unsealed,
     /// An admin listing was refused because its realm's listing budget
-    /// for the minute is used up ([`RealmPolicy::listing_budget`](crate::RealmPolicy::listing_budget)):
+    /// for the minute is used up (`RealmPolicy::listing_budget`):
     /// something may be listing every account.
     ListingBudgetExhausted,
-    /// The database was re-keyed ([`Database::rekey`](crate::Database::rekey)).
+    /// The database was re-keyed (`Database::rekey`).
     Rekeyed,
     /// A proof of a device key failed (`Auth::prove_device`, feature
     /// `device`): a forged, old, used, or misplaced challenge, or a wrong
@@ -389,7 +389,7 @@ pub enum SecurityEvent {
     /// device.
     DeviceProofFailed,
     /// An external identity was linked to `account`
-    /// ([`AuthTx::link_external`](crate::AuthTx::link_external)), raised
+    /// (`AuthTx::link_external`), raised
     /// once the commit lands. A link the account's owner did not make is
     /// a way to take the account over.
     ExternalLinked {
@@ -397,13 +397,13 @@ pub enum SecurityEvent {
         account: AccountId,
     },
     /// An external identity was unlinked from `account`
-    /// ([`AuthTx::unlink_external`](crate::AuthTx::unlink_external)),
+    /// (`AuthTx::unlink_external`),
     /// raised once the commit lands.
     ExternalUnlinked {
         /// The account.
         account: AccountId,
     },
-    /// A token that [`AuthTx::rotate`](crate::AuthTx::rotate) replaced was
+    /// A token that `AuthTx::rotate` replaced was
     /// presented after its session moved on (0.9.35), so two parties hold
     /// the session: the session was revoked
     /// (`Revoked { reason: Revoked }`), and `account` signs in again.

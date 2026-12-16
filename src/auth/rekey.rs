@@ -67,7 +67,7 @@ impl KeyStatus {
     /// the conversion of content stored in plaintext before 0.9.18, or
     /// the content part of a re-key. Checkpoints go on with it a few
     /// thousand values at a time;
-    /// [`Database::encrypt_content`](crate::Database::encrypt_content)
+    /// `Database::encrypt_content`
     /// finishes it at once. False with split auth, where content is stored
     /// in plaintext, and in a build without the content engine.
     #[must_use]
@@ -146,7 +146,7 @@ pub(crate) fn rekey(
         let ring = KeyRing {
             generation,
             ship: old.ship_key(ship_label),
-            index: Some(old.index_key(crate::core::content_keys::INDEX_LABEL)),
+            index: Some(old.index_key(keys::INDEX_LABEL)),
             lasting,
             retiring,
         };

@@ -23,10 +23,12 @@ Every check a store fails when it is opened is now `StoreDamaged` (NEX-1018), wi
 ### Tests
 
 - `tests/recovery.rs`: a store with every run zeroed and no other run file, and a store whose manifest is missing, are refused with `StoreDamaged` naming the store, twice, with every file in the store left as it was; the missing manifest is rebuilt on a copy and every entity reads back.
+- Databases 0.8.1 wrote, one closed and one stopped without closing, open in this version: accounts in two realms, a session, API keys, published and draft revisions, a deleted page answering gone, and a page in a space of its own all read back, and writes after the upgrade survive a reopen (`tests/upgrade.rs`).
 
 ### Documentation
 
 - `docs/RECOVERY.md`: NEX-1018 covers every check a store fails at open; when every run is damaged and nothing is beside them, restore a backup.
+- `docs/RECOVERY.md`: what 0.8.1 reports when it opens a database a newer version has opened (NEX-1007 for the content store mark), and that it is not damage.
 
 ## [0.9.41] - 2026-12-15
 

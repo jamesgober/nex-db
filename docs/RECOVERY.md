@@ -189,3 +189,13 @@ before 0.9.41 opens it again.
 | `NewerFormat` (NEX-1015) | the database was written by a newer nex-db: open it with that version or a later one; the data is not damaged |
 | `Storage` (NEX-1008) | the operating system refused, or a write could not be made durable: check the disk, then open again |
 | `KeyUnavailable` (NEX-1005) | the root keys were not given or do not match: open with the right keys |
+
+### After going back to an older version
+
+Every version from 0.9.29 on refuses a database a newer version changed with `NewerFormat` (NEX-1015). Versions before that do not know the newer formats, and some report them as damage instead. 0.8.1 opening a database this version has opened stops with:
+
+```text
+NEX-1007: the content store mark failed a check at 0; the database stays closed. Restore it from a backup
+```
+
+The database is not damaged and that open changed none of its files. Do not restore a backup: open it with the newer version again. Restoring would drop every commit since the backup.

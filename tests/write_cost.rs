@@ -8,12 +8,17 @@
 //!
 //! `WRITE_COST_DIR` names the directory the databases go in (the system's
 //! temporary directory when unset), so a run can pick the disk it measures.
+//!
+//! `write_cost_large_values` counts every byte the process writes to files
+//! over many large saves, flushes and compactions included: `write_bytes`
+//! on Linux, the process's write transfer count (through PowerShell) on
+//! Windows.
 
 #![cfg(feature = "content")]
 
 use std::path::{Path, PathBuf};
 
-use nex_db::{Database, Entity, Feature, Patch};
+use nex_db::{Database, Entity, Feature, FieldType, Patch, Revisions, Type};
 
 fn log_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir.join("core").join("log"))
@@ -147,5 +152,103 @@ fn write_cost() {
         println!("{label} 267 KB save+publish, one commit: log {log:>7} B  disk {disk:>7} B");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Bytes this process has written to files: `write_bytes` on Linux, the
+/// write transfer count on Windows; 0 elsewhere.
+fn process_writes() -> u64 {
+    if cfg!(windows) {
+        let filter = format!("ProcessId={}", std::process::id());
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-CimInstance Win32_Process -Filter '{filter}').WriteTransferCount"),
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    } else {
+        disk_bytes()
+    }
+}
+
+/// Every byte written per 267 KB save and publish in one commit, over
+/// [`ROUNDS`] of them spread over [`PAGES`] pages, and the close that
+/// flushes what is left: the log, the store's flushes and its compactions.
+/// An 8 MiB memory budget, so the store flushes and compacts as a busy
+/// one does. With draft references and `Keep(2)` throughout; value files
+/// off, then on.
+#[test]
+#[ignore = "a measurement: run it by name"]
+fn write_cost_large_values() {
+    const ROUNDS: u64 = 240;
+    const PAGES: u64 = 24;
+    const BIG: usize = 267 * 1024;
+    for value_files in [false, true] {
+        let dir = fresh(if value_files { "vf-on" } else { "vf-off" });
+        let label = if value_files {
+            "value files on "
+        } else {
+            "value files off"
+        };
+        {
+            let db = Database::open(&dir).unwrap();
+            db.enable(Feature::DraftReferences).unwrap();
+            db.enable(Feature::RevisionPolicy).unwrap();
+            if value_files {
+                let _ = db.enable_value_files(dir.with_extension("backup")).unwrap();
+            }
+        }
+        let db = Database::builder(&dir)
+            .memory_budget(8 * 1024 * 1024)
+            .open()
+            .unwrap();
+        db.content()
+            .define(
+                Type::new("page")
+                    .field("title", FieldType::Text)
+                    .field("body", FieldType::Text)
+                    .revisions(Revisions::Keep(2)),
+            )
+            .unwrap();
+        let rids: Vec<_> = (0..PAGES)
+            .map(|n| {
+                let rid = db
+                    .content()
+                    .create(
+                        Entity::new("page")
+                            .field("body", text(BIG, 5000 + n))
+                            .path(format!("/big{n}")),
+                    )
+                    .unwrap();
+                let _ = db.content().publish(rid).unwrap();
+                rid
+            })
+            .collect();
+        // The log is truncated at each checkpoint, so only the process's
+        // own count covers it.
+        let start = process_writes();
+        for i in 0..ROUNDS {
+            let rid = rids[usize::try_from(i % PAGES).unwrap()];
+            db.commit(|tx| {
+                tx.content()
+                    .save_draft(rid, Patch::new().set("body", text(BIG, 9000 + i)))?;
+                tx.content().publish(rid)
+            })
+            .unwrap();
+        }
+        drop(db);
+        let all = process_writes() - start;
+        println!(
+            "{label} 267 KB save+publish x{ROUNDS} over {PAGES} pages, then close: {:>9} B written per round",
+            all / ROUNDS
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.with_extension("backup"));
     }
 }

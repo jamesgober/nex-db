@@ -6,6 +6,36 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.44] - 2026-12-16
+
+Value files, a one-way feature off by default: content stores can keep large values in files of their own. **Not for production yet**: power-cut runs against value files on ext4 and XFS have not been done. Nothing changes unless an application calls `enable_value_files`.
+
+### Upgrading
+
+- Nothing to do but update. Without value files, databases are read and written as 0.9.43 reads and writes them, and 0.9.43 opens a database 0.9.44 has used.
+- Do not enable value files on a database whose data you need until power-cut runs on ext4 and XFS cover them and pass. A later release will say when they have.
+
+### Added
+
+- `Database::enable_value_files(backup_dir)` and `Feature::ValueFiles`: content stores keep each value of 8 KiB or more, as stored, in a value file of its own (lsm-db value separation). A compaction moves a small pointer and leaves the value where it is. `enable(Feature::ValueFiles)` is refused and points to it.
+- The switch takes a full backup into `backup_dir` (empty or absent, so a new backup chain starts there), syncs it, and reads it back: every file, and every record of the store dumps and the log archive against its checksum, with no gap in the commits. Only then does it write a `SWITCH` file into `backup_dir` and commit the feature bit with the backup's absolute path and last commit. A failure at any step enables nothing and returns the error that says what failed.
+- `Database::value_files_backup()`: that path and commit, once value files are on.
+- A crash before the switch commits leaves the database as it was, and a second call with the same `backup_dir` brings the marked backup up to date, reads it back, and uses it.
+- Content stores take value files up at the next open; a space defined after the call has them from the start. Auth and commit-key stores never use them.
+- One way: 0.9.29 to 0.9.43 report such a database as made by a newer nex-db (`NewerFormat`, NEX-1015), and each content store that opened with value files keeps lsm-db's version 2 manifest. Going back means restoring the backup the switch took.
+- A deleted or replaced value stays in its value file until the file is rewritten (once half its bytes are dead) or until `compact`, which rewrites every value file holding one. Content values are sealed, so what stays is ciphertext.
+
+### Performance
+
+Measured with `tests/write_cost.rs` (`write_cost_large_values`) on Windows: 240 saves and publishes of 267 KB bodies, one commit each, over 24 pages, with draft references, `Keep(2)`, and an 8 MiB memory budget. Every byte the process wrote, the log included: 4.09 MB per save with value files off, 1.09 MB on.
+
+### Tests
+
+- A power-cut test on outage's simulated disk (`--cfg outage`, `cargo test --lib power_cut`): a content store with value files through writes, flushes, a compaction, and a close, cut at every point. Among them, the cuts between a value file's write and the manifest that names it. Each state opens, holds what the last acknowledged flush covered, reads every sealed value, and does so again after a compaction.
+- A crash-point sweep (`tests/crash.rs`): the process stopped at every crash point of large pages, `enable_value_files` with its backup, a reopen into value files, a compaction, and more pages. Every acknowledged page is there after each stop, the switch is on once its call returned, its backup restores, and the database takes more pages and a compaction. A stop between the backup and the switch's commit leaves the database unswitched with no recorded backup, and a second call into the same directory works.
+- `tests/value_files.rs`: the refusals, the recorded backup across a reopen, reads of published, draft, and revision bodies across reopens and compactions, a deleted page, a new space, a marked backup used by a second call, and restores of the backup taken by the switch and of one taken after it.
+- Unit tests: the read-back passes on a backup as written and fails on a store dump with one byte changed and against a wrong description; the catalog checkpoint keeps the recorded backup and is never written with the bit and without it.
+
 ## [0.9.43] - 2026-12-16
 
 Requires lsm-db 1.14.0. Revision pruning and the reads that need only keys no longer read values. No format change.
@@ -1079,7 +1109,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.43...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.44...HEAD
+[0.9.44]: https://github.com/jamesgober/nex-db/compare/v0.9.43...v0.9.44
 [0.9.43]: https://github.com/jamesgober/nex-db/compare/v0.9.42...v0.9.43
 [0.9.42]: https://github.com/jamesgober/nex-db/compare/v0.9.41...v0.9.42
 [0.9.41]: https://github.com/jamesgober/nex-db/compare/v0.9.40...v0.9.41

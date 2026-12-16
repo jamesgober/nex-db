@@ -37,6 +37,13 @@ pub(crate) const MIN_BUDGET: usize = 4 * 1024 * 1024;
 /// The most one store's write buffer holds.
 const MAX_WRITE_BUFFER: usize = lsm_db::DEFAULT_MEMTABLE_CAPACITY;
 
+/// The smallest value, as stored, that a content store with value files
+/// keeps in one: 8 KiB. Revision bodies and drafts of a few pages and up go
+/// there; heads, rows and small entities stay in the runs, where a read
+/// costs no second file read.
+#[cfg(feature = "content")]
+pub(crate) const VALUE_FILE_MIN: usize = 8 * 1024;
+
 /// The least one store's write buffer holds.
 const MIN_WRITE_BUFFER: usize = 256 * 1024;
 
@@ -107,6 +114,19 @@ impl Budget {
             .cache_index(true)
             .memtable_capacity(shares.write_buffer)
             .secure_delete(true)
+    }
+
+    /// How a content store opens: as [`store_config`](Self::store_config),
+    /// and with `value_files` its values of [`VALUE_FILE_MIN`] bytes or
+    /// more (as stored, sealed) in value files of their own.
+    #[cfg(feature = "content")]
+    pub(crate) fn content_config(&self, shares: Shares, value_files: bool) -> LsmConfig {
+        let config = self.store_config(shares);
+        if value_files {
+            config.value_separation(VALUE_FILE_MIN)
+        } else {
+            config
+        }
     }
 }
 

@@ -496,6 +496,79 @@ pub(crate) fn backup(
     }
 }
 
+/// The file a one-way switch writes into its backup directory once the
+/// backup is written and read back, before the switch commits. A directory
+/// holding it takes the same switch again after a crash in between.
+pub(crate) const SWITCH_MARK: &str = "SWITCH";
+
+/// True when `dir` holds a backup a switch wrote and read back
+/// ([`SWITCH_MARK`]).
+#[cfg_attr(not(feature = "content"), allow(dead_code))]
+pub(crate) fn switch_marked(dir: &Path) -> bool {
+    dir.join(SWITCH_MARK).is_file() && dir.join(MANIFEST).is_file()
+}
+
+/// Mark `dir` as a backup a switch wrote and read back.
+#[cfg_attr(not(feature = "content"), allow(dead_code))]
+pub(crate) fn mark_switch(dir: &Path, what: &str) -> Result<()> {
+    nfs::write_atomic(&dir.join(SWITCH_MARK), what.as_bytes())
+}
+
+/// Read back the backup in `dir` that `info` describes, changing nothing:
+/// the manifest; every file it names, whole; every record of every store
+/// dump and of the log archive, each against its checksum; and that the
+/// archive runs from the base to `info`'s last commit without a gap.
+///
+/// # Errors
+///
+/// [`Error::LogDamaged`] for a damaged record (of a dump or the archive),
+/// [`Error::Corrupt`] or [`Error::Storage`] naming what failed, or
+/// [`Error::Invalid`] when the backup is not the one `info` describes.
+#[cfg_attr(not(feature = "content"), allow(dead_code))]
+pub(crate) fn verify(dir: &Path, info: &BackupInfo) -> Result<()> {
+    let _lock = nfs::DirLock::acquire(dir)?;
+    let manifest =
+        Manifest::read(dir)?.ok_or_else(|| Error::corrupt("the backup manifest (missing)", 0))?;
+    if manifest.base != info.base.get() {
+        return Err(Error::invalid(
+            "backup",
+            "the manifest names another base than the backup just taken",
+        ));
+    }
+    let archive = CommitLog::open(&dir.join(ARCHIVE))?;
+    let mut last: Option<Seq> = None;
+    archive.replay(|at, bytes| {
+        let view = record::decode(bytes, at)?;
+        let expected = last.map_or(manifest.base, |seq| seq + 1);
+        if view.seq != expected {
+            return Err(Error::corrupt("the backup log sequence", view.seq));
+        }
+        last = Some(view.seq);
+        Ok(())
+    })?;
+    if last != Some(info.position.get()) {
+        return Err(Error::corrupt(
+            "the backup log (it does not end at the backup's last commit)",
+            last.unwrap_or(0),
+        ));
+    }
+    let base = dir.join(BASE);
+    for (kind, rel) in &manifest.items {
+        if *kind == ITEM_STORE {
+            let dump = CommitLog::open(&under(&base, &format!("{rel}.dump")))?;
+            dump.replay(|at, bytes| {
+                let mut r = Reader::new(bytes, "a store dump record", at);
+                let _key = r.bytes32()?;
+                let _value = r.bytes32()?;
+                r.finish()
+            })?;
+        } else {
+            let _ = fs::read(under(&base, rel)).map_err(io("reading a backed-up file"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The last record of a later backup's archive: its sequence number, its
 /// bytes, and its offset in the live log once found there.
 struct Tail {
@@ -785,4 +858,71 @@ fn restore_store(_dump: &Path, _dir: &Path) -> Result<()> {
 #[cfg(any(fuzzing, test))]
 pub(crate) fn fuzz(data: &[u8]) {
     let _ = Manifest::decode(data);
+}
+
+#[cfg(all(test, feature = "content"))]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "nex-db-backup-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ))
+    }
+
+    /// The largest file under `dir`.
+    fn largest(dir: &Path) -> PathBuf {
+        let mut best: Option<(u64, PathBuf)> = None;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let found = if path.is_dir() { largest(&path) } else { path };
+            let len = fs::metadata(&found).map_or(0, |m| m.len());
+            if best.as_ref().is_none_or(|(l, _)| len > *l) {
+                best = Some((len, found));
+            }
+        }
+        best.unwrap().1
+    }
+
+    /// The read-back passes on a backup as written and fails, naming the
+    /// damage, on one whose store dump lost a byte, or against the wrong
+    /// description.
+    #[test]
+    fn test_verify_reads_every_record_back() {
+        let root = temp_dir();
+        let db = crate::Database::open(root.join("db")).unwrap();
+        let body = "x".repeat(20_000);
+        let rid = db
+            .content()
+            .create(
+                crate::Entity::new("page")
+                    .field("body", body.as_str())
+                    .path("/a"),
+            )
+            .unwrap();
+        let _ = db.content().publish(rid).unwrap();
+        let to = root.join("backup");
+        let info = db.backup(&to).unwrap();
+        drop(db);
+        verify(&to, &info).unwrap();
+
+        let other = BackupInfo {
+            position: Position(info.position.get() + 1),
+            ..info
+        };
+        assert!(verify(&to, &other).is_err());
+
+        let dump = largest(&under(&to.join(BASE), "content/store.dump"));
+        let mut bytes = fs::read(&dump).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0x55;
+        fs::write(&dump, bytes).unwrap();
+        assert!(matches!(
+            verify(&to, &info),
+            Err(Error::LogDamaged { .. } | Error::Corrupt { .. } | Error::Storage { .. })
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
 }

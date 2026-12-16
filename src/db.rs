@@ -120,6 +120,11 @@ struct Engines {
     /// Shared by every space's schedules.
     #[cfg(feature = "content")]
     wake: Arc<crate::content::schedule::Wake>,
+    /// Content stores opened from now on keep large values in value files
+    /// (`Feature::ValueFiles`): set at the open from the catalog, and by
+    /// the call that enables it.
+    #[cfg(feature = "content")]
+    value_files: AtomicBool,
     /// Hosting takes one collection at a time.
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     hosting: Mutex<()>,
@@ -620,7 +625,8 @@ impl Registry for Engines {
                     collection.id,
                     keys,
                     Arc::clone(&self.wake),
-                    self.budget.store_config(shares),
+                    self.budget
+                        .content_config(shares, self.value_files.load(Ordering::Acquire)),
                     shares,
                 )?;
                 crash_point!();
@@ -1070,6 +1076,11 @@ impl Database {
         let budget = crate::budget::Budget::new(builder.memory_budget);
         #[cfg(any(feature = "auth", feature = "content"))]
         let shares = budget.shares(2, 1);
+        // Value files take effect at the open after the catalog holds the
+        // bit: the stores open before the log is replayed.
+        #[cfg(feature = "content")]
+        let value_files =
+            core.catalog().features() & crate::core::catalog::FEATURE_VALUE_FILES != 0;
         #[cfg(feature = "auth")]
         let auth = open_default_realm(
             &auth_dir,
@@ -1114,7 +1125,7 @@ impl Database {
                     .as_ref()
                     .map(|c| crate::content::seal::space_keys(c, DEFAULT_SPACE.id)),
                 Arc::clone(&wake),
-                budget.store_config(shares),
+                budget.content_config(shares, value_files),
                 shares,
             )?,
             #[cfg(feature = "content")]
@@ -1123,6 +1134,8 @@ impl Database {
             content_root: std::sync::RwLock::new(content_root),
             #[cfg(feature = "content")]
             wake,
+            #[cfg(feature = "content")]
+            value_files: AtomicBool::new(value_files),
             hosting: Mutex::new(()),
             #[cfg(any(feature = "auth", feature = "content"))]
             budget,
@@ -2287,7 +2300,149 @@ impl Database {
                 "feature",
                 "revision policies need the content feature of nex-db",
             )),
+            Feature::ValueFiles => Err(Error::invalid(
+                "feature",
+                "value files are enabled with enable_value_files, which backs the database up first",
+            )),
         }
+    }
+
+    /// Back the database up into `backup`, read the backup back, then
+    /// enable [`Feature::ValueFiles`]: content stores keep each value of
+    /// 8 KiB or more (as stored, sealed) in a value file of its own, with a
+    /// small pointer in the runs, so a compaction moves the pointer and
+    /// leaves the value where it is. Returns the backup, or `None` when
+    /// value files were already enabled (nothing is done then).
+    ///
+    /// **Not for production yet.** Power-cut runs against value files on
+    /// ext4 and XFS, with nex-db's settings, have not been done. Do not
+    /// enable it on a database whose data you need until they pass.
+    ///
+    /// The steps, in order; a failure at any of them enables nothing and
+    /// returns the error that says what failed:
+    ///
+    /// 1. A full backup into `backup`, which must be empty or not exist, so
+    ///    a new backup chain starts there. Every file of it is synced.
+    /// 2. A read-back: the manifest, every file, and every record of the
+    ///    store dumps and the log archive against its checksum, and the
+    ///    archive's commits without a gap from the base to the last.
+    /// 3. A `SWITCH` file in `backup`, then the commit that enables value
+    ///    files and records the backup's path and last commit
+    ///    ([`value_files_backup`](Self::value_files_backup)).
+    ///
+    /// A crash before the commit leaves the database as it was. Calling
+    /// this again with the same `backup` then works: a directory holding a
+    /// backup and its `SWITCH` file is brought up to date (an incremental
+    /// backup), read back, and used. Backups taken before stay valid, and
+    /// restore the database as it was before value files. Copy the
+    /// database directory as well if that is how you keep copies: this is
+    /// a one-way step.
+    ///
+    /// - Content stores take it up at the next open of the database (a
+    ///   store's settings are fixed while it is open); a space created
+    ///   after this call has value files from the start. Values already
+    ///   stored move to value files as compactions rewrite them;
+    ///   [`compact`](Self::compact) moves them all at once.
+    /// - One way, for older versions and for the stores: the catalog
+    ///   carries a bit 0.9.29 to 0.9.43 do not know (they report the
+    ///   database as made by a newer nex-db, NEX-1015, and 0.9.28 and older
+    ///   as corrupt, NEX-1007; it is not corrupt), and each store that
+    ///   opened with value files keeps its manifest in lsm-db's version 2
+    ///   for good.
+    /// - Cost: the backup and its read-back, once; then a read of a value
+    ///   in a value file costs one more file read, and a flush that moves
+    ///   values costs one more sync. Large values are written once instead
+    ///   of at every compaction.
+    /// - Secure deletion: a value deleted or replaced stays in its value
+    ///   file until the file is rewritten, which happens once half its bytes
+    ///   are dead, or at [`compact`](Self::compact), which rewrites every
+    ///   value file holding one. Content values are sealed, so what stays is
+    ///   ciphertext under the space's keys.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] when `backup` holds anything but a switch's
+    ///   backup, its path is not UTF-8, on a read replica, or without the
+    ///   content feature of nex-db.
+    /// - [`Error::LogDamaged`], [`Error::Corrupt`], or [`Error::Storage`]
+    ///   when the backup does not read back, naming what failed.
+    /// - The errors of [`backup`](Self::backup) and of
+    ///   [`commit`](Self::commit).
+    #[cfg(any(feature = "auth", feature = "content"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "auth", feature = "content"))))]
+    pub fn enable_value_files(
+        &self,
+        backup: impl AsRef<Path>,
+    ) -> Result<Option<crate::BackupInfo>> {
+        #[cfg(feature = "content")]
+        {
+            let bit = crate::core::catalog::FEATURE_VALUE_FILES;
+            if self.inner.core.catalog().features() & bit != 0 {
+                return Ok(None);
+            }
+            if self.inner.core.is_replica() {
+                return Err(Error::invalid(
+                    "value files",
+                    "enable them on the primary; a replica follows its commits",
+                ));
+            }
+            let backup = backup.as_ref();
+            let path = std::path::absolute(backup)
+                .map_err(|e| Error::storage("resolving the backup directory", e))?;
+            let path_text = path
+                .to_str()
+                .ok_or_else(|| Error::invalid("backup directory", "its path must be UTF-8"))?
+                .to_owned();
+            let holds = match std::fs::read_dir(backup) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(Error::storage("reading the backup directory", e)),
+            };
+            if holds && !crate::backup::switch_marked(backup) {
+                return Err(Error::invalid(
+                    "backup directory",
+                    "must be empty or not exist: enabling value files starts a new backup chain",
+                ));
+            }
+            let info = self.backup(backup)?;
+            crate::backup::verify(backup, &info)?;
+            crate::backup::mark_switch(backup, "value files\n")?;
+            // A crash here leaves the database without value files and a
+            // backup that a second call brings up to date.
+            crash_point!();
+            self.inner.core.enable_value_files(
+                &self.inner.engines,
+                crate::core::catalog::SwitchBackup {
+                    path: path_text,
+                    position: info.position().get(),
+                },
+            )?;
+            self.inner
+                .engines
+                .value_files
+                .store(true, Ordering::Release);
+            Ok(Some(info))
+        }
+        #[cfg(not(feature = "content"))]
+        {
+            let _ = backup;
+            Err(Error::invalid(
+                "feature",
+                "value files need the content feature of nex-db",
+            ))
+        }
+    }
+
+    /// The backup [`enable_value_files`](Self::enable_value_files) took
+    /// before it enabled value files: its directory, as an absolute path,
+    /// and the last commit it holds. `None` while value files are off.
+    #[must_use]
+    pub fn value_files_backup(&self) -> Option<(PathBuf, crate::Position)> {
+        self.inner
+            .core
+            .catalog()
+            .value_files_backup()
+            .map(|b| (PathBuf::from(b.path), crate::Position(b.position)))
     }
 
     /// The features enabled on this database ([`enable`](Self::enable)).
@@ -2659,15 +2814,21 @@ pub enum Feature {
     /// Revision policies (0.9.40): a content type or space can keep only
     /// its newest revisions.
     RevisionPolicy,
+    /// Value files (0.9.44): content stores keep values of 8 KiB and more
+    /// in value files of their own, which compaction does not rewrite.
+    /// Enabled only by [`Database::enable_value_files`], which backs the
+    /// database up first.
+    ValueFiles,
 }
 
 impl Feature {
-    const ALL: [Feature; 5] = [
+    const ALL: [Feature; 6] = [
         Feature::CommitKeys,
         Feature::Releases,
         Feature::SealedAudit,
         Feature::DraftReferences,
         Feature::RevisionPolicy,
+        Feature::ValueFiles,
     ];
 
     fn bit(self) -> u64 {
@@ -2677,6 +2838,7 @@ impl Feature {
             Feature::SealedAudit => crate::core::catalog::FEATURE_SEALED_AUDIT,
             Feature::DraftReferences => crate::core::catalog::FEATURE_DRAFT_REFERENCES,
             Feature::RevisionPolicy => crate::core::catalog::FEATURE_REVISION_POLICY,
+            Feature::ValueFiles => crate::core::catalog::FEATURE_VALUE_FILES,
         }
     }
 }

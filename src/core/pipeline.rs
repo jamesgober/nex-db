@@ -390,6 +390,26 @@ impl Core {
         self.write_or_fail(engines, Kind::Catalog, self.visible(), &[&staged])
     }
 
+    /// Enable value files, recording `backup`, the backup taken first, in
+    /// the same catalog commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] as for any commit.
+    #[cfg(feature = "content")]
+    pub(crate) fn enable_value_files(
+        &self,
+        engines: &dyn Registry,
+        backup: crate::core::catalog::SwitchBackup,
+    ) -> Result<()> {
+        let _defining = self.defining.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.catalog.features() & crate::core::catalog::FEATURE_VALUE_FILES != 0 {
+            return Ok(());
+        }
+        let staged = CatalogStaged::enable_value_files(backup);
+        self.write_or_fail(engines, Kind::Catalog, self.visible(), &[&staged])
+    }
+
     /// Replace the definition of collection `id`, after its engine has
     /// checked `definition`. Definition changes take the same lock as
     /// definitions (the catalog lock), so they apply one at a time, in log

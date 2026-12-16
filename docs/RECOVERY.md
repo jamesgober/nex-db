@@ -199,3 +199,5 @@ NEX-1007: the content store mark failed a check at 0; the database stays closed.
 ```
 
 The database is not damaged and that open changed none of its files. Do not restore a backup: open it with the newer version again. Restoring would drop every commit since the backup.
+
+A database with value files enabled (`enable_value_files`, 0.9.44) cannot go back to 0.9.43 or older at all: its content stores keep lsm-db's version 2 manifest. The only way back is to restore the backup that `enable_value_files` took (`value_files_backup()` gives its path; `restore` it into an empty directory) and open the restored database with the older version. That drops every commit made since the switch.

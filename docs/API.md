@@ -415,7 +415,8 @@ Rules:
 | `db.commit_serializable(\|tx\| ..) -> Result<T>` (also checks what the closure read: entities, routes, types and settings, references to an entity, accounts, identifiers, sessions, the roles policy; not listings or other index reads); `tx.content().draft(id)` reads inside a transaction | 0.4 | P1 |
 | `db.commit_with(CommitOptions, \|tx\| ..) -> Result<Committed<T>>`; `CommitOptions::new().idempotency_key(&[u8]).attempts(n).serializable(bool)` | 0.9.29 | P2 |
 | `db.enable_commit_keys() -> Result<()>`, `db.commit_keys_enabled() -> bool` | 0.9.29 | P2 |
-| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit`, from 0.9.39 `Feature::DraftReferences`, from 0.9.40 `Feature::RevisionPolicy` | 0.9.30 | P2 |
+| `db.enable(Feature) -> Result<()>`, `db.features() -> Vec<Feature>`, `db.is_enabled(Feature) -> bool`; `Feature::CommitKeys`, `Feature::Releases`, from 0.9.31 `Feature::SealedAudit`, from 0.9.39 `Feature::DraftReferences`, from 0.9.40 `Feature::RevisionPolicy`, from 0.9.44 `Feature::ValueFiles` (refused by `enable`: see `enable_value_files`) | 0.9.30 | P2 |
+| `db.enable_value_files(backup_dir) -> Result<Option<BackupInfo>>`, `db.value_files_backup() -> Option<(PathBuf, Position)>` | 0.9.44 | P2 |
 
 An idempotency key makes a retried request commit at most once. A commit with
 a key already used within the idempotency window (24 hours by default) writes
@@ -1337,6 +1338,59 @@ a type, or the space as a default, keep only its newest revisions.
   (`NewerFormat`, NEX-1015) from the moment the feature is enabled; 0.9.28
   and older report it as corrupt (NEX-1007). It is not corrupt: it needs
   0.9.40 or later.
+
+**Value files** (0.9.44): `db.enable_value_files(backup_dir)` backs the
+database up, then makes content stores keep each value of 8 KiB or more
+(as stored, sealed) in a value file of its own, with a small pointer in
+the runs. A compaction moves the pointer and leaves the value where it
+is, so a large value is written once instead of at every compaction.
+
+**Not for production yet.** Power-cut runs against value files on ext4
+and XFS, with nex-db's settings, have not been done. Do not enable it on a
+database whose data you need until they pass; the release notes of the
+version that clears it will say so.
+
+- Off by default, and `db.enable(Feature::ValueFiles)` is refused: the only
+  way to turn it on is `enable_value_files`. It returns `None`, and does
+  nothing, when value files are already on. Otherwise, in order, and a
+  failure at any step enables nothing and returns the error that says what
+  failed:
+  1. A full backup into `backup_dir`, which must be empty or not exist, so
+     a new backup chain starts there. Every file of it is synced.
+  2. A read-back of that backup: the manifest, every file, and every record
+     of the store dumps and the log archive against its checksum, and the
+     archive's commits without a gap from the base to the last.
+  3. A `SWITCH` file in `backup_dir`, then the commit that enables value
+     files and records the backup's absolute path and last commit.
+- `db.value_files_backup()` gives that path and commit once value files
+  are on: the backup to restore to go back.
+- A crash before the commit leaves the database as it was. Calling
+  `enable_value_files` again with the same `backup_dir` then works: a
+  directory holding a backup and its `SWITCH` file is brought up to date,
+  read back, and used. A directory a crash left with a partial backup and
+  no `SWITCH` file is refused; give a new one. Earlier backups stay valid
+  and restore the database as it was before.
+- Content stores take it up at the next open of the database; a space
+  defined after the call has value files from the start. Values already
+  stored move to value files as compactions rewrite them; `db.compact()`
+  moves them all at once. Auth and commit-key stores never use them.
+- One way. The catalog bit makes 0.9.29 to 0.9.43 report the database as
+  made by a newer nex-db (`NewerFormat`, NEX-1015) and 0.9.28 and older as
+  corrupt (NEX-1007); each content store that opened with value files keeps
+  lsm-db's version 2 manifest for good. Going back means restoring the
+  backup the switch took, and losing every commit since.
+- Cost: the backup and its read-back, once. Then a read of a value in a
+  value file costs one more file read, and a store flush that moves values
+  costs one more sync. Measured with
+  `tests/write_cost.rs` (`write_cost_large_values`, Windows): 240 saves
+  and publishes of 267 KB bodies in one commit each, over 24 pages, with
+  draft references, `Keep(2)`, and an 8 MiB memory budget, wrote 4.09 MB
+  per save off and 1.09 MB on, the log included.
+- Secure deletion: a deleted or replaced value stays in its value file
+  until the file is rewritten, which happens once half its bytes are dead,
+  or at `db.compact()`, which rewrites every value file holding one.
+  Content values are sealed, so what stays until then is ciphertext under
+  the space's keys.
 
 `Status`: `Draft`, `Review`, `Published`, `Archived`, `Trashed`. Workflow
 stages beyond these are an application field. `Visibility`: `Public`,

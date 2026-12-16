@@ -652,3 +652,174 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+/// Power cuts on the simulated disk (`RUSTFLAGS="--cfg outage"`), with a
+/// content store opened as a database with `Feature::ValueFiles` opens it:
+/// sealed values of 8 KiB and more in value files, secure deletion on.
+#[cfg(all(test, outage))]
+mod power_cut {
+    use std::{
+        collections::BTreeMap,
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::core::keys::{RealmKeys, RootKey};
+
+    type State = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn keys() -> SpaceKeys {
+        SpaceKeys::of(
+            &RealmKeys {
+                root: RootKey::from_bytes([7; 32]),
+                generation: 0,
+                lasting: None,
+                retiring: None,
+            },
+            crypt_io::Zeroizing::new([7; 32]),
+        )
+    }
+
+    fn key(tag: u8, rest: &[u8]) -> Vec<u8> {
+        let mut key = 2u32.to_be_bytes().to_vec();
+        key.push(tag);
+        key.extend_from_slice(rest);
+        key
+    }
+
+    /// `len` bytes that differ between tags and along the value.
+    fn value(tag: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| tag.wrapping_add(u8::try_from(i / 64 % 251).unwrap()))
+            .collect()
+    }
+
+    fn open(dir: &Path) -> Result<Store> {
+        let budget = crate::budget::Budget::new(crate::budget::DEFAULT_BUDGET);
+        let config = budget.content_config(budget.shares(2, 1), true);
+        Store::open(Lsm::open_with(dir, config)?, 2, Some(keys()))
+    }
+
+    /// The writes, each followed by a flush: what the store holds before
+    /// any and after each.
+    fn writes() -> Vec<Batch> {
+        let mut first = Batch::new();
+        first.put(key(b'v', b"1"), value(1, 20 * 1024));
+        first.put(key(b'v', b"2"), value(2, 20 * 1024));
+        first.put(key(b'i', b"row"), [1]);
+        let mut second = Batch::new();
+        second.put(key(b'v', b"1"), value(3, 12 * 1024));
+        second.delete(key(b'v', b"2"));
+        vec![first, second]
+    }
+
+    fn states() -> Vec<State> {
+        let mut out = vec![State::new()];
+        for batch in writes() {
+            let mut next = out[out.len() - 1].clone();
+            for (key, value) in batch.ops {
+                match value {
+                    Some(value) => drop(next.insert(key, value)),
+                    None => drop(next.remove(&key)),
+                }
+            }
+            out.push(next);
+        }
+        out
+    }
+
+    fn contents(store: &Store) -> std::result::Result<State, String> {
+        let mut out = State::new();
+        for k in [key(b'v', b"1"), key(b'v', b"2"), key(b'i', b"row")] {
+            let got = store.get(&k).map_err(|e| format!("get: {e}"))?;
+            if store.contains(&k).map_err(|e| format!("contains: {e}"))? != got.is_some() {
+                return Err(format!("contains and get disagree on {k:?}"));
+            }
+            if let Some(v) = got {
+                let _ = out.insert(k, v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A value file the manifest does not name: the state between a value
+    /// file's write and the manifest that takes it in.
+    fn value_file_ahead_of_manifest(dir: &Path) -> bool {
+        let Ok(entries) = outage::fs::read_dir(dir) else {
+            return false;
+        };
+        let manifest = outage::fs::read_to_string(dir.join("MANIFEST")).unwrap_or_default();
+        entries.filter_map(std::result::Result::ok).any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("val-") && name.ends_with(".vlog") && !manifest.contains(&name)
+        })
+    }
+
+    /// Every state a power cut can leave, through writes, flushes, a full
+    /// compaction and a close: the store opens, holds what the last
+    /// acknowledged flush covered (or what a later write left), opens every
+    /// sealed value, and does it again after a compaction. The cut between
+    /// a value file's write and the manifest that names it is among them.
+    #[test]
+    fn test_value_files_survive_a_power_cut_at_every_point() {
+        let states = states();
+        let ahead = AtomicUsize::new(0);
+        let model = if cfg!(windows) {
+            outage::Model::ordered()
+        } else {
+            outage::Model::strict()
+        };
+        let err = |e: Error| std::io::Error::other(e.to_string());
+        let report = outage::Outage::new()
+            .model(model)
+            .run(
+                |root, acks| {
+                    acks.push(0usize);
+                    let store = open(&root.join("db")).map_err(err)?;
+                    for (n, batch) in writes().into_iter().enumerate() {
+                        store.write(batch).map_err(err)?;
+                        store.flush().map_err(err)?;
+                        acks.push(n + 1);
+                    }
+                    store.lsm().compact().map_err(|e| err(e.into()))?;
+                    assert!(store.lsm().value_space().files() > 0);
+                    drop(store);
+                    std::io::Result::Ok(())
+                },
+                |root, acked: &[usize]| {
+                    let dir = root.join("db");
+                    if value_file_ahead_of_manifest(&dir) {
+                        let _ = ahead.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let acked = acked.last().copied().unwrap_or(0);
+                    let store = match open(&dir) {
+                        Ok(store) => store,
+                        Err(e) => return Err(format!("{acked} flushes acknowledged; open: {e}")),
+                    };
+                    for when in ["after the open", "after a compaction"] {
+                        let found = contents(&store)?;
+                        if !states[acked..].contains(&found) {
+                            return Err(format!(
+                                "{when}: {acked} flushes acknowledged, found {} keys",
+                                found.len()
+                            ));
+                        }
+                        store.lsm().compact().map_err(|e| format!("compact: {e}"))?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(report.states_checked > 0);
+        assert!(
+            ahead.load(Ordering::Relaxed) > 0,
+            "no cut fell between a value file and its manifest"
+        );
+        println!(
+            "{} power-cut states; {} checks found a value file the manifest did not name yet",
+            report.states_checked,
+            ahead.load(Ordering::Relaxed)
+        );
+    }
+}

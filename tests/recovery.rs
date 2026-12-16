@@ -498,7 +498,9 @@ fn wiped(path: &Path) -> bool {
 /// compaction installs its manifest by a rename, the process stops before
 /// the directory sync, the next open wipes the runs the compaction replaced,
 /// and a power cut brings back the old manifest naming them. Built here
-/// with the files the power cut leaves; the recovery steps in
+/// with the files the power cut leaves. lsm-db 1.13.2 refuses the store
+/// with the damaged runs named and removes nothing (`StoreDamaged`); the
+/// recovery steps in
 /// `docs/RECOVERY.md` then bring every acknowledged commit back from the
 /// compaction's output, and a deleted entity stays deleted.
 #[test]
@@ -552,8 +554,21 @@ fn test_a_store_whose_old_manifest_names_wiped_runs_is_recovered() {
     for (name, len) in &old_runs {
         fs::write(store.join(name), vec![0; usize::try_from(*len).unwrap()]).unwrap();
     }
-    let refused = Database::open(&dir.0).unwrap_err().to_string();
-    assert!(refused.contains("bad magic"), "{refused}");
+    // lsm-db 1.13.2 finds the compaction's output whole beside the damaged
+    // runs, refuses, and removes nothing.
+    let before = runs(&store);
+    match Database::open(&dir.0).unwrap_err() {
+        Error::StoreDamaged {
+            store: at, reason, ..
+        } => {
+            assert_eq!(at, store);
+            for (name, _) in &old_runs {
+                assert!(reason.contains(name.as_str()), "{reason}");
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runs(&store), before);
 
     // The steps, on a copy.
     let copy = dir.0.with_extension("copy");
@@ -579,7 +594,11 @@ fn test_a_store_whose_old_manifest_names_wiped_runs_is_recovered() {
     assert!(db.content().draft(gone).unwrap().is_none());
     drop(db);
     // The damaged database itself is left as it was.
-    assert!(Database::open(&dir.0).is_err());
+    assert!(matches!(
+        Database::open(&dir.0),
+        Err(Error::StoreDamaged { .. })
+    ));
+    assert_eq!(runs(&store), before);
     let _ = fs::remove_dir_all(&copy);
     let _ = fs::remove_dir_all(&aside);
 }

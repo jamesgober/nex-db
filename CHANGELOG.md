@@ -6,6 +6,14 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Tests
+
+- Databases 0.8.1 wrote, one closed and one stopped without closing, open in this version: accounts in two realms, a session, API keys, published and draft revisions, a deleted page answering gone, and a page in a space of its own all read back, and writes after the upgrade survive a reopen (`tests/upgrade.rs`).
+
+### Documentation
+
+- `docs/RECOVERY.md`: what 0.8.1 reports when it opens a database a newer version has opened (NEX-1007 for the content store mark), and that it is not damage.
+
 ## [0.9.40] - 2026-12-12
 
 A content type, or a space by default, can keep only its newest revisions.

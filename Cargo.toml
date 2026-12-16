@@ -188,6 +188,11 @@ name = "memory"
 harness = false
 required-features = ["auth", "content"]
 
+[[bench]]
+name = "revisions"
+harness = false
+required-features = ["content"]
+
 
 # DEV PROFILE
 # #################################

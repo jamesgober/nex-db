@@ -105,8 +105,8 @@ and opening the database again as it is could write on top of a gap.
 ## A store's runs are missing or damaged (NEX-1018, or "bad magic")
 
 ```text
-NEX-1018: the store at DIR has missing or damaged runs, and another run file
-in it may hold the same data; nothing was removed and the database stays
+NEX-1018: the store at DIR failed a check when it was opened (a run or its
+manifest is missing or damaged); nothing was removed and the database stays
 closed. ...
 ```
 
@@ -117,14 +117,18 @@ the rename failed), the next open read the new manifest and wiped the runs
 the compaction had replaced, and the power cut brought the old manifest
 back, naming the wiped runs. nex-db 0.9.41 requires lsm-db 1.13.2, which
 does not leave this on any platform (0.9.40 already prevented it on Linux
-and macOS), but no version repairs a store already left this way.
+and macOS), but no version repairs a store already left this way. Damage
+on disk can leave it too.
 
-From 0.9.41, an open that finds the compaction's output whole beside the
-damaged runs refuses with `StoreDamaged`, names the store's directory and
-the damaged runs in `reason`, and removes nothing. Where no such output is
-there, or in versions before 0.9.41, the open fails with `Storage`
-(NEX-1008) instead, and its source says a run is "bad magic; not an lsm-db
-sorted run". The steps are the same.
+From 0.9.42, every check a store fails when it is opened is `StoreDamaged`:
+`store` names the store's directory and `reason` is lsm-db's account. When
+the compaction's output is whole beside the damaged runs, `reason` names
+the damaged runs. When every run is damaged and nothing is beside them, it
+says a run is "bad magic; not an lsm-db sorted run". When the manifest is
+missing, it says so (rebuild it on the copy: steps 1, 4 and on). The open
+removes nothing. 0.9.41 gave `StoreDamaged` only in the first case, and
+earlier versions gave `Storage` (NEX-1008) with the same text in its
+source. The steps are the same.
 
 These steps assume the zeroed runs are the ones such an open wiped, and the
 leftover run is the compaction's output. A run damaged another way (a
@@ -134,15 +138,19 @@ newest backup before replacing anything.
 
 The compaction's output is usually still in the store directory, and holds
 everything the wiped runs held.
+When every run is damaged and no other run file is in the directory, the
+store holds none of its data any more: keep the copy, and restore from a
+backup (`nex_db::restore`).
 
 ### Steps
 
 1. **Stop** every process that opens the database, and **copy** the whole
    database directory. Work on the copy only.
-2. Find the store directory: the one NEX-1018 names, or for "bad magic" the
-   one under the database directory whose `MANIFEST` names the failing run.
+2. Find the store directory: the one NEX-1018 names, or for NEX-1008 with
+   "bad magic" the one under the database directory whose `MANIFEST` names
+   the failing run.
 3. In the copy of it, **move out** (to a directory of their own, not
-   deleted) the runs NEX-1018 names, or for "bad magic" the `run-*.sst`
+   deleted) the runs `reason` names, or when it names none, the `run-*.sst`
    files that start or end with zero bytes: the wiped runs.
 4. **Rebuild** the manifest from the runs that are left:
    `lsm_db::Lsm::rebuild_manifest(store_directory)`. If it reports another

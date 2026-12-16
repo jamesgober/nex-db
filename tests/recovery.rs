@@ -602,3 +602,102 @@ fn test_a_store_whose_old_manifest_names_wiped_runs_is_recovered() {
     let _ = fs::remove_dir_all(&copy);
     let _ = fs::remove_dir_all(&aside);
 }
+
+/// Every file in `store`, by name, with its bytes.
+fn files(store: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<_> = fs::read_dir(store)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A content database closed with its data in runs: the store that holds
+/// them, and the entities written.
+fn closed_with_runs(dir: &Path) -> (PathBuf, Vec<nex_db::EntityId>) {
+    let mut ids = Vec::new();
+    {
+        let db = Database::open(dir).unwrap();
+        for i in 0..20 {
+            ids.push(
+                db.content()
+                    .create(Entity::new("note").field("body", format!("note {i}")))
+                    .unwrap(),
+            );
+        }
+    }
+    let store = stores(dir)
+        .into_iter()
+        .find(|s| s.components().any(|c| c.as_os_str() == "content") && !runs(s).is_empty())
+        .expect("a content store with a run");
+    (store, ids)
+}
+
+/// The open refuses `dir` with `StoreDamaged` naming `store`, and leaves
+/// every file in the store as it was.
+fn refused_as_damaged(dir: &Path, store: &Path) {
+    let before = files(store);
+    for _ in 0..2 {
+        match Database::open(dir).unwrap_err() {
+            err @ Error::StoreDamaged { .. } => {
+                assert_eq!(err.code(), "NEX-1018");
+                let Error::StoreDamaged { store: at, reason } = &err else {
+                    unreachable!()
+                };
+                assert_eq!(at, store);
+                assert!(!reason.is_empty());
+                assert!(
+                    err.to_string()
+                        .contains("Copy the whole database directory")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(files(store) == before, "the open changed the store");
+    }
+}
+
+/// Every run zeroed and no other run file beside them: no copy of the data
+/// is left for lsm-db to name, and the open is still `StoreDamaged`, not
+/// `Storage` (0.9.42).
+#[test]
+fn test_a_store_whose_every_run_is_zeroed_is_store_damaged() {
+    let dir = TempDir::new("all-runs-zeroed");
+    let (store, _) = closed_with_runs(&dir.0);
+    for (name, len) in runs(&store) {
+        fs::write(store.join(name), vec![0; usize::try_from(len).unwrap()]).unwrap();
+    }
+    refused_as_damaged(&dir.0, &store);
+}
+
+/// A store whose manifest is gone while its runs are there is
+/// `StoreDamaged` too (0.9.42): the steps rebuild the manifest on a copy.
+#[test]
+fn test_a_store_whose_manifest_is_missing_is_store_damaged() {
+    let dir = TempDir::new("manifest-missing");
+    let (store, ids) = closed_with_runs(&dir.0);
+    fs::remove_file(store.join("MANIFEST")).unwrap();
+    refused_as_damaged(&dir.0, &store);
+
+    let copy = dir.0.with_extension("copy");
+    copy_dir(&dir.0, &copy);
+    let copied = copy.join(store.strip_prefix(&dir.0).unwrap());
+    assert_eq!(
+        lsm_db::Lsm::rebuild_manifest(&copied).unwrap(),
+        runs(&store).len()
+    );
+    let db = Database::open(&copy).unwrap();
+    for rid in &ids {
+        assert!(db.content().draft(*rid).unwrap().is_some(), "{rid:?}");
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(&copy);
+}

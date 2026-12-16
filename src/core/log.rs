@@ -503,8 +503,11 @@ mod tests {
 
     #[test]
     fn test_a_copy_of_the_log_takes_the_synced_mark_last() {
-        let dir = tempfile::tempdir().unwrap();
-        let log_dir = dir.path().join("log");
+        let log_dir = std::env::temp_dir().join(format!(
+            "nex-db-log-copy-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
         let log = CommitLog::open(&log_dir).unwrap();
         for seq in 1..=3u64 {
             log.append(&record(seq)).unwrap();
@@ -526,5 +529,6 @@ mod tests {
         assert!(order.iter().any(|n| n == "zzz"));
         assert!(order.iter().all(|n| n != "LOCK"));
         assert_eq!(order.iter().filter(|n| *n == SYNCED_MARK).count(), 1);
+        std::fs::remove_dir_all(log_dir).unwrap();
     }
 }

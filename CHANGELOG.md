@@ -10,6 +10,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - The value-files write cost measured on Linux (ext4): 1.10 MB per 267 KB save and publish with value files on and 3.31 MB off, against 1.08 to 1.09 MB and 3.87 to 4.09 MB on Windows. A trace of the write calls splits the 1.10 MB into 536 KB to the commit log (the record, and its overwrite when a checkpoint truncates it), 527 KB to value files (each value once, and once more when a file holding replaced revisions is rewritten), and 5 KB to store runs.
 
+### Changed
+
+- `preview_log_cut` copies the log's `synced` file (how far wal-db knows the log is on the disk) after every other file of the log, so a copy of a log still being written never holds a mark taken after its segments. No other path copies log files: backups, restores, and replicas move log records, and store dumps are logs of their own.
+
 ### Tests
 
 - `write_cost_large_values` reports `wchar` on Linux, the same measure as the Windows figure, and `write_bytes` beside it, and writes mark files around the measured rounds so a trace of the write calls can split the bytes by file.

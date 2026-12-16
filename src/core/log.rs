@@ -20,6 +20,38 @@ use wal_db::{Lsn, OpenPolicy, SegmentedStore, Wal, WalConfig, WalError};
 use crate::error::{Error, Result};
 use crate::feed::Position;
 
+/// The file wal-db keeps its synced mark in: how far the log is known to be
+/// on the disk.
+const SYNCED_MARK: &str = "synced";
+
+/// The files of the log in `dir` to copy, in the order to copy them: every
+/// file but the lock, and the synced mark last.
+///
+/// A copy of a log that is still being written must take the mark after
+/// the segments, so that wal-db never reads in the copy a mark the copy's
+/// segments were taken before.
+fn copy_order(dir: &Path) -> Result<Vec<std::ffi::OsString>> {
+    let mut names = Vec::new();
+    let mut synced = None;
+    for entry in std::fs::read_dir(dir).map_err(|e| Error::storage("reading the commit log", e))? {
+        let entry = entry.map_err(|e| Error::storage("reading the commit log", e))?;
+        let name = entry.file_name();
+        // The lock file of a later wal-db is not copied: the copy is not
+        // the database's log.
+        if !entry.path().is_file() || name == "LOCK" {
+            continue;
+        }
+        if name == SYNCED_MARK {
+            synced = Some(name);
+        } else {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.extend(synced);
+    Ok(names)
+}
+
 /// Segment file size: 16 MiB.
 const SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -204,17 +236,8 @@ pub fn preview_log_cut(database: impl AsRef<Path>, scratch: impl AsRef<Path>) ->
     std::fs::create_dir_all(scratch)
         .map_err(|e| Error::storage("creating the scratch directory", e))?;
     let mut before = 0;
-    for entry in
-        std::fs::read_dir(&source).map_err(|e| Error::storage("reading the commit log", e))?
-    {
-        let entry = entry.map_err(|e| Error::storage("reading the commit log", e))?;
-        let path = entry.path();
-        // The lock file of a later wal-db is not copied: the copy is not
-        // the database's log.
-        if !path.is_file() || entry.file_name() == "LOCK" {
-            continue;
-        }
-        before += std::fs::copy(&path, scratch.join(entry.file_name()))
+    for name in copy_order(&source)? {
+        before += std::fs::copy(source.join(&name), scratch.join(&name))
             .map_err(|e| Error::storage("copying the commit log", e))?;
     }
     let damaged_at =
@@ -476,5 +499,32 @@ mod tests {
         assert_eq!(seqs(&log), vec![4, 5, 6]);
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_copy_of_the_log_takes_the_synced_mark_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("log");
+        let log = CommitLog::open(&log_dir).unwrap();
+        for seq in 1..=3u64 {
+            log.append(&record(seq)).unwrap();
+        }
+        log.sync().unwrap();
+        drop(log);
+        // An open writes the mark for what it found.
+        drop(CommitLog::open(&log_dir).unwrap());
+        assert!(log_dir.join(SYNCED_MARK).is_file());
+        // Files that sort after the mark, and the lock, which is never copied.
+        std::fs::write(log_dir.join("zzz"), b"z").unwrap();
+        std::fs::write(log_dir.join("LOCK"), b"").unwrap();
+
+        let order = copy_order(&log_dir).unwrap();
+        assert_eq!(
+            order.last().map(|n| n.as_os_str()),
+            Some(std::ffi::OsStr::new(SYNCED_MARK))
+        );
+        assert!(order.iter().any(|n| n == "zzz"));
+        assert!(order.iter().all(|n| n != "LOCK"));
+        assert_eq!(order.iter().filter(|n| *n == SYNCED_MARK).count(), 1);
     }
 }

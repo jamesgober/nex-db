@@ -150,43 +150,6 @@ pub(crate) fn sync_names(dir: &Path) -> Result<()> {
     sync_dir(dir).map_err(|e| Error::storage("syncing a directory", e))
 }
 
-/// Make an existing lsm-db store's names durable before the store opens.
-///
-/// lsm-db installs a new manifest by a rename it makes durable with a
-/// directory sync after it. If the process stops (or the sync fails) between
-/// the two, the next open reads the new manifest and, with `secure_delete`,
-/// wipes the runs only the old one names; a power cut before the rename
-/// reached the disk then brings back the old manifest naming wiped runs, and
-/// the store no longer opens. Syncing the directory first makes the rename
-/// durable before anything is wiped. Where the standard library cannot sync
-/// a directory (Windows) this does nothing. A store not created yet has
-/// nothing to make durable.
-///
-/// Cost: one directory sync per store open; nothing on the write path.
-///
-/// # Errors
-///
-/// [`Error::SyncFailed`] when the sync fails: the store is not opened, and
-/// the database is marked so that no open takes it until it is copied
-/// ([`mark_sync_failed`]). [`Error::Storage`] when the directory cannot be
-/// read.
-#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
-pub(crate) fn settle_store(dir: &Path) -> Result<()> {
-    match disk::metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::storage("reading a store directory", e)),
-    }
-    if sync_dir(dir).is_err() {
-        if let Some(database) = database_of(dir) {
-            mark_sync_failed(database);
-        }
-        return Err(Error::SyncFailed);
-    }
-    Ok(())
-}
-
 /// The file in `<database>/core` that a failed write or sync leaves: no
 /// open takes the database while it is there.
 pub(crate) const SYNC_FAILED: &str = "SYNC_FAILED";
@@ -220,22 +183,10 @@ pub(crate) fn sync_failed_marked(database: &Path) -> Result<bool> {
     }
 }
 
-/// The database directory a store directory is in: the nearest directory
-/// above it with the lock file and a `core` directory.
-#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
-fn database_of(store: &Path) -> Option<&Path> {
-    store.ancestors().skip(1).find(|above| {
-        disk::metadata(above.join(LOCK_FILE)).is_ok()
-            && disk::metadata(above.join("core")).is_ok_and(|m| m.is_dir())
-    })
-}
-
-/// Open the lsm-db store in `dir`: [`settle_store`] first, then the open,
-/// then the store directory's own name made durable in its parent (lsm-db
-/// syncs what is inside the store only).
+/// Open the lsm-db store in `dir`, then make the store directory's own name
+/// durable in its parent (lsm-db syncs what is inside the store only).
 #[cfg(any(feature = "auth", feature = "content"))]
 pub(crate) fn open_store(dir: &Path, config: lsm_db::LsmConfig) -> Result<lsm_db::Lsm> {
-    settle_store(dir)?;
     let store = lsm_db::Lsm::open_with(dir, config)?;
     sync_parent(dir)?;
     Ok(store)
@@ -418,95 +369,6 @@ mod power_cut {
         )
         .unwrap();
         assert!(report.states_checked > 0);
-    }
-
-    /// lsm-db's steps around a manifest change, with its file calls made
-    /// on the simulated disk: a run flushed long ago (acknowledged), then a
-    /// compaction that installs a manifest naming only its output by a
-    /// rename, and stops before the directory sync after it; then the next
-    /// open, which reads the manifest and wipes (zeroes, flushes, removes)
-    /// every run it does not name. `settle` runs [`settle_store`] before
-    /// that open, as [`open_store`] does.
-    fn store_steps(settle: bool) -> impl Fn(&Path, &mut outage::Acks<()>) -> io::Result<()> {
-        fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
-            let mut file = disk::File::create(path)?;
-            file.write_all(bytes)?;
-            file.sync_all()
-        }
-        fn install(store: &Path, runs: &str) -> io::Result<()> {
-            put(&store.join("MANIFEST.tmp"), runs.as_bytes())?;
-            disk::rename(store.join("MANIFEST.tmp"), store.join("MANIFEST"))
-        }
-        move |root, acks| {
-            let store = root.join("store");
-            create_dir(&store).map_err(|e| io::Error::other(e.to_string()))?;
-            put(&store.join("1.run"), b"flushed long ago")?;
-            install(&store, "1.run")?;
-            sync_dir(&store)?;
-            acks.push(());
-
-            // The compaction: its output, then the manifest naming it alone.
-            put(&store.join("2.run"), b"flushed long ago")?;
-            install(&store, "2.run")?;
-            // Stopped here: the directory sync that makes the rename
-            // durable never ran.
-
-            // The next open.
-            if settle {
-                settle_store(&store).map_err(|e| io::Error::other(e.to_string()))?;
-            }
-            let named =
-                String::from_utf8(disk::read(store.join("MANIFEST"))?).map_err(io::Error::other)?;
-            for run in ["1.run", "2.run"] {
-                if run != named {
-                    let mut file = disk::OpenOptions::new().write(true).open(store.join(run))?;
-                    let len = file.metadata()?.len();
-                    file.write_all(&vec![0; usize::try_from(len).unwrap_or(0)])?;
-                    file.sync_data()?;
-                    drop(file);
-                    disk::remove_file(store.join(run))?;
-                }
-            }
-            sync_dir(&store)?;
-            acks.push(());
-            Ok(())
-        }
-    }
-
-    /// After every power cut, the manifest names a run that holds what was
-    /// flushed.
-    fn store_check(root: &Path, acked: &[()]) -> std::result::Result<(), String> {
-        if acked.is_empty() {
-            return Ok(());
-        }
-        let store = root.join("store");
-        let named = disk::read(store.join("MANIFEST")).map_err(|e| format!("no manifest: {e}"))?;
-        let named = String::from_utf8(named).map_err(|e| e.to_string())?;
-        match disk::read(store.join(&named)) {
-            Ok(bytes) if bytes == b"flushed long ago" => Ok(()),
-            other => Err(format!("the manifest names {named}, which holds {other:?}")),
-        }
-    }
-
-    /// A store directory synced before the open: no power cut leaves the
-    /// old manifest naming a wiped run.
-    #[test]
-    fn test_a_store_directory_is_synced_before_the_store_opens() {
-        let report = outage::check(store_steps(true), store_check).unwrap();
-        assert!(report.states_checked > 0);
-    }
-
-    /// Without the sync, a power cut after the open's wipe can bring back
-    /// the old manifest naming the wiped run: the case the sync closes.
-    #[test]
-    fn test_without_the_sync_a_wiped_run_can_come_back_named() {
-        let failure = outage::check(store_steps(false), store_check)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            failure.contains("the manifest names 1.run, which holds"),
-            "{failure}"
-        );
     }
 
     /// A database directory an earlier version created and never synced:

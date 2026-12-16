@@ -79,8 +79,8 @@ NEX-1017: a write or sync to disk failed while the database was open, ...
 ```
 
 `Error::SyncFailed`. While the database was open, writing to disk or
-flushing to it failed: the commit log's, a store's flush at a checkpoint, or
-the sync of a store directory at open. The database stopped taking writes at
+flushing to it failed: the commit log's, or a store's flush at a
+checkpoint. The database stopped taking writes at
 that moment, and left the file `core/SYNC_FAILED` so that no later open
 takes it.
 
@@ -101,6 +101,47 @@ and opening the database again as it is could write on top of a gap.
 4. **Check** the newest data the application wrote, against a replica or
    the newest backup if you have one. If anything acknowledged is missing,
    restore from the backup (`nex_db::restore`) and keep the copy.
+
+## A store's run fails its checks: "bad magic; not an lsm-db sorted run"
+
+The open fails with `Storage` (NEX-1008), and its source says a store's run
+is not an lsm-db sorted run. lsm-db 1.12 and 1.13.0 can leave this after a
+stop and then a power cut, on every platform: a compaction installed a new
+manifest by a rename, the process stopped (or the directory sync after the
+rename failed), the next open read the new manifest and wiped the runs the
+compaction had replaced, and the power cut brought the old manifest back,
+naming the wiped runs. lsm-db 1.13.1 does not leave this, but does not
+repair a store already left this way.
+
+The compaction's output is usually still in the store directory, and holds
+everything the wiped runs held.
+
+### Steps
+
+1. **Stop** every process that opens the database, and **copy** the whole
+   database directory. Work on the copy only.
+2. Find the store directory: the one under the database directory whose
+   `MANIFEST` names the failing run.
+3. In it, **move out** (to a directory of their own, not deleted) the
+   `run-*.sst` files that start or end with zero bytes: the wiped runs.
+4. **Rebuild** the manifest from the runs that are left:
+   `lsm_db::Lsm::rebuild_manifest(store_directory)`. If it reports another
+   run as damaged, move that one out too and run it again.
+5. **Open** the copy with nex-db and **read everything**: every entity and
+   account the application expects, and any listing it relies on.
+6. **Check for deletions coming back.** A rebuilt manifest can bring back a
+   value a compaction had dropped; look for entities or accounts that were
+   deleted and should stay gone, and delete them again if they are back.
+7. Only then put the copy in place of the damaged directory, keeping the
+   damaged one.
+
+### The worse case
+
+A run wiped only in the middle keeps its start and end, so the open under
+the old manifest succeeds. That open then takes the compaction's output for
+a leftover file and deletes it, and reads of the wiped part fail. Nothing in
+that database holds the data any more: recover from a copy made before that
+open (do the steps above on it), or restore a backup.
 
 ## Other errors that keep the database closed
 

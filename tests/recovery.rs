@@ -439,3 +439,147 @@ fn test_session_payload_survives_a_checkpoint() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Every directory under `dir` that holds a store manifest.
+fn stores(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            if path.join("MANIFEST").exists() {
+                out.push(path.clone());
+            }
+            out.extend(stores(&path));
+        }
+    }
+    out
+}
+
+fn runs(store: &Path) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = fs::read_dir(store)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("run-") && name.ends_with(".sst")
+        })
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.metadata().unwrap().len(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            let _ = fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A run that starts or ends with zeros: one an open wiped.
+fn wiped(path: &Path) -> bool {
+    let bytes = fs::read(path).unwrap();
+    let edge = bytes.len().min(8);
+    bytes[..edge].iter().all(|&b| b == 0) || bytes[bytes.len() - edge..].iter().all(|&b| b == 0)
+}
+
+/// The state lsm-db 1.12 and 1.13.0 can leave (fixed in 1.13.1): a
+/// compaction installs its manifest by a rename, the process stops before
+/// the directory sync, the next open wipes the runs the compaction replaced,
+/// and a power cut brings back the old manifest naming them. Built here
+/// with the files the power cut leaves; the recovery steps in
+/// `docs/RECOVERY.md` then bring every acknowledged commit back from the
+/// compaction's output, and a deleted entity stays deleted.
+#[test]
+fn test_a_store_whose_old_manifest_names_wiped_runs_is_recovered() {
+    let dir = TempDir::new("wiped-runs");
+    let mut kept = Vec::new();
+    let gone;
+    {
+        let db = Database::open(&dir.0).unwrap();
+        for i in 0..20 {
+            kept.push(
+                db.content()
+                    .create(Entity::new("note").field("body", format!("first {i}")))
+                    .unwrap(),
+            );
+        }
+    }
+    {
+        // A second run, and a delete in it.
+        let db = Database::open(&dir.0).unwrap();
+        for i in 0..20 {
+            kept.push(
+                db.content()
+                    .create(Entity::new("note").field("body", format!("second {i}")))
+                    .unwrap(),
+            );
+        }
+        gone = kept.remove(0);
+        db.content().delete(gone).unwrap();
+    }
+    let store = stores(&dir.0)
+        .into_iter()
+        .find(|s| s.components().any(|c| c.as_os_str() == "content") && runs(s).len() >= 2)
+        .expect("a content store with two runs");
+    let old_manifest = fs::read(store.join("MANIFEST")).unwrap();
+    let old_runs = runs(&store);
+    {
+        // The compaction: one run in place of the others.
+        let db = Database::open(&dir.0).unwrap();
+        db.compact().unwrap();
+    }
+    let new_runs = runs(&store);
+    assert!(
+        new_runs.iter().all(|r| !old_runs.contains(r)),
+        "{new_runs:?}"
+    );
+
+    // What the power cut leaves: the old manifest, and the runs it names
+    // back under their names, zeroed.
+    fs::write(store.join("MANIFEST"), &old_manifest).unwrap();
+    for (name, len) in &old_runs {
+        fs::write(store.join(name), vec![0; usize::try_from(*len).unwrap()]).unwrap();
+    }
+    let refused = Database::open(&dir.0).unwrap_err().to_string();
+    assert!(refused.contains("bad magic"), "{refused}");
+
+    // The steps, on a copy.
+    let copy = dir.0.with_extension("copy");
+    copy_dir(&dir.0, &copy);
+    let copied = copy.join(store.strip_prefix(&dir.0).unwrap());
+    let aside = copy.with_extension("wiped");
+    fs::create_dir_all(&aside).unwrap();
+    for (name, _) in runs(&copied) {
+        if wiped(&copied.join(&name)) {
+            fs::rename(copied.join(&name), aside.join(&name)).unwrap();
+        }
+    }
+    assert_eq!(runs(&aside).len(), old_runs.len());
+    assert_eq!(
+        lsm_db::Lsm::rebuild_manifest(&copied).unwrap(),
+        new_runs.len()
+    );
+    let db = Database::open(&copy).unwrap();
+    for rid in &kept {
+        assert!(db.content().draft(*rid).unwrap().is_some(), "{rid:?}");
+    }
+    // A deleted entity does not come back.
+    assert!(db.content().draft(gone).unwrap().is_none());
+    drop(db);
+    // The damaged database itself is left as it was.
+    assert!(Database::open(&dir.0).is_err());
+    let _ = fs::remove_dir_all(&copy);
+    let _ = fs::remove_dir_all(&aside);
+}

@@ -180,6 +180,7 @@ What a first production deploy on a shared host needs.
 - [x] 0.9.43: lsm-db 1.14.0 key-only reads: revision-policy pruning checks revisions by key without reading their bodies, and key-only index scans skip their values (D-193).
 - [x] 0.9.45: every supported feature set built, linted, tested, and documented in CI on its own; the auth-only and content-only builds fixed; the value-file write cost stated as measured on Windows only (D-195).
 - [x] 0.9.46: a re-key no longer fails commits while it switches keys (D-200); `preview_log_cut` copies the log's `synced` file last (D-199); the format freeze rehearsal and the `docs/STABILITY-1.0.md` draft (D-198).
+- [x] 0.9.47: the split auth hello carries the nex-db version and a protocol number, and the two processes refuse each other when they differ (D-201), the last code change the freeze rehearsal left open.
 - [x] 0.9.44: value files: `enable_value_files(backup_dir)` backs up into an empty directory, then content stores keep values of 8 KiB and more in lsm-db value files; one way, off by default, not for production until power-cut runs on ext4 and XFS cover them; power-cut and crash-point tests; write cost measured (D-194).
 - [x] 0.9.35: rotation without growth: a session keeps the two tokens it replaced last, for a day at most; a kept one presented after its successor was used revokes the session (D-177). Directory names made durable at open, wal-db 1.6.1 (D-178). `Keys::vault` on macOS fails closed instead of waiting for a Keychain prompt, key-vault 1.3.1 (D-179).
 - [x] 0.9.34: `Keys::vault(name)` behind feature `vault`: the root key from Credential Manager, the Keychain, or systemd credentials through key-vault 1.3's `OsFetch`; no crate but key-vault added (D-176).
@@ -198,7 +199,7 @@ What a first production deploy on a shared host needs.
 - Moved from 0.8 (`PLAN.md` D-128): secure deletion at compaction (0.9.19), the preview index (`resolve_draft`, 0.9.24), device-bound sessions (0.9.25), the P2 items.
 - [x] lsm-db 1.4 (its data-safety fixes: no run deleted without a manifest, a directory lock, a checked footer, no stale write-ahead log replay), in 0.8.1.
 - [x] Seal the audit chain once crypt-io offers deterministic sealing (0.9.31, D-173).
-- [x] Format freeze rehearsal; documentation complete; `docs/STABILITY-1.0.md` drafted (after 0.9.45, D-198). Open from the rehearsal: split auth messages carry no version; a fixture from the last release before 1.0 with every one-way step taken.
+- [x] Format freeze rehearsal; documentation complete; `docs/STABILITY-1.0.md` drafted (after 0.9.45, D-198). Open from the rehearsal: a fixture from the last release before 1.0 with every one-way step taken.
 - **Exit:** every 0.8 database opens, and a downgrade is refused cleanly.
   - [x] Tested from 0.8.1 fixtures, closed and stopped without closing; 0.8.1 refuses an upgraded database without changing a file, with a message `docs/RECOVERY.md` explains (D-190).
 

@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.46" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.47" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.46", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.47", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -1083,7 +1083,10 @@ With the `split-auth` feature, `Database::builder(dir).auth(AuthMode::separate_p
 runs the auth engines in a process of their own, started from the running
 program (or from `AuthMode::separate_process_program(path)`, which must be
 built from the same nex-db version: the messages between the two processes
-carry no version, and none is checked). That process
+carry no version of their own. Since 0.9.47 the hello and its reply carry
+the nex-db version and a protocol number, and the open fails with
+`Error::Storage` naming both versions when they differ; a program from
+before 0.9.47 is refused the same way). That process
 loads the root key, holds the sessions, the account stores, and the password
 hashes, and seals and opens the auth parts of the log. The application
 process keeps the commit log, the catalog, and the content engine, and holds

@@ -34,6 +34,61 @@ use crate::error::Result;
 /// The environment variable that makes a program the auth process.
 pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 
+/// The number of the messages the two processes exchange. The hello and its
+/// reply carry it with the nex-db version (since 0.9.47), and each side
+/// refuses the other unless both match: no message carries a version of its
+/// own, so a program built from another version could read them wrongly.
+pub(crate) const PROTOCOL: u32 = 1;
+
+/// The nex-db version this program was built with.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The other side of the channel, as an error names it.
+#[derive(Clone, Copy)]
+pub(crate) enum Peer {
+    /// The auth process's program, seen from the application.
+    Program,
+    /// The application, seen from the auth process.
+    Application,
+}
+
+impl Peer {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Peer::Program => ("the auth program", "this program"),
+            Peer::Application => ("the application", "this auth program"),
+        }
+    }
+}
+
+/// Refuse a peer whose hello or reply names another protocol or version.
+pub(crate) fn check_peer(peer: Peer, protocol: u32, version: &str) -> Result<()> {
+    if protocol == PROTOCOL && version == VERSION {
+        return Ok(());
+    }
+    let (theirs, ours) = peer.names();
+    Err(crate::error::Error::storage(
+        "starting the auth process",
+        format!(
+            "{theirs} is nex-db {version} (messages {protocol}) and {ours} nex-db {VERSION} \
+             (messages {PROTOCOL}): build both from the same nex-db version"
+        ),
+    ))
+}
+
+/// The error for a peer from before 0.9.47, whose hello or reply names no
+/// version.
+pub(crate) fn older_peer(peer: Peer) -> crate::error::Error {
+    let (theirs, ours) = peer.names();
+    crate::error::Error::storage(
+        "starting the auth process",
+        format!(
+            "{theirs} is from a nex-db version before 0.9.47 and {ours} nex-db {VERSION}: \
+             build both from the same nex-db version"
+        ),
+    )
+}
+
 /// Message kinds. Each request names its realm (collection) first, except
 /// the hello and the password hashing, which are the process's.
 pub(crate) mod op {
@@ -302,7 +357,8 @@ pub(crate) fn start(
         }
         wire::put_bool(w, new_database);
         w.u64(max_sessions as u64);
-        Ok(())
+        w.u32(PROTOCOL);
+        wire::put_str(w, VERSION)
     })
 }
 

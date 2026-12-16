@@ -23,7 +23,7 @@ use std::{
 use crypt_io::Zeroizing;
 
 use super::{
-    channel::HELLO_REPLY,
+    channel::{HELLO, hello_reply},
     op,
     wire::{self, ERR, FRAME_BUFFER, FrameReader, MAX_FRAME, OK, REQUEST_HEAD, get_bool, get_str},
 };
@@ -78,7 +78,7 @@ struct Host {
 impl Host {
     /// Open the default realm as the hello asks.
     fn open(hello: &[u8]) -> Result<Host> {
-        let mut r = Reader::new(hello, "the hello", 0);
+        let mut r = Reader::new(hello, HELLO, 0);
         let dir = PathBuf::from(get_str(&mut r)?);
         let keys = match r.u8()? {
             1 => Keys::in_directory(),
@@ -86,10 +86,18 @@ impl Host {
             3 => Keys::env(get_str(&mut r)?),
             #[cfg(feature = "vault")]
             4 => Keys::vault(get_str(&mut r)?),
-            _ => return Err(Error::corrupt("the hello", 0)),
+            _ => return Err(Error::corrupt(HELLO, 0)),
         };
         let new_database = get_bool(&mut r)?;
         let max_sessions = usize::try_from(r.u64()?).unwrap_or(usize::MAX).max(1);
+        // Checked before anything is opened: an application from another
+        // version may read every later message wrongly.
+        if r.is_empty() {
+            return Err(super::older_peer(super::Peer::Application));
+        }
+        let protocol = r.u32()?;
+        let version = get_str(&mut r)?;
+        super::check_peer(super::Peer::Application, protocol, version)?;
         r.finish()?;
         let auth_dir = dir.join("auth");
         fs::create_dir(&auth_dir)?;
@@ -990,7 +998,7 @@ pub(crate) fn serve() -> Result<()> {
     let hello = input.next(REQUEST_HEAD, |frame| {
         let (id, op, payload) = parse(frame)?;
         if op != op::HELLO {
-            return Err(Error::corrupt("the hello", 0));
+            return Err(Error::corrupt(HELLO, 0));
         }
         Ok((id, Host::open(payload)))
     });
@@ -1013,7 +1021,7 @@ pub(crate) fn serve() -> Result<()> {
         hashes: Mutex::new(HashMap::new()),
         out,
     };
-    state.reply(id, OK, HELLO_REPLY);
+    state.reply(id, OK, &hello_reply());
     let queue = Queue::default();
     let workers = std::thread::available_parallelism().map_or(1, usize::from) + 4;
     std::thread::scope(|scope| {
@@ -1194,6 +1202,52 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// A hello as an application writes it, for a database in `dir`, with
+    /// the protocol and version `version` gives (none before 0.9.47).
+    fn hello(dir: &std::path::Path, version: Option<(u32, &str)>) -> Vec<u8> {
+        let mut body = Vec::new();
+        let mut w = Writer::new(&mut body);
+        wire::put_str(&mut w, dir.to_str().unwrap()).unwrap();
+        w.u8(1);
+        wire::put_bool(&mut w, true);
+        w.u64(16);
+        if let Some((protocol, version)) = version {
+            w.u32(protocol);
+            wire::put_str(&mut w, version).unwrap();
+        }
+        body
+    }
+
+    /// An application from another version, or from before the hello
+    /// carried one, is refused before the auth process opens or makes a
+    /// file; the error names both versions.
+    #[test]
+    fn test_a_hello_from_another_version_is_refused_before_anything_opens() {
+        let dir =
+            std::env::temp_dir().join(format!("nex-db-hello-{}", id_forge::ulid::Ulid::new()));
+        for (version, says) in [
+            (None, "before 0.9.47".to_owned()),
+            (
+                Some((super::super::PROTOCOL, "0.0.1")),
+                "nex-db 0.0.1".to_owned(),
+            ),
+            (
+                Some((super::super::PROTOCOL + 1, super::super::VERSION)),
+                format!("messages {}", super::super::PROTOCOL + 1),
+            ),
+        ] {
+            let err = match Host::open(&hello(&dir, version)) {
+                Err(err) => err,
+                Ok(_) => panic!("a hello naming {version:?} was accepted"),
+            };
+            let text = err.to_string();
+            assert!(matches!(err, Error::Storage { .. }), "{text}");
+            assert!(text.contains(&says), "{text}");
+            assert!(text.contains(super::super::VERSION), "{text}");
+            assert!(!dir.exists(), "{text}");
         }
     }
 

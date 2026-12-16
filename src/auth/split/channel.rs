@@ -37,7 +37,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::wire::{self, ERR, FRAME_BUFFER, FrameReader, OK, REPLY, RESPONSE_HEAD};
+use super::{
+    Peer,
+    wire::{self, ERR, FRAME_BUFFER, FrameReader, OK, REPLY, RESPONSE_HEAD},
+};
 use crate::{
     core::codec::{Reader, Writer},
     error::{Error, Result},
@@ -444,12 +447,7 @@ impl Channel {
             HELLO_WAIT,
             "it did not answer the hello: does the program's main call nex_db::serve_auth_process first?",
         )?;
-        reply.decode(|r| {
-            if r.fixed::<8>()? != *HELLO_REPLY {
-                return Err(Error::corrupt(REPLY, 0));
-            }
-            Ok(())
-        })?;
+        reply.decode(read_hello_reply).map_err(hello_refused)?;
         Ok(channel)
     }
 
@@ -587,8 +585,48 @@ impl Channel {
     }
 }
 
-/// What the auth process answers the hello with.
+/// What the auth process answers the hello with, before its protocol and
+/// version.
 pub(crate) const HELLO_REPLY: &[u8; 8] = b"NXDBAUTH";
+
+/// What the auth process names the hello as in an error.
+pub(crate) const HELLO: &str = "the hello";
+
+/// The auth process's answer to the hello: [`HELLO_REPLY`], its protocol,
+/// and its nex-db version, which must be this program's.
+pub(crate) fn read_hello_reply(r: &mut Reader<'_>) -> Result<()> {
+    if r.fixed::<8>()? != *HELLO_REPLY {
+        return Err(Error::corrupt(REPLY, 0));
+    }
+    if r.is_empty() {
+        return Err(super::older_peer(Peer::Program));
+    }
+    let protocol = r.u32()?;
+    let version = super::wire::get_str(r)?;
+    super::check_peer(Peer::Program, protocol, version)
+}
+
+/// The error a hello was answered with, as the application reports it. A
+/// program from before 0.9.47 refuses the version at the end of the hello
+/// as bytes it does not expect, which only a program of another version
+/// does.
+fn hello_refused(err: Error) -> Error {
+    match err {
+        Error::Corrupt { what, .. } if what == HELLO => super::older_peer(Peer::Program),
+        err => err,
+    }
+}
+
+/// The answer to a hello this auth process accepts.
+pub(crate) fn hello_reply() -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + 4 + 4 + super::VERSION.len());
+    body.extend_from_slice(HELLO_REPLY);
+    let mut w = Writer::new(&mut body);
+    w.u32(super::PROTOCOL);
+    // The version is a few bytes: it always fits.
+    let _ = super::wire::put_str(&mut w, super::VERSION);
+    body
+}
 
 impl Drop for Channel {
     fn drop(&mut self) {
@@ -646,5 +684,46 @@ mod tests {
         assert_eq!(limit(op::CHECKPOINT).0, LONG_WAIT);
         assert_eq!(limit(op::BACKUP).0, LONG_WAIT);
         assert!(LONG_WAIT > REQUEST_WAIT * 10);
+    }
+
+    /// The application takes the reply of an auth program built from its
+    /// own version, and refuses one from another version, one from before
+    /// the reply carried a version, and the error such a program answers
+    /// the hello with; each error names this program's version.
+    #[test]
+    fn test_the_hello_reply_must_come_from_the_same_version() {
+        let read = |body: &[u8]| read_hello_reply(&mut Reader::new(body, REPLY, 0));
+        let ours = hello_reply();
+        read(&ours).unwrap();
+
+        let reply = |protocol: u32, version: &str| {
+            let mut body = HELLO_REPLY.to_vec();
+            let mut w = Writer::new(&mut body);
+            w.u32(protocol);
+            wire::put_str(&mut w, version).unwrap();
+            body
+        };
+        let refused = [
+            read(HELLO_REPLY).unwrap_err(),
+            read(&reply(super::super::PROTOCOL, "0.0.1")).unwrap_err(),
+            read(&reply(super::super::PROTOCOL + 1, super::super::VERSION)).unwrap_err(),
+            hello_refused(Error::corrupt(HELLO, 40)),
+        ];
+        for (err, says) in refused.iter().zip([
+            "before 0.9.47".to_owned(),
+            "nex-db 0.0.1".to_owned(),
+            format!("messages {}", super::super::PROTOCOL + 1),
+            "before 0.9.47".to_owned(),
+        ]) {
+            let text = err.to_string();
+            assert!(matches!(err, Error::Storage { .. }), "{text}");
+            assert!(text.contains(&says), "{text}");
+            assert!(text.contains(super::super::VERSION), "{text}");
+        }
+        // Other errors from the hello pass through.
+        assert!(matches!(
+            hello_refused(Error::KeyUnavailable),
+            Error::KeyUnavailable
+        ));
     }
 }

@@ -12,7 +12,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Changed
 
-- `preview_log_cut` copies the log's `synced` file (how far wal-db knows the log is on the disk) after every other file of the log, so a copy of a log still being written never holds a mark taken after its segments. No other path copies log files: backups, restores, and replicas move log records, and store dumps are logs of their own.
+- `preview_log_cut` copies the log's `synced` file (how far wal-db knows the log is on the disk) after every other file of the log, so a copy of a log still being written never holds a mark taken after its segments. No other path copies log files: backups, restores, and replicas move log records, and store dumps are logs of their own. `docs/LOG_FORMAT.md` says so, and that copying the files of an open database's log is not a supported backup: a live copy goes through `Database::backup`.
 
 ### Tests
 

@@ -840,42 +840,111 @@ thread_local! {
 #[repr(align(128))]
 struct KeyStripe(RwLock<Option<Arc<Unsealed>>>);
 
-/// A realm's keys, `None` while sealed, held in every stripe.
+/// The generation of a realm's keys, on a cache line of its own: every key
+/// read loads it, and nothing but a re-key or an unseal writes it.
+#[repr(align(128))]
+struct KeyGeneration(AtomicU32);
+
+/// A realm's keys, `None` while sealed, held in every stripe and once more
+/// in `latest`, which a re-key writes first.
+///
+/// A re-key raises the generation while it holds `latest`'s write lock,
+/// then fills the stripes one at a time. A reader whose stripe holds keys
+/// older than the generation reads `latest` instead, waiting for the switch
+/// if it is still being made, so no call sees the previous keys once the
+/// generation has moved: work staged then would be refused at commit as
+/// begun under the previous keys, on every retry while the stripes fill.
 struct KeySlot {
     stripes: Box<[KeyStripe]>,
+    latest: RwLock<Option<Arc<Unsealed>>>,
+    /// The generation of the keys held. A commit staged under an earlier
+    /// one that is sequenced after a section under it is refused (see
+    /// the encode of `AuthStaged`).
+    generation: KeyGeneration,
 }
 
 impl KeySlot {
-    fn new() -> KeySlot {
+    fn new(generation: u32) -> KeySlot {
         KeySlot {
             stripes: (0..KEY_STRIPES).map(|_| KeyStripe::default()).collect(),
+            latest: RwLock::new(None),
+            generation: KeyGeneration(AtomicU32::new(generation)),
         }
+    }
+
+    /// The generation of the keys held.
+    fn generation(&self) -> u32 {
+        self.generation.0.load(Ordering::Acquire)
+    }
+
+    /// Set the generation of the keys about to be put in place by
+    /// [`set`](Self::set): at an unseal.
+    fn set_generation(&self, generation: u32) {
+        self.generation.0.store(generation, Ordering::Release);
     }
 
     fn mine(&self) -> &RwLock<Option<Arc<Unsealed>>> {
         &self.stripes[STRIPE.with(|s| *s)].0
     }
 
-    /// A reference to the keys, for a call that holds them a while.
+    /// A reference to the keys, for a call that holds them a while; never
+    /// older than the generation.
     fn get(&self) -> Option<Arc<Unsealed>> {
-        self.mine()
+        let keys = self
+            .mine()
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        match keys {
+            Some(keys) if keys.enc.generation < self.generation() => self
+                .latest
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            keys => keys,
+        }
     }
 
-    /// `f` of the keys under this thread's stripe's read lock.
+    /// `f` of the keys under this thread's stripe's read lock, or under
+    /// `latest`'s when the stripe is older than the generation.
     fn with<T>(&self, f: impl FnOnce(&Unsealed) -> T) -> Option<T> {
-        self.mine()
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_deref()
-            .map(f)
+        let stripe = self.mine().read().unwrap_or_else(PoisonError::into_inner);
+        match stripe.as_deref() {
+            Some(keys) if keys.enc.generation < self.generation() => {
+                drop(stripe);
+                self.latest
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_deref()
+                    .map(f)
+            }
+            keys => keys.map(f),
+        }
     }
 
-    /// Put `keys` in every stripe. Once `None` is in every stripe, the old
-    /// keys are dropped when the last call holding them ends.
+    /// Put `keys` of a new generation in place: the generation moves to
+    /// theirs while `latest` is held, then the stripes are filled.
+    fn switch(&self, keys: Arc<Unsealed>) {
+        {
+            let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
+            self.set_generation(keys.enc.generation);
+            *latest = Some(Arc::clone(&keys));
+        }
+        #[cfg(test)]
+        tests::pause_in_switch();
+        self.fill(Some(keys));
+    }
+
+    /// Put `keys` in `latest` and every stripe. Once `None` is in every
+    /// stripe, the old keys are dropped when the last call holding them
+    /// ends.
     fn set(&self, keys: Option<Arc<Unsealed>>) {
+        *self.latest.write().unwrap_or_else(PoisonError::into_inner) = keys.clone();
+        self.fill(keys);
+    }
+
+    /// Put `keys` in every stripe.
+    fn fill(&self, keys: Option<Arc<Unsealed>>) {
         for stripe in self.stripes.iter() {
             let old = std::mem::replace(
                 &mut *stripe.0.write().unwrap_or_else(PoisonError::into_inner),
@@ -965,10 +1034,6 @@ pub(crate) struct AuthEngine {
     last_new: AtomicU64,
     /// During a re-key: the values sealed again so far in this process.
     resealed_values: AtomicU64,
-    /// The generation of the keys held. Set before the keys themselves, so
-    /// a commit staged under an earlier generation that is sequenced after
-    /// a section under the new one sees the change.
-    generation: AtomicU32,
     /// Keeps a checkpoint's mark from interleaving with an apply's batch.
     writing: Mutex<()>,
     sessions: SessionTable,
@@ -1048,7 +1113,7 @@ impl AuthEngine {
             collection,
             dir: dir.to_path_buf(),
             sessions_file,
-            unsealed: KeySlot::new(),
+            unsealed: KeySlot::new(root.map_or(0, |r| r.generation)),
             sealing: AtomicBool::new(root.is_none()),
             in_flight: InFlight::default(),
             loaded: AtomicBool::new(false),
@@ -1066,7 +1131,6 @@ impl AuthEngine {
             resealed: AtomicU64::new(0),
             last_new: AtomicU64::new(0),
             resealed_values: AtomicU64::new(0),
-            generation: AtomicU32::new(root.map_or(0, |r| r.generation)),
             writing: Mutex::new(()),
             sessions: SessionTable::new(max_sessions, now_ms()),
             epochs: EpochTable::new(),
@@ -1221,7 +1285,7 @@ impl AuthEngine {
     /// sealed.
     pub(crate) fn unseal(&self, root: &RealmKeys) -> Result<()> {
         if self.sealed() {
-            self.generation.store(root.generation, Ordering::Release);
+            self.unsealed.set_generation(root.generation);
             self.unsealed.set(Some(self.load(root)?));
             self.save_sessions(self.sessions_through.load(Ordering::Acquire))?;
         }
@@ -1252,9 +1316,7 @@ impl AuthEngine {
             self.applied.load(Ordering::Acquire).max(1),
             Ordering::AcqRel,
         );
-        self.generation
-            .store(next.enc.generation, Ordering::Release);
-        self.unsealed.set(Some(Arc::new(next)));
+        self.unsealed.switch(Arc::new(next));
         Ok(())
     }
 
@@ -3794,7 +3856,7 @@ impl Staged for AuthStaged<'_> {
         // Work begun before a re-key and sequenced after it runs again, so
         // no section under the previous keys follows one under the new.
         let keys = self.keys()?;
-        if keys.enc.generation != engine.generation.load(Ordering::Acquire) {
+        if keys.enc.generation != engine.unsealed.generation() {
             return Err(Error::Conflict);
         }
         seal(
@@ -8169,6 +8231,88 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Run by [`KeySlot::switch`] on this thread between the move of
+        /// the generation and the fill of the stripes.
+        static SWITCH_PAUSE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn pause_in_switch() {
+        SWITCH_PAUSE.with(|pause| {
+            if let Some(f) = pause.borrow_mut().as_mut() {
+                f();
+            }
+        });
+    }
+
+    /// A re-key holds its switch open, between the move of the generation
+    /// and the fill of every stripe, until a writer on another thread has
+    /// committed eight sessions: each one commits, where a writer that took
+    /// its stripe's keys failed every retry with `Conflict` until the
+    /// stripes were filled.
+    #[test]
+    fn test_a_writer_commits_while_a_rekey_switch_is_held_open() {
+        use std::{rc::Rc, sync::mpsc, time::Duration};
+
+        let dir =
+            std::env::temp_dir().join(format!("nex-db-switch-{}", id_forge::ulid::Ulid::new()));
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let db = Arc::new(
+            crate::Database::builder(dir.join("db"))
+                .keys(crate::Keys::file(dir.join("keys").join("a")))
+                .open()
+                .unwrap(),
+        );
+        let account = db
+            .auth()
+            .sign_up("ann@example.com", "correct horse battery staple")
+            .unwrap();
+
+        let (go, started) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel::<Vec<std::result::Result<(), String>>>();
+        let writer = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                started.recv().unwrap();
+                let results = (0..8)
+                    .map(|_| {
+                        db.auth()
+                            .issue_session(account, crate::SessionSpec::web())
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect();
+                done.send(results).unwrap();
+            })
+        };
+        let seen = Rc::new(std::cell::RefCell::new(None));
+        let held = Rc::clone(&seen);
+        SWITCH_PAUSE.with(|pause| {
+            *pause.borrow_mut() = Some(Box::new(move || {
+                go.send(()).unwrap();
+                *held.borrow_mut() = Some(finished.recv_timeout(Duration::from_secs(60)));
+            }));
+        });
+        db.rekey(crate::Keys::file(dir.join("keys").join("b")))
+            .unwrap();
+        SWITCH_PAUSE.with(|pause| *pause.borrow_mut() = None);
+        writer.join().unwrap();
+
+        let results = seen
+            .borrow_mut()
+            .take()
+            .expect("the switch ran")
+            .expect("the writer finished while the switch was held");
+        assert_eq!(results.len(), 8);
+        for result in results {
+            assert_eq!(result, Ok(()));
+        }
+        assert_eq!(db.key_status().map(|s| s.generation()), Some(1));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// With split auth the application process holds the content keys: no
     /// key it can derive from them is an auth key, so it opens no auth log

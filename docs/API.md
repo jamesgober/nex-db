@@ -1382,16 +1382,26 @@ version that clears it will say so.
 - Cost: the backup and its read-back, once. Then a read of a value in a
   value file costs one more file read, and a store flush that moves values
   costs one more sync.
-- Write cost, measured on Windows only with `tests/write_cost.rs`
+- Write cost, measured with `tests/write_cost.rs`
   (`write_cost_large_values`): 240 saves and publishes of 267 KB bodies in
   one commit each, over 24 pages, with draft references, `Keep(2)`, and an
-  8 MiB memory budget, wrote 4.09 MB per save with value files off and
-  1.09 MB on, the log included. The estimate before the measurement was
-  0.6 to 0.8 MB; the measured figure is above it, and how the difference
-  splits between the log, flushes, and value-file rewrites has not been
-  measured. It has not been measured on Linux
-  yet: run the same test there with `WRITE_COST_DIR` on the disk to
-  measure.
+  8 MiB memory budget. Bytes written per save and publish, the log
+  included:
+
+  | | value files off | value files on |
+  |---|---|---|
+  | Linux (ext4), bytes passed to write calls | 3.31 MB | 1.10 MB |
+  | Linux (ext4), bytes that reached the disk | 3.32 MB | 1.10 MB |
+  | Windows (NTFS), bytes passed to write calls | 3.87 to 4.09 MB | 1.08 to 1.09 MB |
+
+  Split by file on Linux (a trace of the write calls), with value files
+  on: 536 KB to the commit log, 527 KB to value files, 5 KB to store runs.
+  Each takes about twice the 270 KB a save and publish stores: the log
+  writes the record and, with secure deletion, overwrites it when a
+  checkpoint truncates it; a value is written to a value file once, and
+  copied once more when a file holding replaced revisions is rewritten.
+  With value files off, store runs take 2.55 MB. The estimate before
+  these measurements was 0.6 to 0.8 MB.
 - Secure deletion: a deleted or replaced value stays in its value file
   until the file is rewritten, which happens once half its bytes are dead,
   or at `db.compact()`, which rewrites every value file holding one.

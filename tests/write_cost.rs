@@ -9,10 +9,12 @@
 //! `WRITE_COST_DIR` names the directory the databases go in (the system's
 //! temporary directory when unset), so a run can pick the disk it measures.
 //!
-//! `write_cost_large_values` counts every byte the process writes to files
-//! over many large saves, flushes and compactions included: `write_bytes`
-//! on Linux, the process's write transfer count (through PowerShell) on
-//! Windows.
+//! `write_cost_large_values` counts every byte the process passes to write
+//! calls over many large saves, flushes and compactions included: `wchar`
+//! on Linux (and `write_bytes`, what reaches the disk), the process's write
+//! transfer count (through PowerShell) on Windows. Mark files bound the
+//! measured rounds, so a trace of the write calls (`strace -f -y`) can split
+//! the bytes by file.
 
 #![cfg(feature = "content")]
 
@@ -155,8 +157,19 @@ fn write_cost() {
     }
 }
 
-/// Bytes this process has written to files: `write_bytes` on Linux, the
-/// write transfer count on Windows; 0 elsewhere.
+/// A field of `/proc/self/io`; 0 off Linux.
+fn proc_io(field: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|io| {
+            io.lines()
+                .find_map(|line| line.strip_prefix(field)?.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Bytes this process has passed to write calls: `wchar` on Linux, the
+/// write transfer count on Windows (the same measure); 0 elsewhere.
 fn process_writes() -> u64 {
     if cfg!(windows) {
         let filter = format!("ProcessId={}", std::process::id());
@@ -173,7 +186,7 @@ fn process_writes() -> u64 {
             .parse()
             .unwrap_or(0)
     } else {
-        disk_bytes()
+        proc_io("wchar:")
     }
 }
 
@@ -231,8 +244,12 @@ fn write_cost_large_values() {
             })
             .collect();
         // The log is truncated at each checkpoint, so only the process's
-        // own count covers it.
+        // own count covers it. The two mark files bound the measured rounds
+        // for a trace of the write calls (`strace -y`), which can then split
+        // the bytes by file.
+        std::fs::write(dir.with_extension("mark-start"), b"m").unwrap();
         let start = process_writes();
+        let disk_start = disk_bytes();
         for i in 0..ROUNDS {
             let rid = rids[usize::try_from(i % PAGES).unwrap()];
             db.commit(|tx| {
@@ -244,10 +261,20 @@ fn write_cost_large_values() {
         }
         drop(db);
         let all = process_writes() - start;
+        let disk = disk_bytes() - disk_start;
+        std::fs::write(dir.with_extension("mark-end"), b"m").unwrap();
         println!(
             "{label} 267 KB save+publish x{ROUNDS} over {PAGES} pages, then close: {:>9} B written per round",
             all / ROUNDS
         );
+        if disk > 0 {
+            println!(
+                "{label}   to the disk (write_bytes, page-granular): {:>9} B per round",
+                disk / ROUNDS
+            );
+        }
+        let _ = std::fs::remove_file(dir.with_extension("mark-start"));
+        let _ = std::fs::remove_file(dir.with_extension("mark-end"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(dir.with_extension("backup"));
     }

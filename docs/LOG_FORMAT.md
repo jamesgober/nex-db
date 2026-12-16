@@ -332,6 +332,18 @@ it is accepted when the Catalog record that defines the collection is in the
 log ahead of every section of it, and recovery then replays the whole log.
 The catalog file then holds every catalog change the log no longer has.
 
+## Copying a log
+
+Copying the files of an open database's log is not a supported backup. A copy
+taken while commits are written can miss acknowledged records, or hold a
+`synced` file (how far wal-db knows the log is on the disk) that points past
+the segments it copied. Take a copy of a live database with
+`Database::backup`.
+
+A copy of a closed database's log takes every file but `LOCK`, and the
+`synced` file last, so the copy never holds a mark newer than its segments.
+`preview_log_cut` copies the log this way.
+
 ## Reading a log
 
 A record is accepted only when:

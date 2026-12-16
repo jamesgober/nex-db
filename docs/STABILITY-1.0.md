@@ -19,7 +19,7 @@ hold, and this draft may change.
   opens in the current version; `tests/upgrade.rs` checks it from 0.8.1
   fixtures.
 
-## What 1.x promises
+## What 1.x is to promise
 
 ### The API
 
@@ -125,8 +125,9 @@ Still open before a freeze:
   another version. Until the hello carries the version and a mismatch is
   refused, both must be built from the same nex-db version. This needs a
   code change.
-- **The torn group commit** (`dev/PLAN.md` D-186). The design under review
-  changes nothing in nex-db's formats; it uses a file of wal-db's.
+- **The torn group commit** (`dev/PLAN.md` D-186 and D-197). The chosen
+  design changes none of nex-db's formats; it uses wal-db's `synced` file,
+  behind a wal-db setting that is off by default.
 - **A frozen fixture per format.** `tests/upgrade.rs` opens databases 0.8.1
   wrote. A database written by the release before 1.0, with every one-way
   step taken, should join it, so that every 1.x release is tested against
@@ -134,8 +135,8 @@ Still open before a freeze:
 
 ## Before 1.0
 
-- The 0.10.x review in `dev/ROADMAP.md`: every accepted gap, deferred item,
-  and known issue fixed or explained, a tuning pass, and the security and
-  edge-case review again.
+- The 0.10.x milestone in `dev/ROADMAP.md`: every accepted gap, deferred
+  item, and known issue fixed or explained, a tuning pass, and another pass
+  over security and edge cases.
 - The 1.0 readiness note lists what is still open.
-- 1.0 is released only on the maintainer's decision.
+- 1.0 has no date.

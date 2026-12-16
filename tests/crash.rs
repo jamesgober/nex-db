@@ -224,6 +224,8 @@ fn child_work(dir: &Path, step: &str) {
         "release" => sweep::release_child(dir),
         #[cfg(outage)]
         "backup" => sweep::backup_child(dir),
+        #[cfg(outage)]
+        "value-files" => sweep::value_files_child(dir),
         other => panic!("unknown step {other}"),
     }
 }
@@ -730,6 +732,155 @@ mod sweep {
         let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
         backup_workload(dir);
         std::process::exit(0);
+    }
+
+    /// A page with a 20 KiB body, which a store with value files keeps in
+    /// one.
+    fn large_page_in(db: &Database, path: &str) {
+        let body: String = (0..20 * 1024)
+            .map(|i| char::from(b'a' + u8::try_from((i * 7 + path.len()) % 26).unwrap()))
+            .collect();
+        db.commit(|tx| {
+            let mut content = tx.content();
+            let rid = content.create(
+                nex_db::Entity::new("page")
+                    .field("title", path)
+                    .field("body", body.as_str())
+                    .path(path),
+            )?;
+            let _ = content.publish(rid)?;
+            Ok(())
+        })
+        .unwrap();
+        super::say(&Ack::Page("site".to_owned(), path.to_owned()));
+    }
+
+    /// The switch to value files: large pages, `enable_value_files` with
+    /// its backup, more pages, a clean close and an open that takes value
+    /// files up, a compaction that moves the older pages into them, and
+    /// pages after it.
+    fn value_files_workload(dir: &Path) {
+        {
+            let db = Database::open(dir.join("db")).unwrap();
+            large_page_in(&db, "/v0");
+            let info = db.enable_value_files(dir.join("backup")).unwrap().unwrap();
+            super::say(&Ack::Backup(info.position().get()));
+            large_page_in(&db, "/v1");
+        }
+        let db = Database::open(dir.join("db")).unwrap();
+        large_page_in(&db, "/v2");
+        db.compact().unwrap();
+        large_page_in(&db, "/v3");
+    }
+
+    pub(super) fn value_files_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
+        value_files_workload(dir);
+        std::process::exit(0);
+    }
+
+    /// Whatever crash point stops the switch to value files, the database
+    /// opens with every page acknowledged, the switch is on or off as a
+    /// whole (on once its backup returned), the backup it took restores the
+    /// pages before it, and the database takes more large pages and a
+    /// compaction and opens again.
+    #[test]
+    fn test_every_crash_point_of_the_switch_to_value_files() {
+        let _serial = super::serial();
+        let mut at = 1;
+        // Stops between the backup's mark and the switch's commit.
+        let mut retried = 0;
+        loop {
+            let dir = TempDir::new(&format!("value-files-{at}"));
+            let run = run_child(&dir.0, "value-files", &[("NEX_CRASH_AT", at.to_string())]);
+            assert!(
+                run.code == Some(0) || run.code == Some(CRASHED),
+                "crash point {at}: the workload failed: {:?} ({:?})",
+                run.failure,
+                run.code
+            );
+            let finished = run.code == Some(0);
+            let pages: Vec<Ack> = run
+                .acks
+                .iter()
+                .filter(|a| matches!(a, Ack::Page(..)))
+                .cloned()
+                .collect();
+            let db_dir = dir.0.join("db");
+            check(&db_dir, &pages).unwrap_or_else(|e| panic!("crash point {at}: {e}"));
+            let switched = run.acks.iter().position(|a| matches!(a, Ack::Backup(_)));
+            if let Some(i) = switched {
+                let into = dir.0.join("restored");
+                let _ = nex_db::restore(dir.0.join("backup"), &into, nex_db::RestorePoint::Latest)
+                    .unwrap_or_else(|e| panic!("crash point {at}: the backup: {e}"));
+                check(&into, &run.acks[..i])
+                    .unwrap_or_else(|e| panic!("crash point {at}: restored: {e}"));
+            }
+            {
+                let db = Database::open(&db_dir)
+                    .unwrap_or_else(|e| panic!("crash point {at}: reopen: {e}"));
+                if switched.is_some() {
+                    assert!(
+                        db.is_enabled(nex_db::Feature::ValueFiles),
+                        "crash point {at}: the switch returned and is not on"
+                    );
+                }
+                // Stopped before the switch committed: nothing is switched,
+                // and a second call works, into the same directory once the
+                // backup there was read back and marked.
+                if !db.is_enabled(nex_db::Feature::ValueFiles) {
+                    assert!(db.value_files_backup().is_none(), "crash point {at}");
+                    let backup = dir.0.join("backup");
+                    let marked = backup.join("SWITCH").is_file();
+                    let again = match db.enable_value_files(&backup) {
+                        Ok(info) => info,
+                        Err(e) if !marked => {
+                            assert!(
+                                matches!(e, nex_db::Error::Invalid { .. }),
+                                "crash point {at}: {e}"
+                            );
+                            db.enable_value_files(dir.0.join("backup-2"))
+                                .unwrap_or_else(|e| panic!("crash point {at}: second call: {e}"))
+                        }
+                        Err(e) => panic!("crash point {at}: second call, marked backup: {e}"),
+                    };
+                    let again = again.unwrap_or_else(|| panic!("crash point {at}"));
+                    if marked {
+                        retried += 1;
+                        assert!(again.incremental(), "crash point {at}");
+                    }
+                    assert!(
+                        db.is_enabled(nex_db::Feature::ValueFiles),
+                        "crash point {at}"
+                    );
+                    assert_eq!(
+                        db.value_files_backup().map(|(_, p)| p),
+                        Some(again.position()),
+                        "crash point {at}"
+                    );
+                }
+                large_page_in(&db, "/after");
+                db.compact()
+                    .unwrap_or_else(|e| panic!("crash point {at}: compact: {e}"));
+            }
+            let mut after = pages;
+            after.push(Ack::Page("site".to_owned(), "/after".to_owned()));
+            check(&db_dir, &after).unwrap_or_else(|e| panic!("crash point {at}: after: {e}"));
+            if finished {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 10, "only {at} crash points");
+        assert!(
+            retried > 0,
+            "no stop fell between the backup and the switch"
+        );
+        println!(
+            "{at} crash points of the switch to value files checked; {retried} stopped between its backup and its commit"
+        );
     }
 
     /// Whatever point a crash stops a backup at, the backup directory

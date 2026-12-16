@@ -63,11 +63,15 @@ pub(crate) const FEATURE_DRAFT_REFERENCES: u64 = 1 << 3;
 /// Feature bit: content types and spaces can keep fewer revisions, and
 /// commits can remove revisions (0.9.40).
 pub(crate) const FEATURE_REVISION_POLICY: u64 = 1 << 4;
+/// Feature bit: content stores keep large values in value files of their
+/// own, from the open after the catalog holds it (0.9.44).
+pub(crate) const FEATURE_VALUE_FILES: u64 = 1 << 5;
 const KNOWN_FEATURES: u64 = FEATURE_COMMIT_KEYS
     | FEATURE_RELEASES
     | FEATURE_SEALED_AUDIT
     | FEATURE_DRAFT_REFERENCES
-    | FEATURE_REVISION_POLICY;
+    | FEATURE_REVISION_POLICY
+    | FEATURE_VALUE_FILES;
 
 /// The format a catalog of `collections` with the feature mask `features`
 /// is written in.
@@ -116,6 +120,10 @@ const OP_DEFINE: u8 = 1;
 const OP_REDEFINE: u8 = 2;
 /// Enable features: a mask of bits to set (0.9.30, format 4 only).
 const OP_FEATURES: u8 = 3;
+/// The backup taken before value files were enabled: its path and its last
+/// commit (0.9.44, format 4 only, after the [`OP_FEATURES`] that sets
+/// [`FEATURE_VALUE_FILES`] in the same section).
+const OP_VALUE_FILES: u8 = 4;
 
 /// Longest collection name.
 pub(crate) const MAX_NAME: usize = 64;
@@ -160,6 +168,16 @@ struct State {
     /// The commit that enabled [`FEATURE_SEALED_AUDIT`]: audit records of
     /// later commits are sealed.
     sealed_audit_from: Option<Seq>,
+    /// The backup taken before [`FEATURE_VALUE_FILES`] was enabled.
+    value_files_backup: Option<SwitchBackup>,
+}
+
+/// The backup a one-way switch took first: where it went and the last
+/// commit it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwitchBackup {
+    pub(crate) path: String,
+    pub(crate) position: Seq,
 }
 
 /// The catalog engine.
@@ -241,6 +259,15 @@ impl Catalog {
             .sealed_audit_from
     }
 
+    /// The backup taken before value files were enabled, once they are.
+    pub(crate) fn value_files_backup(&self) -> Option<SwitchBackup> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .value_files_backup
+            .clone()
+    }
+
     /// The id the next new collection gets: one above the highest in use.
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn next_id(&self) -> Option<u32> {
@@ -282,6 +309,10 @@ pub(crate) fn defined_by(seq: Seq, section: &Section<'_>) -> Result<Vec<u32>> {
             OP_FEATURES if section.format == FORMAT_FEATURES => {
                 let _ = check_features(r.u64()?, "a catalog feature")?;
             }
+            OP_VALUE_FILES if section.format == FORMAT_FEATURES => {
+                let _path = r.str16()?;
+                let _position = r.u64()?;
+            }
             _ => return Err(Error::corrupt("a catalog operation", seq)),
         }
     }
@@ -295,6 +326,7 @@ impl CatalogStaged {
             defines: collections,
             redefines: Vec::new(),
             features: 0,
+            value_files_backup: None,
         }
     }
 
@@ -304,6 +336,18 @@ impl CatalogStaged {
             defines: Vec::new(),
             redefines: Vec::new(),
             features: mask,
+            value_files_backup: None,
+        }
+    }
+
+    /// Work that enables value files, recording the backup taken first.
+    #[cfg_attr(not(feature = "content"), allow(dead_code))]
+    pub(crate) fn enable_value_files(backup: SwitchBackup) -> CatalogStaged {
+        CatalogStaged {
+            defines: Vec::new(),
+            redefines: Vec::new(),
+            features: FEATURE_VALUE_FILES,
+            value_files_backup: Some(backup),
         }
     }
 
@@ -314,6 +358,7 @@ impl CatalogStaged {
             defines: Vec::new(),
             redefines: vec![(id, definition)],
             features: 0,
+            value_files_backup: None,
         }
     }
 }
@@ -347,9 +392,27 @@ impl Engine for Catalog {
         let mut next = state.collections.clone();
         let mut features = state.features;
         let mut sealed_audit_from = state.sealed_audit_from;
+        let mut value_files_backup = state.value_files_backup.clone();
         let mut r = Reader::new(section.body, "a catalog section", seq);
         while !r.is_empty() {
             let op = r.u8()?;
+            if op == OP_VALUE_FILES && section.format == FORMAT_FEATURES {
+                let path = r.str16()?;
+                let position = r.u64()?;
+                if features & FEATURE_VALUE_FILES == 0 {
+                    return Err(Error::corrupt(
+                        "a catalog change (a switch backup without its feature)",
+                        seq,
+                    ));
+                }
+                if value_files_backup.is_none() {
+                    value_files_backup = Some(SwitchBackup {
+                        path: path.to_owned(),
+                        position,
+                    });
+                }
+                continue;
+            }
             if op == OP_FEATURES && section.format == FORMAT_FEATURES {
                 features |= check_features(r.u64()?, "a catalog feature")? & !FEATURE_COMMIT_KEYS;
                 if features & FEATURE_SEALED_AUDIT != 0 && sealed_audit_from.is_none() {
@@ -391,12 +454,19 @@ impl Engine for Catalog {
                 }),
             }
         }
-        let bytes = encode_checkpoint(seq, &next, features, sealed_audit_from)?;
+        let bytes = encode_checkpoint(
+            seq,
+            &next,
+            features,
+            sealed_audit_from,
+            value_files_backup.as_ref(),
+        )?;
         crash_point!();
         fs::write_atomic(&self.path, &bytes)?;
         state.collections = next;
         state.features = features;
         state.sealed_audit_from = sealed_audit_from;
+        state.value_files_backup = value_files_backup;
         state.through = seq;
         Ok(())
     }
@@ -424,6 +494,8 @@ pub(crate) struct CatalogStaged {
     redefines: Vec<(u32, Vec<u8>)>,
     /// Feature bits to set.
     features: u64,
+    /// The backup taken before value files, with [`FEATURE_VALUE_FILES`].
+    value_files_backup: Option<SwitchBackup>,
 }
 
 impl Staged for CatalogStaged {
@@ -483,6 +555,11 @@ impl Staged for CatalogStaged {
             w.u8(OP_FEATURES);
             w.u64(self.features);
         }
+        if let Some(backup) = &self.value_files_backup {
+            w.u8(OP_VALUE_FILES);
+            w.str16(&backup.path)?;
+            w.u64(backup.position);
+        }
         Ok(())
     }
 }
@@ -492,6 +569,7 @@ fn encode_checkpoint(
     collections: &[Collection],
     features: u64,
     sealed_audit_from: Option<Seq>,
+    value_files_backup: Option<&SwitchBackup>,
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut w = Writer::new(&mut buf);
@@ -506,6 +584,13 @@ fn encode_checkpoint(
             w.u64(sealed_audit_from.ok_or_else(|| {
                 Error::corrupt("the catalog (sealed audit without its commit)", through)
             })?);
+        }
+        if features & FEATURE_VALUE_FILES != 0 {
+            let backup = value_files_backup.ok_or_else(|| {
+                Error::corrupt("the catalog (value files without their backup)", through)
+            })?;
+            w.str16(&backup.path)?;
+            w.u64(backup.position);
         }
     }
     w.u64(through);
@@ -541,6 +626,14 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
     } else {
         None
     };
+    let value_files_backup = if features & FEATURE_VALUE_FILES != 0 {
+        Some(SwitchBackup {
+            path: r.str16()?.to_owned(),
+            position: r.u64()?,
+        })
+    } else {
+        None
+    };
     let through = r.u64()?;
     let count = r.u32()?;
     let mut collections = Vec::new();
@@ -562,6 +655,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<State> {
         collections,
         features,
         sealed_audit_from,
+        value_files_backup,
     })
 }
 
@@ -625,7 +719,7 @@ mod tests {
     /// damage; 0 and 1 are corrupt. A catalog section is checked the same.
     #[test]
     fn test_catalog_formats_newer_and_unknown() {
-        let bytes = encode_checkpoint(7, &[], 0, None).unwrap();
+        let bytes = encode_checkpoint(7, &[], 0, None, None).unwrap();
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT);
         for format in [FORMAT, FORMAT_COMMIT_KEYS] {
             assert!(decode_checkpoint(&stamped(&bytes, format)).is_ok());
@@ -656,16 +750,16 @@ mod tests {
     /// a bit this version does not know is a newer version's.
     #[test]
     fn test_features_round_trip_and_unknown_bits_are_newer() {
-        let bytes = encode_checkpoint(7, &[], FEATURE_RELEASES, None).unwrap();
+        let bytes = encode_checkpoint(7, &[], FEATURE_RELEASES, None, None).unwrap();
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), FORMAT_FEATURES);
         assert_eq!(
             decode_checkpoint(&bytes).unwrap().features,
             FEATURE_RELEASES
         );
-        let none = encode_checkpoint(7, &[], 0, None).unwrap();
+        let none = encode_checkpoint(7, &[], 0, None, None).unwrap();
         assert_eq!(u16::from_le_bytes([none[0], none[1]]), FORMAT);
         let keys = Collection::fixed(3, EngineId::COMMIT_KEYS, ".commit-keys");
-        let only_keys = encode_checkpoint(7, std::slice::from_ref(&keys), 0, None).unwrap();
+        let only_keys = encode_checkpoint(7, std::slice::from_ref(&keys), 0, None, None).unwrap();
         assert_eq!(
             u16::from_le_bytes([only_keys[0], only_keys[1]]),
             FORMAT_COMMIT_KEYS
@@ -724,14 +818,37 @@ mod tests {
         assert_eq!(catalog.features(), FEATURE_SEALED_AUDIT | FEATURE_RELEASES);
         // A checkpoint with the bit and no commit cannot be written; one
         // cut short of its commit is corrupt.
-        assert!(encode_checkpoint(7, &[], FEATURE_SEALED_AUDIT, None).is_err());
-        let bytes = encode_checkpoint(7, &[], FEATURE_SEALED_AUDIT, Some(5)).unwrap();
+        assert!(encode_checkpoint(7, &[], FEATURE_SEALED_AUDIT, None, None).is_err());
+        let bytes = encode_checkpoint(7, &[], FEATURE_SEALED_AUDIT, Some(5), None).unwrap();
         let mut body = bytes[..bytes.len() - 32].to_vec();
         body.truncate(10);
         let sum = crypt_io::hash::blake3(&body);
         body.extend_from_slice(&sum[..]);
         assert!(decode_checkpoint(&body).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The backup recorded with value files comes back from the checkpoint,
+    /// and the bit is never written without it.
+    #[test]
+    fn test_value_files_checkpoint_keeps_its_backup() {
+        assert!(encode_checkpoint(7, &[], FEATURE_VALUE_FILES, None, None).is_err());
+        let backup = SwitchBackup {
+            path: "D:/backups/site-before-value-files".to_owned(),
+            position: 41,
+        };
+        let bytes = encode_checkpoint(
+            7,
+            &[],
+            FEATURE_VALUE_FILES | FEATURE_SEALED_AUDIT,
+            Some(5),
+            Some(&backup),
+        )
+        .unwrap();
+        let state = decode_checkpoint(&bytes).unwrap();
+        assert_eq!(state.value_files_backup, Some(backup));
+        assert_eq!(state.sealed_audit_from, Some(5));
+        assert_eq!(state.features, FEATURE_VALUE_FILES | FEATURE_SEALED_AUDIT);
     }
 
     #[test]

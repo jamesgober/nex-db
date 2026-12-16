@@ -537,8 +537,8 @@ pub(crate) fn referring(
     let at = group.len();
     let corrupt = || Error::corrupt("a listing row", 0);
     store
-        .scan_limit((start, end), max)?
-        .map(|(key, _)| {
+        .keys_limit((start, end), max)?
+        .map(|key| {
             let inv = key
                 .get(at..at + 8)
                 .and_then(|b| b.try_into().ok())

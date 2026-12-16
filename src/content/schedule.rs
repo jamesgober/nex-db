@@ -141,16 +141,16 @@ impl Schedules {
     pub(crate) fn refresh(&self, store: &Store, collection: u32) -> Result<()> {
         let start = prefix(collection);
         let end = super::prefix_end(&start);
-        let first = store.scan_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
+        let first = store.keys_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
         let entity = match first.into_iter().next() {
-            Some((key, _)) => decode(start.len(), &key)?.0,
+            Some(key) => decode(start.len(), &key)?.0,
             None => NONE,
         };
         let start = releases::due_prefix(collection);
         let end = super::prefix_end(&start);
-        let first = store.scan_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
+        let first = store.keys_limit((Bound::Included(start.clone()), Bound::Excluded(end)), 1)?;
         let release = match first.into_iter().next() {
-            Some((key, _)) => releases::decode_due(start.len(), &key)?.0,
+            Some(key) => releases::decode_due(start.len(), &key)?.0,
             None => NONE,
         };
         let at = entity.min(release);
@@ -177,11 +177,11 @@ impl Schedules {
             None => super::prefix_end(&start),
         };
         store
-            .scan_limit(
+            .keys_limit(
                 (Bound::Included(start.clone()), Bound::Excluded(end)),
                 DUE_PAGE,
             )?
-            .map(|(key, _)| decode(start.len(), &key))
+            .map(|key| decode(start.len(), &key))
             .collect()
     }
 }
@@ -203,11 +203,11 @@ impl Schedules {
             None => super::prefix_end(&start),
         };
         store
-            .scan_limit(
+            .keys_limit(
                 (Bound::Included(start.clone()), Bound::Excluded(end)),
                 DUE_PAGE,
             )?
-            .map(|(key, _)| releases::decode_due(start.len(), &key))
+            .map(|key| releases::decode_due(start.len(), &key))
             .collect()
     }
 }

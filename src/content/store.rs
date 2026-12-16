@@ -337,21 +337,32 @@ impl Store {
         self.opened(self.lsm.scan_limit(range, limit)?)
     }
 
-    /// True when `key` holds a value; the value is not opened.
+    /// True when `key` holds a value; the value is not read.
     pub(crate) fn contains(&self, key: &[u8]) -> Result<bool> {
-        Ok(self.lsm.get(key)?.is_some())
+        Ok(self.lsm.contains(key)?)
     }
 
-    /// The keys in `range`, their values left unopened.
-    pub(crate) fn keys_in<R>(&self, range: R) -> Result<Vec<Vec<u8>>>
+    /// The keys in `range`, in order; their values are not read.
+    pub(crate) fn keys_in<R>(&self, range: R) -> Result<lsm_db::ScanKeys>
     where
         R: RangeBounds<Vec<u8>>,
     {
-        Ok(self
-            .lsm
-            .scan_limit(range, usize::MAX)?
-            .map(|(key, _)| key)
-            .collect())
+        Ok(self.lsm.scan_keys(range)?)
+    }
+
+    /// The first `limit` keys in `range`, in order; their values are not
+    /// read.
+    pub(crate) fn keys_limit<R>(&self, range: R, limit: usize) -> Result<lsm_db::ScanKeys>
+    where
+        R: RangeBounds<Vec<u8>>,
+    {
+        Ok(self.lsm.scan_keys_limit(range, limit)?)
+    }
+
+    /// The keys that start with `prefix`, in order; their values are not
+    /// read.
+    pub(crate) fn keys_prefix(&self, prefix: &[u8]) -> Result<lsm_db::ScanKeys> {
+        self.keys_in((Bound::Included(prefix.to_vec()), after_prefix(prefix)))
     }
 
     pub(crate) fn scan_prefix(&self, prefix: &[u8]) -> Result<Pairs> {
@@ -444,6 +455,20 @@ impl Store {
     }
 }
 
+/// The bound just past every key that starts with `prefix`: the prefix
+/// with its trailing `0xFF` bytes dropped and its last byte raised by one,
+/// or no bound when every byte is `0xFF`.
+fn after_prefix(prefix: &[u8]) -> Bound<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return Bound::Excluded(end);
+        }
+    }
+    Bound::Unbounded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +518,76 @@ mod tests {
         assert_eq!(store.get(key(b'e', b"1")).unwrap().unwrap(), b"head bytes");
         let all: Vec<_> = store.scan_prefix(&2u32.to_be_bytes()).unwrap().collect();
         assert_eq!(all[0].1, b"head bytes");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The key reads agree with `get` and the scans: live keys are there,
+    /// deleted ones are not, an overwritten one comes once, in a sealed
+    /// space too (from memory, then from a run after a flush), and a prefix
+    /// ending in `0xFF` bytes ends where it should.
+    #[test]
+    fn test_key_reads_agree_with_values() {
+        let dir = temp_dir();
+        let store = Store::open(Lsm::open(&dir).unwrap(), 2, Some(keys(0, 7))).unwrap();
+        let mut batch = Batch::new();
+        for (tag, rest) in [
+            (b'e', &b"1"[..]),
+            (b'e', b"2"),
+            (b'e', b"3"),
+            (b'i', b"a\xFF"),
+            (b'i', b"a\xFF\xFF"),
+            (b'i', b"b"),
+            (b'\xFF', b"\xFF"),
+        ] {
+            batch.put(key(tag, rest), b"first");
+        }
+        store.write(batch).unwrap();
+        let mut batch = Batch::new();
+        batch.delete(key(b'e', b"2"));
+        batch.put(key(b'e', b"3"), b"second");
+        store.write(batch).unwrap();
+        for pass in 0..2 {
+            for (tag, rest, held) in [
+                (b'e', &b"1"[..], true),
+                (b'e', b"2", false),
+                (b'e', b"3", true),
+                (b'e', b"4", false),
+                (b'i', b"b", true),
+            ] {
+                let k = key(tag, rest);
+                assert_eq!(store.contains(&k).unwrap(), held, "{pass} {k:?}");
+                assert_eq!(store.get(&k).unwrap().is_some(), held, "{pass} {k:?}");
+            }
+            for prefix in [
+                key(b'e', b""),
+                key(b'i', b""),
+                key(b'i', b"a\xFF"),
+                key(b'\xFF', b"\xFF"),
+                2u32.to_be_bytes().to_vec(),
+            ] {
+                let keys: Vec<_> = store.keys_prefix(&prefix).unwrap().collect();
+                let pairs: Vec<_> = store
+                    .scan_prefix(&prefix)
+                    .unwrap()
+                    .map(|(k, _)| k)
+                    .collect();
+                assert_eq!(keys, pairs, "{pass} {prefix:?}");
+                assert!(keys.iter().all(|k| k.starts_with(&prefix)));
+            }
+            assert_eq!(store.keys_prefix(&key(b'e', b"")).unwrap().len(), 2);
+            assert_eq!(store.keys_prefix(&key(b'i', b"a\xFF")).unwrap().len(), 2);
+            let range = key(b'e', b"")..key(b'i', b"");
+            let limited: Vec<_> = store.keys_limit(range.clone(), 1).unwrap().collect();
+            assert_eq!(limited, [key(b'e', b"1")]);
+            let all: Vec<_> = store.keys_in(range.clone()).unwrap().collect();
+            let pairs: Vec<_> = store
+                .scan_limit(range, usize::MAX)
+                .unwrap()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(all, pairs);
+            store.flush().unwrap();
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

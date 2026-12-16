@@ -264,7 +264,7 @@ fn any_row(store: &Store, prefix: &[u8]) -> Result<bool> {
         Bound::Included(prefix.to_vec()),
         Bound::Excluded(prefix_end(prefix)),
     );
-    Ok(store.lsm().scan_limit(range, 1)?.next().is_some())
+    Ok(store.keys_limit(range, 1)?.next().is_some())
 }
 
 /// Delete every key under `prefix`, a page at a time, each page starting
@@ -274,11 +274,11 @@ fn drop_rows(store: &Store, prefix: &[u8]) -> Result<()> {
     let mut from = Bound::Included(prefix.to_vec());
     let end = Bound::Excluded(prefix_end(prefix));
     loop {
-        let page = store.scan_limit((from, end.clone()), OPEN_PAGE)?;
+        let page = store.keys_limit((from, end.clone()), OPEN_PAGE)?;
         let full = page.len() == OPEN_PAGE;
         let mut batch = Batch::new();
         let mut last = None;
-        for (key, _) in page {
+        for key in page {
             batch.delete(key.clone());
             last = Some(key);
         }
@@ -1310,8 +1310,8 @@ impl ContentEngine {
     fn stored_referrers(&self, target: EntityId) -> Result<Vec<EntityId>> {
         let start = link_prefix(self.collection, target);
         self.store
-            .scan_prefix(&start)?
-            .map(|(key, _)| {
+            .keys_prefix(&start)?
+            .map(|key| {
                 key.get(start.len()..)
                     .and_then(|b| <[u8; 16]>::try_from(b).ok())
                     .map(EntityId::from_bytes)
@@ -1652,7 +1652,7 @@ impl ContentEngine {
     fn all_releases(&self) -> Result<Vec<releases::Release>> {
         let prefix = releases::head_prefix(self.collection);
         let mut all = Vec::new();
-        for (key, _) in self.store.scan_prefix(&prefix)? {
+        for key in self.store.keys_prefix(&prefix)? {
             let id = key
                 .get(prefix.len()..)
                 .and_then(|b| <[u8; 16]>::try_from(b).ok())
@@ -2135,9 +2135,9 @@ impl Engine for ContentEngine {
                             derived.schedules = true;
                         }
                     }
-                    for (item, _) in self
+                    for item in self
                         .store
-                        .scan_prefix(&releases::item_prefix(self.collection, *id))?
+                        .keys_prefix(&releases::item_prefix(self.collection, *id))?
                     {
                         batch.delete(item);
                     }

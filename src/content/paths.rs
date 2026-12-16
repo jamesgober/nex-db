@@ -168,7 +168,7 @@ pub(crate) fn drop_unreadable(store: &Store, collection: u32) -> Result<bool> {
     let mut batch = Batch::new();
     let mut dropped = 0;
     for keyed in [true, false] {
-        for (key, _) in store.lsm().scan_prefix(&prefix(collection, keyed))? {
+        for key in store.keys_prefix(&prefix(collection, keyed))? {
             match store.get(&key) {
                 Ok(_) => {}
                 Err(Error::KeyUnavailable) if !held => return Ok(false),
@@ -203,9 +203,7 @@ pub(crate) fn key_rows(store: &Store, collection: u32) -> Result<()> {
     }
     loop {
         let page: Vec<_> = store
-            .lsm()
-            .scan_limit(plain.clone()..end.clone(), MOVE_PAGE)?
-            .map(|(key, _)| key)
+            .keys_limit(plain.clone()..end.clone(), MOVE_PAGE)?
             .collect();
         if page.is_empty() {
             return Ok(());

@@ -6,6 +6,29 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.45] - 2026-12-16
+
+The builds with one engine, or none, compile again, and CI now builds, lints, tests, and documents every supported feature set on its own. No format change.
+
+### Upgrading
+
+- Nothing to do but update. Databases are read and written as 0.9.44 reads and writes them, and 0.9.44 opens a database 0.9.45 has used.
+
+### Fixed
+
+- The auth-only build (`--no-default-features --features auth`) did not compile: a re-key named the content index label, which lived with the content keys. The label now sits with the key ring, so a re-key writes the same ring with or without the content engine.
+- The content-only build (`--no-default-features --features content`) did not compile since 0.9.44: the value-files flag used imports only the auth engine brought in.
+- `value_files_backup` is now only in builds with an engine, as `enable_value_files` is.
+- Documentation links from one engine's items to the other's, which broke `cargo doc` in builds with one engine or none, are plain code text now.
+
+### Documentation
+
+- The value-files write cost (1.09 MB per 267 KB save and publish with value files on, 4.09 MB off) is stated as measured on Windows only, against the estimate of 0.6 to 0.8 MB made before it; a Linux measurement is still to come.
+
+### CI
+
+- A `features` job on Linux, stable and 1.85: build, clippy, test, and doc for each supported feature set, from an explicit list: auth only, content only, no engine, default, and all (on 1.85, all but `device`). No new tool.
+
 ## [0.9.44] - 2026-12-16
 
 Value files, a one-way feature off by default: content stores can keep large values in files of their own. **Not for production yet**: power-cut runs against value files on ext4 and XFS have not been done. Nothing changes unless an application calls `enable_value_files`.
@@ -1109,7 +1132,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.44...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.45...HEAD
+[0.9.45]: https://github.com/jamesgober/nex-db/compare/v0.9.44...v0.9.45
 [0.9.44]: https://github.com/jamesgober/nex-db/compare/v0.9.43...v0.9.44
 [0.9.43]: https://github.com/jamesgober/nex-db/compare/v0.9.42...v0.9.43
 [0.9.42]: https://github.com/jamesgober/nex-db/compare/v0.9.41...v0.9.42

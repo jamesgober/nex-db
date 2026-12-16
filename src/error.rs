@@ -102,7 +102,7 @@ pub enum Error {
     },
     /// The database is sealed (0.9.13): its auth keys are out of memory and
     /// every auth call is refused. An operator unseals it
-    /// ([`Database::unseal`](crate::Database::unseal)); content calls go on.
+    /// (`Database::unseal`); content calls go on.
     Sealed,
     /// A change feed was asked for changes older than it keeps (or than the
     /// last open). Drop what was built from the feed and start again from

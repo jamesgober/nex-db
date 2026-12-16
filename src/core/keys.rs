@@ -36,6 +36,11 @@ use crypt_io::Zeroizing;
 use super::fs;
 use crate::error::{Error, Result};
 
+/// Label of the content index key, derived from the root key of the first
+/// generation and kept in the key ring from then on. Here, not with the
+/// content keys, because a re-key writes it into the ring in every build,
+/// with or without the content engine, so the ring is the same.
+pub(crate) const INDEX_LABEL: &[u8] = b"nex-db 2026 content index";
 /// Key file name, inside `auth/`.
 pub(crate) const KEY_FILE: &str = "keys";
 
@@ -743,6 +748,7 @@ impl RootKey {
     }
 
     /// A root of its own made of a key derived or kept before.
+    #[cfg(feature = "content")]
     pub(crate) fn from_derived(bytes: Zeroizing<[u8; 32]>) -> RootKey {
         RootKey(bytes)
     }

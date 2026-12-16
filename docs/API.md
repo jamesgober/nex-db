@@ -1381,11 +1381,17 @@ version that clears it will say so.
   backup the switch took, and losing every commit since.
 - Cost: the backup and its read-back, once. Then a read of a value in a
   value file costs one more file read, and a store flush that moves values
-  costs one more sync. Measured with
-  `tests/write_cost.rs` (`write_cost_large_values`, Windows): 240 saves
-  and publishes of 267 KB bodies in one commit each, over 24 pages, with
-  draft references, `Keep(2)`, and an 8 MiB memory budget, wrote 4.09 MB
-  per save off and 1.09 MB on, the log included.
+  costs one more sync.
+- Write cost, measured on Windows only with `tests/write_cost.rs`
+  (`write_cost_large_values`): 240 saves and publishes of 267 KB bodies in
+  one commit each, over 24 pages, with draft references, `Keep(2)`, and an
+  8 MiB memory budget, wrote 4.09 MB per save with value files off and
+  1.09 MB on, the log included. The estimate before the measurement was
+  0.6 to 0.8 MB; the measured figure is above it, and how the difference
+  splits between the log, flushes, and value-file rewrites has not been
+  measured. It has not been measured on Linux
+  yet: run the same test there with `WRITE_COST_DIR` on the disk to
+  measure.
 - Secure deletion: a deleted or replaced value stays in its value file
   until the file is rewritten, which happens once half its bytes are dead,
   or at `db.compact()`, which rewrites every value file holding one.

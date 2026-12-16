@@ -4,14 +4,10 @@
 //! [`Core`](crate::core::pipeline::Core); this module holds the typed engines
 //! and hands them to the core through the [`Registry`] contract.
 
+#[cfg(any(feature = "auth", feature = "content"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "auth")]
-use std::{
-    cell::Cell,
-    sync::{
-        RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{cell::Cell, sync::RwLock};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -866,7 +862,7 @@ impl Builder {
     }
 
     /// How long an idempotency key of
-    /// [`commit_with`](Database::commit_with) is kept (default 24 hours, at
+    /// `commit_with` is kept (default 24 hours, at
     /// least 1 second). A key used again within the window commits
     /// nothing; after it, the key is new again. Since 0.9.29.
     ///
@@ -1661,7 +1657,7 @@ impl Database {
     /// Readers and writers go on meanwhile; the pass takes each space's
     /// write lock for at most 256 values at a time. Without this call
     /// checkpoints do the same work a few thousand values at a time;
-    /// [`key_status`](Self::key_status) says when it is done (with split
+    /// `key_status` says when it is done (with split
     /// auth it reports nothing; this call's return does).
     ///
     /// What stays readable: store keys (paths, unique values, listing and
@@ -1720,7 +1716,7 @@ impl Database {
     ///
     /// Run it after a purge, after deleting accounts or content that must
     /// not stay readable on disk, or after
-    /// [`encrypt_content`](Self::encrypt_content) finishes, so no file keeps
+    /// `encrypt_content` finishes, so no file keeps
     /// what was written before the content was sealed. Commits go on while
     /// it runs. Its cost is one full merge of every store, about the time to
     /// read and write all the data once, plus one more write of what it
@@ -1731,7 +1727,7 @@ impl Database {
     /// the small files nex-db replaces by rename (the catalog, the session
     /// checkpoint, the key ring) leave their earlier blocks to the file
     /// system. Encryption with
-    /// [`rekey`](Self::rekey) is what makes such leftovers unreadable.
+    /// `rekey` is what makes such leftovers unreadable.
     ///
     /// # Errors
     ///
@@ -1768,7 +1764,7 @@ impl Database {
     /// before it returns, so the answer is right as soon as
     /// [`open`](crate::open) returns and after a crash. A space that still
     /// holds plaintext reports `sealed` from its open on: call
-    /// [`encrypt_content`](Self::encrypt_content) before `compact`, or the
+    /// `encrypt_content` before `compact`, or the
     /// reason stays. `compact` clears a reason only after its merge, and
     /// `sealed` only once no plaintext is left. A backup carries the
     /// reasons as they were when it was taken.
@@ -1961,7 +1957,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// As [`define_realm`](Self::define_realm), for spaces.
+    /// As `define_realm`, for spaces.
     #[cfg(feature = "content")]
     #[cfg_attr(docsrs, doc(cfg(feature = "content")))]
     pub fn define_space(&self, name: &str, spec: crate::SpaceSpec) -> Result<()> {
@@ -2214,7 +2210,7 @@ impl Database {
     ///   [`enable_commit_keys`](Self::enable_commit_keys): versions before
     ///   0.9.29 refuse the database afterwards.
     /// - [`Feature::Releases`] lets content releases be created
-    ///   ([`ContentTx::create_release`](crate::ContentTx::create_release)).
+    ///   (`ContentTx::create_release`).
     ///   The catalog is then written in format 4, which versions before
     ///   0.9.30 refuse: 0.9.29 reports it as made by a newer nex-db
     ///   ([`Error::NewerFormat`]), 0.9.28 and older as corrupt. It is not
@@ -2238,9 +2234,9 @@ impl Database {
     ///   database as made by a newer nex-db, 0.9.28 and older as corrupt.
     ///   It is not corrupt; it needs 0.9.39 or later.
     /// - [`Feature::RevisionPolicy`] lets a content type
-    ///   ([`Type::revisions`](crate::Type::revisions)) or a space
-    ///   ([`ContentTx::set_default_revisions`](crate::ContentTx::set_default_revisions))
-    ///   keep only its newest revisions ([`Revisions::Keep`](crate::Revisions::Keep)):
+    ///   (`Type::revisions`) or a space
+    ///   (`ContentTx::set_default_revisions`)
+    ///   keep only its newest revisions (`Revisions::Keep`):
     ///   the commit that records a revision removes the older ones, except
     ///   any a locale publishes. Enabling it changes nothing until a policy
     ///   is set; from then on types, space settings and commits are written
@@ -2436,6 +2432,8 @@ impl Database {
     /// The backup [`enable_value_files`](Self::enable_value_files) took
     /// before it enabled value files: its directory, as an absolute path,
     /// and the last commit it holds. `None` while value files are off.
+    #[cfg(any(feature = "auth", feature = "content"))]
+    #[cfg_attr(docsrs, doc(cfg(any(feature = "auth", feature = "content"))))]
     #[must_use]
     pub fn value_files_backup(&self) -> Option<(PathBuf, crate::Position)> {
         self.inner
@@ -2445,7 +2443,7 @@ impl Database {
             .map(|b| (PathBuf::from(b.path), crate::Position(b.position)))
     }
 
-    /// The features enabled on this database ([`enable`](Self::enable)).
+    /// The features enabled on this database (`enable`).
     #[must_use]
     pub fn features(&self) -> Vec<Feature> {
         let mask = self.inner.core.catalog().features();
@@ -2700,7 +2698,7 @@ impl Inner {
     }
 }
 
-/// How [`Database::commit_with`] runs a commit.
+/// How `Database::commit_with` runs a commit.
 ///
 /// ```
 /// use nex_db::CommitOptions;
@@ -2748,7 +2746,7 @@ impl CommitOptions {
 
     /// Commit at most once for `key` (1 to 128 bytes, such as a request
     /// id) within the idempotency window. A key outside that length makes
-    /// [`Database::commit_with`] fail with [`Error::Invalid`]. Only a
+    /// `Database::commit_with` fail with [`Error::Invalid`]. Only a
     /// digest of the key is stored.
     #[must_use]
     pub fn idempotency_key(mut self, key: &[u8]) -> Self {
@@ -2796,12 +2794,12 @@ fn commit_key_digest(key: &[u8]) -> Result<[u8; 32]> {
     Ok(crypt_io::hash::blake3(&input))
 }
 
-/// A feature [`Database::enable`] turns on: each is a one-way step for
+/// A feature `Database::enable` turns on: each is a one-way step for
 /// older versions, taken only when the application asks.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
-    /// Idempotency keys for [`Database::commit_with`] (0.9.29).
+    /// Idempotency keys for `Database::commit_with` (0.9.29).
     CommitKeys,
     /// Content releases (0.9.30).
     Releases,
@@ -2816,7 +2814,7 @@ pub enum Feature {
     RevisionPolicy,
     /// Value files (0.9.44): content stores keep values of 8 KiB and more
     /// in value files of their own, which compaction does not rewrite.
-    /// Enabled only by [`Database::enable_value_files`], which backs the
+    /// Enabled only by `Database::enable_value_files`, which backs the
     /// database up first.
     ValueFiles,
 }
@@ -2843,7 +2841,7 @@ impl Feature {
     }
 }
 
-/// What [`Database::commit_with`] did.
+/// What `Database::commit_with` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Committed<T> {
     /// The closure ran and its work committed (or it staged nothing), with
@@ -2868,7 +2866,7 @@ struct Plan {
 /// One commit in progress, handed to the closure of [`Database::commit`].
 ///
 /// Each engine's operations are reached through its method
-/// ([`auth`](Transaction::auth), [`content`](Transaction::content)). An
+/// (`auth`, `content`). An
 /// engine the transaction does not touch gets no part in the commit.
 pub struct Transaction<'db> {
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]

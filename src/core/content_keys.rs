@@ -16,9 +16,7 @@ use crate::error::{Error, Result};
 const CONTENT_ROOT_LABEL: &[u8] = b"nex-db 2026 content root";
 /// Label of a space's root key, followed by its collection id.
 const SPACE_ROOT_LABEL: &[u8] = b"nex-db 2026 content space ";
-/// Label of the content index key, derived from the root key of the first
-/// generation and kept in the key ring from then on.
-pub(crate) const INDEX_LABEL: &[u8] = b"nex-db 2026 content index";
+pub(crate) use crate::core::keys::INDEX_LABEL;
 /// Label of a space's index key, followed by its collection id.
 const SPACE_INDEX_LABEL: &[u8] = b"nex-db 2026 content index space ";
 

@@ -102,17 +102,29 @@ and opening the database again as it is could write on top of a gap.
    the newest backup if you have one. If anything acknowledged is missing,
    restore from the backup (`nex_db::restore`) and keep the copy.
 
-## A store's run fails its checks: "bad magic; not an lsm-db sorted run"
+## A store's runs are missing or damaged (NEX-1018, or "bad magic")
 
-The open fails with `Storage` (NEX-1008), and its source says a store's run
-is not an lsm-db sorted run. lsm-db 1.12 and 1.13.0 can leave this after a
-stop and then a power cut: a compaction installed a new manifest by a
-rename, the process stopped (or the directory sync after the rename failed),
-the next open read the new manifest and wiped the runs the compaction had
-replaced, and the power cut brought the old manifest back, naming the wiped
-runs. nex-db 0.9.41 requires lsm-db 1.13.1, which does not leave this on any
-platform (0.9.40 already prevented it on Linux and macOS), but no version
-repairs a store already left this way.
+```text
+NEX-1018: the store at DIR has missing or damaged runs, and another run file
+in it may hold the same data; nothing was removed and the database stays
+closed. ...
+```
+
+`Error::StoreDamaged { store, reason }`. lsm-db 1.12 and 1.13.0 can leave a
+store this way after a stop and then a power cut: a compaction installed a
+new manifest by a rename, the process stopped (or the directory sync after
+the rename failed), the next open read the new manifest and wiped the runs
+the compaction had replaced, and the power cut brought the old manifest
+back, naming the wiped runs. nex-db 0.9.41 requires lsm-db 1.13.2, which
+does not leave this on any platform (0.9.40 already prevented it on Linux
+and macOS), but no version repairs a store already left this way.
+
+From 0.9.41, an open that finds the compaction's output whole beside the
+damaged runs refuses with `StoreDamaged`, names the store's directory and
+the damaged runs in `reason`, and removes nothing. Where no such output is
+there, or in versions before 0.9.41, the open fails with `Storage`
+(NEX-1008) instead, and its source says a run is "bad magic; not an lsm-db
+sorted run". The steps are the same.
 
 These steps assume the zeroed runs are the ones such an open wiped, and the
 leftover run is the compaction's output. A run damaged another way (a
@@ -127,10 +139,11 @@ everything the wiped runs held.
 
 1. **Stop** every process that opens the database, and **copy** the whole
    database directory. Work on the copy only.
-2. Find the store directory: the one under the database directory whose
-   `MANIFEST` names the failing run.
-3. In it, **move out** (to a directory of their own, not deleted) the
-   `run-*.sst` files that start or end with zero bytes: the wiped runs.
+2. Find the store directory: the one NEX-1018 names, or for "bad magic" the
+   one under the database directory whose `MANIFEST` names the failing run.
+3. In the copy of it, **move out** (to a directory of their own, not
+   deleted) the runs NEX-1018 names, or for "bad magic" the `run-*.sst`
+   files that start or end with zero bytes: the wiped runs.
 4. **Rebuild** the manifest from the runs that are left:
    `lsm_db::Lsm::rebuild_manifest(store_directory)`. If it reports another
    run as damaged, move that one out too and run it again.
@@ -147,11 +160,15 @@ everything the wiped runs held.
 
 ### The worse case
 
-A run wiped only in the middle keeps its start and end, so the open under
-the old manifest succeeds. That open then takes the compaction's output for
-a leftover file and deletes it, and reads of the wiped part fail. Nothing in
-that database holds the data any more: recover from a copy made before that
-open (do the steps above on it), or restore a backup.
+A run wiped only in the middle keeps its start and end. Before 0.9.41 (and
+lsm-db 1.13.2), the open under the old manifest then succeeds, takes the
+compaction's output for a leftover file and deletes it, and reads of the
+wiped part fail. Nothing in that database holds the data any more: recover
+from a copy made before that open (do the steps above on it), or restore a
+backup. From 0.9.41 the open reads every run the manifest names first,
+refuses with `StoreDamaged`, and deletes nothing. If a power cut hit a
+database that ran 0.9.40 or earlier, copy its directory before any version
+before 0.9.41 opens it again.
 
 ## Other errors that keep the database closed
 
@@ -160,6 +177,7 @@ open (do the steps above on it), or restore a backup.
 | `Corrupt` (NEX-1007) | a file failed a check: restore from a backup |
 | `LogDamaged` (NEX-1016) | see above |
 | `SyncFailed` (NEX-1017) | see above |
+| `StoreDamaged` (NEX-1018) | see above |
 | `NewerFormat` (NEX-1015) | the database was written by a newer nex-db: open it with that version or a later one; the data is not damaged |
 | `Storage` (NEX-1008) | the operating system refused, or a write could not be made durable: check the disk, then open again |
 | `KeyUnavailable` (NEX-1005) | the root keys were not given or do not match: open with the right keys |

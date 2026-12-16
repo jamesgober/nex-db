@@ -131,6 +131,19 @@ pub enum Error {
         /// The format number found.
         format: u16,
     },
+    /// A store's runs are missing or damaged, and the store's directory
+    /// holds another run file that may have the same data (0.9.41). A power
+    /// cut can leave this after lsm-db 1.12 to 1.13.0 wiped runs an older
+    /// manifest still named. Nothing was removed and the database stays
+    /// closed. Copy the whole database directory first, then follow
+    /// `docs/RECOVERY.md`: the steps rebuild the store's manifest on the
+    /// copy.
+    StoreDamaged {
+        /// The store's directory.
+        store: std::path::PathBuf,
+        /// lsm-db's account: the damaged runs and the steps.
+        reason: &'static str,
+    },
 }
 
 impl Error {
@@ -159,6 +172,7 @@ impl Error {
             Error::NewerFormat { .. } => "NEX-1015",
             Error::LogDamaged { .. } => "NEX-1016",
             Error::SyncFailed => "NEX-1017",
+            Error::StoreDamaged { .. } => "NEX-1018",
         }
     }
 
@@ -219,6 +233,14 @@ impl fmt::Display for Error {
                  records after it; the database stays closed. A power cut during a group of \
                  commits can leave this, and so can damage on disk: follow the recovery \
                  steps (preview_log_cut on a copy) before cutting the log or restoring a backup"
+            ),
+            Error::StoreDamaged { store, reason } => write!(
+                f,
+                "{code}: the store at {} has missing or damaged runs, and another run file in it \
+                 may hold the same data; nothing was removed and the database stays closed. Copy \
+                 the whole database directory before anything else, then follow the recovery \
+                 steps on the copy. lsm-db reports: {reason}",
+                store.display()
             ),
             Error::Corrupt { what, at } => write!(
                 f,
@@ -317,6 +339,16 @@ mod tests {
             Error::FeedBehind { oldest: 0 },
             Error::ReadOnlyReplica,
             Error::ReplicaBehind { oldest: 0 },
+            Error::NewerFormat {
+                what: "x",
+                format: 1,
+            },
+            Error::LogDamaged { at: 0 },
+            Error::SyncFailed,
+            Error::StoreDamaged {
+                store: "s".into(),
+                reason: "r",
+            },
         ];
         let mut codes: Vec<&str> = all.iter().map(Error::code).collect();
         codes.sort_unstable();

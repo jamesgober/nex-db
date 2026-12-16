@@ -1194,6 +1194,11 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
             w.u64(*at);
         }
         Error::SyncFailed => w.u8(17),
+        Error::StoreDamaged { store, reason } => {
+            w.u8(18);
+            put_text(w, &store.to_string_lossy());
+            put_text(w, reason);
+        }
     }
 }
 
@@ -1251,6 +1256,10 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
         },
         16 => Error::LogDamaged { at: r.u64()? },
         17 => Error::SyncFailed,
+        18 => Error::StoreDamaged {
+            store: text(r)?.into(),
+            reason: text(r)?,
+        },
         _ => return Err(Error::corrupt(REPLY, 0)),
     };
     r.finish()?;
@@ -1360,6 +1369,16 @@ mod tests {
             Error::LogDamaged { at: 77 }
         ));
         assert!(matches!(round(&Error::SyncFailed), Error::SyncFailed));
+        let damaged = round(&Error::StoreDamaged {
+            store: "auth/accounts".into(),
+            reason: "run-0000000001.sst missing or damaged",
+        });
+        assert!(
+            matches!(&damaged, Error::StoreDamaged { store, reason }
+                if store == std::path::Path::new("auth/accounts")
+                    && *reason == "run-0000000001.sst missing or damaged"),
+            "{damaged:?}"
+        );
     }
 
     #[test]

@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.15" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.45" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.15", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.45", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -651,7 +651,7 @@ every session of the account in the same commit.
 | `create_api_key(account, scopes: &[&str], expiry: Option<SystemTime>) -> Result<ApiKey>` | P1 | the key text (`as_str()`) is shown once; `id()` to revoke it; at most 32 scopes of 1 to 64 bytes without spaces, stored and returned as given; also in a transaction |
 | `api_keys(account) -> Result<Vec<ApiKeyInfo>>` (0.9) | P1 | oldest first, revoked and expired keys included; `ApiKeyInfo`: `id()`, `created_at()`, `expires_at()`, `revoked_at()`, `scopes()`; never the text, which is not stored (only a keyed BLAKE3 digest of it is); reads every key record of the realm (an estimated 1 to 2 us each) |
 | `validate_api_key(text) -> Result<ApiKeyCheck>`, `revoke_api_key(id) -> Result<bool>` | P1 | `ApiKeyCheck` (non-exhaustive): `Valid { account, id, scopes }`, `Expired`, `Revoked`, `Unknown`, `Malformed`; one read of the account store; a session token is never a key, nor a key a session |
-| `define_role(Role) -> Result<RoleId>`, `assign_roles(account, &[RoleId])`, `roles(account)`, `role(id)`, `role_named(name)` | P1 | `Role::new(name).permission(p).inherits(id)`; a role inherits only roles already defined; roles are never removed; at most 256 per realm and 16 per account |
+| `define_role(Role) -> Result<RoleId>`, `assign_roles(account, &[RoleId])`, `roles(account)`, `role(id)`, `role_named(name)` | P1 | `Role::new(name).permission(p).inherits(id)`, read back with `permissions()` and `inherited()`; `RoleId::get()` and `RoleId::from_u32` store an id as a number; a role inherits only roles already defined; roles are never removed; at most 256 per realm and 16 per account |
 | `allowed(account, permission) -> Result<bool>` | P1 | checks the account's roles against the current policy |
 | `link_external(account, provider, subject)`, `unlink_external(account, provider, subject) -> Result<bool>` (also in a transaction), `find_external(provider, subject) -> Result<Option<AccountId>>` (0.9.28) | P2 | OAuth and OpenID Connect sign-in: the application checks the provider's token, then finds the account by the subject (`sub`) it vouched for; `provider` is the application's own name for it (1 to 64 printable ASCII bytes), `subject` 1 to 255 bytes, both compared exactly; stored only as a keyed digest like an identifier, in a domain no identifier reaches, and counted among the account's five identifiers; an identity is linked to one account and a second link is refused, never moved (`AlreadyExists { what: "external identity" }`); an email address is no part of an identity; link and unlink raise `SecurityEvent::ExternalLinked`/`ExternalUnlinked` once the commit lands; a found account's standing still decides whether it gets a session; an account keeps at least one identifier or identity; nothing lists them; erasing the account frees them |
 | `bind_device`, `devices`, `remove_device` (0.9.25, feature `device`) | P2 | see [Device-bound sessions](#device-bound-sessions-0925) |
@@ -1081,7 +1081,9 @@ returns `Ok`.
 
 With the `split-auth` feature, `Database::builder(dir).auth(AuthMode::separate_process())`
 runs the auth engines in a process of their own, started from the running
-program (or from `AuthMode::separate_process_program(path)`). That process
+program (or from `AuthMode::separate_process_program(path)`, which must be
+built from the same nex-db version: the messages between the two processes
+carry no version, and none is checked). That process
 loads the root key, holds the sessions, the account stores, and the password
 hashes, and seals and opens the auth parts of the log. The application
 process keeps the commit log, the catalog, and the content engine, and holds
@@ -1187,7 +1189,9 @@ assert_eq!(entry.route(), Some(("example.com", "/blog/hello")));
 `Entity(EntityId)` (0.1); `List(Vec<Value>)` (0.4: at most 1,000 values, none a
 list; `Value::from([id, ..])` makes a list of references); `Time`, `Float`,
 `Bytes`, `Blob(BlobRef)` (0.4, to come). A term is an entity, so a term
-value is `Value::Entity` in a list.
+value is `Value::Entity` in a list. `as_text()`, `as_int()`, `as_bool()`,
+`as_entity()`, and `as_list()` read a value of that kind, and `None` for any
+other.
 
 `Entry` gives `id()`, `kind()`, `revision()`, `created_at()`, `route()`,
 `field(name)`, `fields()` (0.1), and from 0.4 `locale()`, `fallback()` (the
@@ -1230,9 +1234,9 @@ second published entity with the same value is
 reads the rule back; a redefinition may change a rule). The other
 declarations arrive with what gives them meaning: `Float`, `Time`, and
 `Blob` with their values, `.indexed`
-with filtered listings, `.translatable` with shared fields, `.copied_from`
-with denormalised fields, and `.revisions` with revision pruning (all
-planned). `.searchable(weight)` (0.5) puts the field declared
+with filtered listings, `.translatable` with shared fields, and `.copied_from`
+with denormalised fields (all planned); `.revisions` arrived in 0.9.40
+(below). `.searchable(weight)` (0.5) puts the field declared
 last, a text or a list, in the text index with a weight of 1 to 10;
 `Type::weight(name)` reads it back, and a redefinition may change it.
 
@@ -1270,7 +1274,7 @@ assert_eq!(db.content().revisions(id)?.len(), 2);
 |---|---|---|
 | `create(Entity) -> Result<EntityId>` | P0 | 0.1; starts as a draft from 0.4 |
 | `put(Entity) -> Result<EntityId>` | P0 | 0.8; `create` and `publish` in one step: the entity is served once the commit returns |
-| `save_draft(id, Patch) -> Result<()>` | P0 | no revision |
+| `save_draft(id, Patch) -> Result<()>` | P0 | no revision; `Patch::new().set(name, value)`, `.path(path)` or `.no_path()` for where the draft is served once published |
 | `save_revision(id, message) -> Result<u32>` | P0 | |
 | `publish(id) -> Result<u32>` | P0 | publishes the draft; returns the revision (a new one only when the draft changed) in the entity's own locale; `publish_in(id, locales)` for others |
 | `unpublish(id) -> Result<bool>` | P0 | every locale; the paths stop resolving; drafts and revisions stay; `unpublish_in(id, locales)` for some |
@@ -1474,7 +1478,8 @@ A locale is a `Locale`, a small `Copy` tag such as `fr-CA`
 (`Locale::new("fr-CA")?`, `Locale::EN`). Each space has a default locale and
 fallback chains (`fr-CA` to `fr`), set with
 `db.content().set_space(SpaceSpec::new(en).fallback(fr_ca, &[fr])?)` and read
-with `space()`; a space that sets none uses `en`. An entity is written in one
+with `space()` (`SpaceSpec::default_locale()` reads the default); a space
+that sets none uses `en`. An entity is written in one
 locale (`Entity::locale`, default the space's), and each translation has its
 own draft, published revision, and path. A read that finds nothing published
 in the locale asked for, or along its chain, gets the entity's own locale.
@@ -1736,7 +1741,8 @@ digits without case; each CJK ideograph is a word. English locales (`en`,
 locales match words as they are. `Search::new(text)` (at most 1,024 bytes and
 16 words) with `.kind(k)`, `.site(s)`, `.term(t)`, `.limit(n)` (1 to 1,000,
 default 10), and `.offset(n)`; `Hits` gives `items()` (each `Hit` has `id()`
-and `score()`) and `total()`. Read the entries with `get_many`.
+and `score()`), `into_items()`, and `total()`. Read the entries with
+`get_many`. A listing's `Page` also gives `into_items()`.
 
 `related(id, limit)` (1 to 100) returns the published entities related to
 `id`, for a "related posts" block; read them with `get_many`, and check
@@ -1772,7 +1778,8 @@ page of ten on the development machine, against 0.65 µs from memory before).
 ## The change feed
 
 `db.feed(from: Position) -> Result<Feed>` (0.4, P1) reads committed changes in
-order, each with the `Position` of its commit. `Change` (non-exhaustive):
+order, each with the `Position` of its commit (`Position::get()` and
+`Position::from_u64` store one as a number). `Change` (non-exhaustive):
 `EntityChanged { entity, revision }` (the published revision after the commit, 0
 for none), `RouteChanged { site, path }`, `AccountCreated { account }`,
 `SessionRevoked { account: Option<AccountId> }` (one session, or every

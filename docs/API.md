@@ -1914,6 +1914,7 @@ ever contains a token, password, hash, or key.
 | `ReadOnlyReplica` | NEX-1013 | 0.8 | a write was asked of a read replica | send it to the primary |
 | `ReplicaBehind { oldest }` | NEX-1014 | 0.8 | the primary no longer holds the commits a replica needs | seed the replica again from a new backup |
 | `NewerFormat { what, format }` | NEX-1015 | 0.9.29 | the catalog was written by a newer nex-db, in a format this version does not know; the data is not damaged | open the database with that version or a later one |
+| `SyncFailed` | NEX-1017 | 0.9.40 | a write or sync to disk failed while the database was open; writes stopped, and `core/SYNC_FAILED` keeps every later open out, since a failed sync can pass the next time without the data | copy the whole directory first, then follow `docs/RECOVERY.md`; removing `core/SYNC_FAILED` opens it again |
 | `LogDamaged { at }` | NEX-1016 | 0.9.40 | the commit log stops at a damaged record with whole records after it: a power cut during a group of commits (nothing acknowledged lost) or damage to the files (saved commits after it) | follow `docs/RECOVERY.md`: preview the cut on a copy, compare positions, then cut or restore a backup |
 
 `error.code()` returns the code. `Display` gives the message; `source()` gives

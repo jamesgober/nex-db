@@ -158,41 +158,76 @@ pub(crate) fn sync_names(dir: &Path) -> Result<()> {
 /// wipes the runs only the old one names; a power cut before the rename
 /// reached the disk then brings back the old manifest naming wiped runs, and
 /// the store no longer opens. Syncing the directory first makes the rename
-/// durable before anything is wiped. On Windows, where a directory cannot be
-/// synced through the standard library, the manifest is flushed under its
-/// name instead, which NTFS journals with the rename before it. A store not
-/// created yet has nothing to make durable.
+/// durable before anything is wiped. Where the standard library cannot sync
+/// a directory (Windows) this does nothing. A store not created yet has
+/// nothing to make durable.
 ///
-/// Cost: one directory sync per store open (one file flush on Windows);
-/// nothing on the write path.
+/// Cost: one directory sync per store open; nothing on the write path.
 ///
 /// # Errors
 ///
-/// [`Error::Storage`] when the sync fails: the store is not opened.
+/// [`Error::SyncFailed`] when the sync fails: the store is not opened, and
+/// the database is marked so that no open takes it until it is copied
+/// ([`mark_sync_failed`]). [`Error::Storage`] when the directory cannot be
+/// read.
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 pub(crate) fn settle_store(dir: &Path) -> Result<()> {
-    let settle = || -> io::Result<()> {
-        match disk::metadata(dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+    match disk::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::storage("reading a store directory", e)),
+    }
+    if sync_dir(dir).is_err() {
+        if let Some(database) = database_of(dir) {
+            mark_sync_failed(database);
         }
-        sync_dir(dir)?;
-        #[cfg(not(unix))]
-        {
-            match disk::OpenOptions::new()
-                .write(true)
-                .open(dir.join("MANIFEST"))
-            {
-                Ok(manifest) => manifest.sync_all()?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    };
-    settle().map_err(|e| Error::storage("syncing a store directory before it opens", e))
+        return Err(Error::SyncFailed);
+    }
+    Ok(())
+}
+
+/// The file in `<database>/core` that a failed write or sync leaves: no
+/// open takes the database while it is there.
+pub(crate) const SYNC_FAILED: &str = "SYNC_FAILED";
+
+/// Mark the database in `database` as one a write or sync failed in, so
+/// that no later open takes it until someone has copied the directory and
+/// removed the mark. A sync that failed once can pass the next time without
+/// the data it was to make durable (Linux reports a failed write-back once
+/// and clears it), so a store that failed to sync must not be trusted or
+/// written again before it is copied. Best effort: on a disk that refuses
+/// this write too, the running process still refuses every write.
+pub(crate) fn mark_sync_failed(database: &Path) {
+    let _ = write_atomic(
+        &database.join("core").join(SYNC_FAILED),
+        b"A write or sync to disk failed while this database was open.\n\
+          Copy the whole directory before anything else, then follow\n\
+          docs/RECOVERY.md. Remove this file to open the database again.\n",
+    );
+}
+
+/// True when [`mark_sync_failed`] marked the database in `database`.
+///
+/// # Errors
+///
+/// [`Error::Storage`] when the mark cannot be looked for.
+pub(crate) fn sync_failed_marked(database: &Path) -> Result<bool> {
+    match disk::metadata(database.join("core").join(SYNC_FAILED)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::storage("looking for a failed sync's mark", e)),
+    }
+}
+
+/// The database directory a store directory is in: the nearest directory
+/// above it with the lock file and a `core` directory.
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+fn database_of(store: &Path) -> Option<&Path> {
+    store.ancestors().skip(1).find(|above| {
+        disk::metadata(above.join(LOCK_FILE)).is_ok()
+            && disk::metadata(above.join("core")).is_ok_and(|m| m.is_dir())
+    })
 }
 
 /// Open the lsm-db store in `dir`: [`settle_store`] first, then the open,

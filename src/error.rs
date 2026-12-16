@@ -52,6 +52,13 @@ pub enum Error {
     /// open (stop it, or open a different directory), or another backup
     /// into the backup directory is running (wait for it to finish).
     Locked,
+    /// A write or sync to disk failed while the database was open (0.9.40),
+    /// and the database was marked: no open takes it until the mark is
+    /// removed. A sync that failed once can pass the next time without the
+    /// data it was to make durable, so what the database reported as saved
+    /// may not be on disk. Copy the whole directory first, then follow
+    /// `docs/RECOVERY.md`; removing `core/SYNC_FAILED` opens it again.
+    SyncFailed,
     /// The commit log stops at a damaged record and whole records follow
     /// it (0.9.40). A power cut while a group of commits was being written
     /// can leave this, with nothing the database acknowledged past the
@@ -151,6 +158,7 @@ impl Error {
             Error::ReplicaBehind { .. } => "NEX-1014",
             Error::NewerFormat { .. } => "NEX-1015",
             Error::LogDamaged { .. } => "NEX-1016",
+            Error::SyncFailed => "NEX-1017",
         }
     }
 
@@ -197,6 +205,13 @@ impl fmt::Display for Error {
                 f,
                 "{code}: another owner holds the directory (another process with the database \
                  open, or a backup into it running); stop it, wait for it, or use another directory"
+            ),
+            Error::SyncFailed => write!(
+                f,
+                "{code}: a write or sync to disk failed while the database was open, so data it \
+                 reported as saved may not be on disk; the database stays closed. Copy the whole \
+                 database directory before anything else, then follow the recovery steps; remove \
+                 core/SYNC_FAILED to open it again"
             ),
             Error::LogDamaged { at } => write!(
                 f,

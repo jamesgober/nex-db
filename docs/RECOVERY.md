@@ -72,11 +72,43 @@ A preview copies the whole commit log once, opens the copy twice (strict,
 then cutting), and reads it once more to count what is left. It needs free
 space for one more copy of the log.
 
+## A write or sync to disk failed (NEX-1017)
+
+```text
+NEX-1017: a write or sync to disk failed while the database was open, ...
+```
+
+`Error::SyncFailed`. While the database was open, writing to disk or
+flushing to it failed: the commit log's, a store's flush at a checkpoint, or
+the sync of a store directory at open. The database stopped taking writes at
+that moment, and left the file `core/SYNC_FAILED` so that no later open
+takes it.
+
+A flush that failed once can pass the next time without the data it was to
+make durable: Linux reports a failed write-back once and then clears it. So
+what the database reported as saved before the failure may not be on disk,
+and opening the database again as it is could write on top of a gap.
+
+### Steps
+
+1. **Stop** every process that opens the database, and find the cause (a
+   full or failing disk, a disk that went read-only, a removed volume).
+2. **Copy** the whole database directory somewhere else first, before
+   anything writes to it again, and keep that copy.
+3. Remove `core/SYNC_FAILED` and **open** the database. It replays its
+   commit log into the stores. If it then refuses with another error, follow
+   that error's section here.
+4. **Check** the newest data the application wrote, against a replica or
+   the newest backup if you have one. If anything acknowledged is missing,
+   restore from the backup (`nex_db::restore`) and keep the copy.
+
 ## Other errors that keep the database closed
 
 | Error | What to do |
 |---|---|
 | `Corrupt` (NEX-1007) | a file failed a check: restore from a backup |
+| `LogDamaged` (NEX-1016) | see above |
+| `SyncFailed` (NEX-1017) | see above |
 | `NewerFormat` (NEX-1015) | the database was written by a newer nex-db: open it with that version or a later one; the data is not damaged |
 | `Storage` (NEX-1008) | the operating system refused, or a write could not be made durable: check the disk, then open again |
 | `KeyUnavailable` (NEX-1005) | the root keys were not given or do not match: open with the right keys |

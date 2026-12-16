@@ -1263,7 +1263,8 @@ impl Database {
     pub fn health(&self) -> Health {
         if self.inner.core.halted() || self.inner.engines.failed().is_some() {
             Health::ReadOnly {
-                reason: "a write could not be made durable; restart to recover",
+                reason: "a write could not be made durable; copy the database directory before \
+                         restarting (docs/RECOVERY.md)",
             }
         } else {
             Health::Ready

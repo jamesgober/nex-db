@@ -473,6 +473,54 @@ fn test_toy_section_for_collection_of_other_engine_halts() {
 }
 
 #[test]
+fn test_a_failed_checkpoint_stops_writes_and_marks_the_database() {
+    let dir = temp_dir();
+    let db = defined(&dir);
+    let a = db.collection("a");
+    db.commit(&[&ToyStaged::new(&db.toys.a, a).put(1, 1)])
+        .unwrap();
+    // The toy store's next write fails: a directory where its temporary
+    // file goes.
+    let blocker = db.toys.a.file.with_extension("tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(matches!(
+        db.core.checkpoint(&db.toys, true),
+        Err(Error::Storage { .. })
+    ));
+    // No later checkpoint may take the store's word: writes stop.
+    assert!(db.core.halted());
+    assert!(matches!(
+        db.commit(&[&ToyStaged::new(&db.toys.a, a).put(2, 2)]),
+        Err(Attempt::Failed(Error::Storage { .. }))
+    ));
+    drop(db);
+    // Not opened again before a copy, even with the disk fixed.
+    std::fs::remove_dir(&blocker).unwrap();
+    assert!(matches!(Db::open(&dir), Err(Error::SyncFailed)));
+    assert!(matches!(Db::open(&dir), Err(Error::SyncFailed)));
+    // Removing the mark (after the copy) opens it, with every commit.
+    std::fs::remove_file(dir.join("core").join(fs::SYNC_FAILED)).unwrap();
+    let db = Db::open(&dir).unwrap();
+    assert_eq!(db.toys.a.get(1), Some(1));
+    assert_eq!(db.toys.a.get(2), None);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn test_damage_found_at_apply_does_not_mark_the_database() {
+    let dir = temp_dir();
+    let db = defined(&dir);
+    let b = db.collection("b");
+    let wrong = ToyStaged::new(&db.toys.a, b).put(1, 1);
+    assert!(db.commit(&[&wrong]).is_err());
+    assert!(db.core.halted());
+    drop(db);
+    assert!(!dir.join("core").join(fs::SYNC_FAILED).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_toy_engine_ahead_of_log_refuses_open() {
     let dir = temp_dir();
     let db = defined(&dir);

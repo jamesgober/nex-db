@@ -1,0 +1,40 @@
+name: Write cost (measurement)
+
+# A one-off measurement on a branch of its own: never on main or a PR.
+on:
+  push:
+    branches: [measure/write-cost-linux]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  write-cost:
+    name: Write cost (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Disk and kernel
+        run: |
+          uname -a
+          df -T "$RUNNER_TEMP" /tmp
+      - name: Build
+        run: cargo test --release --all-features --test write_cost --no-run
+      - name: Measure, three runs
+        run: |
+          for run in 1 2 3; do
+            echo "--- run $run"
+            cargo test --release --all-features --test write_cost -- --ignored --nocapture write_cost_large_values
+          done
+      - name: Write calls by file
+        run: |
+          sudo apt-get install -y strace > /dev/null
+          bin=$(ls -t target/release/deps/write_cost-* | grep -v '\.d$' | head -1)
+          strace -f -y -qq -s 0 -e trace=write,pwrite64,writev,pwritev,pwritev2 -o "$RUNNER_TEMP/trace" \
+            "$bin" --ignored --nocapture --exact write_cost_large_values
+          awk -f .github/write-cost-trace.awk "$RUNNER_TEMP/trace"
+      - name: The other measurements
+        run: cargo test --release --all-features --test write_cost -- --ignored --nocapture --exact write_cost

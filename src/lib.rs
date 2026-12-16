@@ -202,7 +202,7 @@ pub use crate::content::{
     locale::{Locale, SpaceSpec},
     releases::{MAX_ITEMS as MAX_RELEASE_ITEMS, Release, ReleaseItem, ReleaseState, Released},
     search::{Hit, Hits, Search},
-    types::{FieldType, Rule, Type},
+    types::{FieldType, Revisions, Rule, Type},
 };
 #[cfg(feature = "split-auth")]
 #[doc(hidden)]
@@ -210,6 +210,7 @@ pub use crate::core::keys::root_keys_loaded;
 pub use crate::{
     backup::{BackupInfo, RestorePoint, restore},
     core::keys::Keys,
+    core::log::{LogCut, preview_log_cut},
     db::{
         Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database, Feature, Read,
         Transaction, open,

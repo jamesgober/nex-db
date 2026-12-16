@@ -159,6 +159,10 @@ impl Core {
         let lock = DirLock::acquire(dir)?;
         let core_dir = dir.join("core");
         fs::create_dir(&core_dir)?;
+        // A write or sync failed while it was open: not before a copy.
+        if fs::sync_failed_marked(dir)? {
+            return Err(Error::SyncFailed);
+        }
         let catalog = Catalog::open(&core_dir)?;
         let log = CommitLog::open(&core_dir.join("log"))?;
         let new_database = log.is_empty();
@@ -260,6 +264,29 @@ impl Core {
     /// True after a failed write: every later commit is refused.
     pub(crate) fn halted(&self) -> bool {
         self.order.halted()
+    }
+
+    /// The error a stopped commit returns. The commit whose own write,
+    /// sync, or apply failed gets that error, and a failure of the disk
+    /// marks the database ([`fs::mark_sync_failed`]); the commits refused
+    /// after it get [`halted_error`].
+    fn stopped(&self, stop: Stop<Error>) -> Error {
+        match stop {
+            Stop::Halted => halted_error(),
+            Stop::Failed(err) => {
+                self.mark_if_disk(&err);
+                err
+            }
+        }
+    }
+
+    /// Mark the database after `err` stopped writes, when `err` is a
+    /// failure of the disk ([`Error::Storage`]): no open takes it until it
+    /// is copied. Damage found in what was written (`Corrupt`) is not.
+    fn mark_if_disk(&self, err: &Error) {
+        if matches!(err, Error::Storage { .. } | Error::SyncFailed) {
+            fs::mark_sync_failed(&self.dir);
+        }
     }
 
     /// Register a snapshot at the visible sequence number for a transaction.
@@ -482,12 +509,21 @@ impl Core {
             }
         });
         if let Some(err) = failed {
+            // A store whose flush failed may report the next one done
+            // without the data: no later checkpoint may cut the log on
+            // its word.
+            self.order.halt();
+            self.mark_if_disk(&err);
             return Err(err);
         }
         self.since_checkpoint.store(0, Ordering::Release);
         if truncate {
             crash_point!();
-            self.truncate_held(floor)?;
+            if let Err(err) = self.truncate_held(floor) {
+                self.order.halt();
+                self.mark_if_disk(&err);
+                return Err(err);
+            }
             crash_point!();
             if floor != Seq::MAX {
                 engines.checkpointed(floor, self.is_replica())?;
@@ -657,7 +693,7 @@ impl Core {
                     .try_for_each(|(_, bytes)| self.log.append(bytes))
                     .and_then(|()| self.log.sync())
             })
-            .map_err(stopped)?;
+            .map_err(|stop| self.stopped(stop))?;
         crash_point!();
         self.order
             .complete(seq, || {
@@ -669,7 +705,7 @@ impl Core {
                 self.ship.push(seq, bytes);
                 Ok(())
             })
-            .map_err(stopped)?;
+            .map_err(|stop| self.stopped(stop))?;
         crash_point!();
         Ok(())
     }
@@ -1062,13 +1098,6 @@ impl Core {
 
 fn halted_error() -> Error {
     Error::storage("committing", "writes stopped after an earlier failed write")
-}
-
-fn stopped(stop: Stop<Error>) -> Error {
-    match stop {
-        Stop::Halted => halted_error(),
-        Stop::Failed(err) => err,
-    }
 }
 
 /// Writes stopped by [`Core::freeze`].

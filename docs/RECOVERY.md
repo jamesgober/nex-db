@@ -1,0 +1,164 @@
+# Recovering a database that does not open
+
+nex-db fails closed. When an open finds something it cannot prove is
+correct, the database stays closed and the files stay as they were. This
+document covers what to do for each such error.
+
+## The commit log stops at a damaged record (NEX-1016)
+
+```text
+NEX-1016: the commit log stops at a damaged record at byte N, with whole
+records after it; the database stays closed. ...
+```
+
+`Error::LogDamaged { at }`. The open read the commit log up to a record that
+fails its checksum, and found whole records after it.
+
+### What can cause it
+
+- **A power cut while a group of commits was being written.** Commits made
+  at the same time are written to the log together and flushed to disk once.
+  If the power fails before that flush ends, the disk can keep any part of
+  what was written: a later record whole and an earlier one torn. No commit
+  in that group was acknowledged, because a commit returns only after the
+  flush. Cutting the log at the damage loses nothing the application was
+  told was saved. A process that is killed, or that crashes, does not cause
+  this: only a power cut, or a crash of the operating system, does.
+- **Damage to the files**: a failing disk, a copy that went wrong, or a
+  change made to the files by hand. The records after the damage can then
+  be commits that were saved and acknowledged. **Cutting the log at the
+  damage drops them.**
+
+The log alone does not yet say which of the two it is, so nex-db leaves the
+choice to you. Do not delete or edit anything in the database directory
+before step 4.
+
+### Steps
+
+1. **Stop** every process that opens the database.
+2. **Copy** the whole database directory somewhere else, and keep that copy
+   unchanged until you are done. Everything below can be undone from it.
+3. **Preview the cut** with `nex_db::preview_log_cut(database, scratch)`.
+   It copies the commit log to `scratch` (a directory that does not exist
+   yet), cuts the copy at the damage, and reports:
+   - `damaged_at()`: where the damage is;
+   - `kept_records()`: how many records the cut log keeps;
+   - `last_kept()`: the last commit it keeps, as a `Position`;
+   - `cut_bytes()`: how much of the log the cut removes.
+
+   The database's own files are only read.
+4. **Compare** `last_kept()` with the last commit you know was saved: the
+   `db.position()` the application last recorded, a replica's position, or
+   the newest backup's `BackupInfo::position()`.
+   - If `last_kept()` is at or past every such position, the cut drops only
+     commits that were never acknowledged. Go on to step 5.
+   - If it is before any of them, the cut would drop saved commits. Do not
+     cut. Restore the newest backup instead (`nex_db::restore`) and keep the
+     damaged directory for inspection.
+   - If you have no position to compare with, treat the cut as dropping
+     saved commits.
+5. **Replace the log.** With the database still stopped, move
+   `<database>/core/log` aside (do not delete it), and move the cut copy
+   from `scratch` into its place as `<database>/core/log`.
+6. **Open** the database. If it opens, check the newest data the
+   application wrote, then delete the log you moved aside. If it reports
+   `Corrupt` (NEX-1007), the engines hold commits the cut log no longer
+   has: the cut dropped saved commits. Put the original log back and
+   restore from a backup as in step 4.
+
+### Cost
+
+A preview copies the whole commit log once, opens the copy twice (strict,
+then cutting), and reads it once more to count what is left. It needs free
+space for one more copy of the log.
+
+## A write or sync to disk failed (NEX-1017)
+
+```text
+NEX-1017: a write or sync to disk failed while the database was open, ...
+```
+
+`Error::SyncFailed`. Writing to disk or flushing to it failed: the commit
+log's or a store's flush at a checkpoint while the database was open, or the
+sync of a store directory just before the store opened. The database stopped taking writes at
+that moment, and left the file `core/SYNC_FAILED` so that no later open
+takes it.
+
+A flush that failed once can pass the next time without the data it was to
+make durable: Linux reports a failed write-back once and then clears it. So
+what the database reported as saved before the failure may not be on disk,
+and opening the database again as it is could write on top of a gap.
+
+### Steps
+
+1. **Stop** every process that opens the database, and find the cause (a
+   full or failing disk, a disk that went read-only, a removed volume).
+2. **Copy** the whole database directory somewhere else first, before
+   anything writes to it again, and keep that copy.
+3. Remove `core/SYNC_FAILED` and **open** the database. It replays its
+   commit log into the stores. If it then refuses with another error, follow
+   that error's section here.
+4. **Check** the newest data the application wrote, against a replica or
+   the newest backup if you have one. If anything acknowledged is missing,
+   restore from the backup (`nex_db::restore`) and keep the copy.
+
+## A store's run fails its checks: "bad magic; not an lsm-db sorted run"
+
+The open fails with `Storage` (NEX-1008), and its source says a store's run
+is not an lsm-db sorted run. lsm-db 1.12 and 1.13.0 can leave this after a
+stop and then a power cut: a compaction installed a new manifest by a
+rename, the process stopped (or the directory sync after the rename failed),
+the next open read the new manifest and wiped the runs the compaction had
+replaced, and the power cut brought the old manifest back, naming the wiped
+runs. nex-db 0.9.40 on Linux and macOS, and lsm-db 1.13.1 everywhere, do not
+leave this, but neither repairs a store already left this way.
+
+These steps assume the zeroed runs are the ones such an open wiped, and the
+leftover run is the compaction's output. A run damaged another way (a
+failing disk) can still hold data that reads; moving it out drops that data.
+So keep the original directory, and compare the recovered copy with the
+newest backup before replacing anything.
+
+The compaction's output is usually still in the store directory, and holds
+everything the wiped runs held.
+
+### Steps
+
+1. **Stop** every process that opens the database, and **copy** the whole
+   database directory. Work on the copy only.
+2. Find the store directory: the one under the database directory whose
+   `MANIFEST` names the failing run.
+3. In it, **move out** (to a directory of their own, not deleted) the
+   `run-*.sst` files that start or end with zero bytes: the wiped runs.
+4. **Rebuild** the manifest from the runs that are left:
+   `lsm_db::Lsm::rebuild_manifest(store_directory)`. If it reports another
+   run as damaged, move that one out too and run it again.
+5. **Open** the copy with nex-db and **read everything**: every entity and
+   account the application expects, and any listing it relies on.
+6. **Check for deletions coming back.** A rebuilt manifest can bring back a
+   value a compaction had dropped; look for entities or accounts that were
+   deleted and should stay gone, and delete them again if they are back.
+7. **Compare** the recovered copy with the newest backup (or a replica):
+   everything the backup holds should be in the copy, unless the
+   application deleted it since.
+8. Only then put the copy in place of the damaged directory, keeping the
+   damaged one.
+
+### The worse case
+
+A run wiped only in the middle keeps its start and end, so the open under
+the old manifest succeeds. That open then takes the compaction's output for
+a leftover file and deletes it, and reads of the wiped part fail. Nothing in
+that database holds the data any more: recover from a copy made before that
+open (do the steps above on it), or restore a backup.
+
+## Other errors that keep the database closed
+
+| Error | What to do |
+|---|---|
+| `Corrupt` (NEX-1007) | a file failed a check: restore from a backup |
+| `LogDamaged` (NEX-1016) | see above |
+| `SyncFailed` (NEX-1017) | see above |
+| `NewerFormat` (NEX-1015) | the database was written by a newer nex-db: open it with that version or a later one; the data is not damaged |
+| `Storage` (NEX-1008) | the operating system refused, or a write could not be made durable: check the disk, then open again |
+| `KeyUnavailable` (NEX-1005) | the root keys were not given or do not match: open with the right keys |

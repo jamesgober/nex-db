@@ -6,6 +6,54 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.40] - 2026-12-12
+
+A content type, or a space by default, can keep only its newest revisions.
+
+### Upgrading
+
+- Nothing changes until `Database::enable(Feature::RevisionPolicy)` is called, and nothing is removed until a policy is set. Without a policy, types and space settings are written byte for byte as 0.9.39 wrote them.
+- Enabling it is a one-way step for older versions: 0.9.29 to 0.9.39 report the database as made by a newer nex-db (`NewerFormat`, NEX-1015), 0.9.28 and older as corrupt. It is not corrupt; it needs 0.9.40 or later. Take a backup first.
+- Removed revisions cannot be brought back from the database. Set `Revisions::Keep` on a type only when its older revisions are no longer wanted.
+
+### Added
+
+- `Revisions`: `All` (the default) or `Keep(n)`. `Type::revisions(policy)` sets a type's; `ContentTx::set_default_revisions` and `Content::set_default_revisions` set the space's default for types that set none, and `SpaceSpec::default_revisions` reads it. A redefinition of a type that sets no policy keeps the one it had, and `set_space` keeps the space's default.
+- `Feature::RevisionPolicy`, needed to set a policy.
+- `Error::LogDamaged { at }` (NEX-1016): the commit log stops at a damaged record with whole records after it. A power cut while a group of commits is being written can leave this, with nothing acknowledged past the damage; damage to the files can leave the same with saved commits past it. Until 0.9.39 both were reported as `Corrupt` (NEX-1007).
+- `preview_log_cut(database, scratch)` and `LogCut`: copy the commit log, cut the copy at its first damaged record, and report what the cut drops (`damaged_at`, `kept_records`, `last_kept`, `cut_bytes`). The database's own files are only read.
+- `docs/RECOVERY.md`: the steps for a database that does not open, and for `LogDamaged` how to decide between cutting the log and restoring a backup.
+- `Error::SyncFailed` (NEX-1017): a write or sync to disk failed while the database was open. Writes stop at once, and the file `core/SYNC_FAILED` keeps every later open out until it is removed, after the directory is copied. A flush that failed once can pass the next time without its data (Linux reports a failed write-back once), so a database that saw one is not trusted again before a copy.
+- Under `Keep(n)` the commit that records a revision, or that stops publishing one (an unpublish, or a publish of another revision), removes the entity's revisions past the newest `n`, except any a locale publishes. A revision the same commit records and would remove at once is never written. A read started before the removal still reads the removed revisions; replicas and restores remove the same ones.
+- Benchmarks `content/save_revision` and `content/save_revision_keep`: a draft save and a recorded revision in one commit took 2.34 ms, and under `Keep(2)`, removing one revision per commit, 2.44 ms (Windows, release build; the commit's flush to disk is most of both). Listing the revision keys on every commit instead had measured 2.57 ms.
+
+### Changed
+
+- Requires wal-db 1.8. nex-db opens its commit log segmented and strict, and 1.8.0 fixes a strict open refusing a segmented log after a power cut during an append that spans two segments, and on Windows a moved log head that was not durable when the call returned. Under `--cfg outage` the crash tests now put the log's files on the simulated disk too.
+
+### Fixed
+
+- A store could lose data flushed long before, after a stop and then a power cut, on Linux file systems (ext4 and XFS) too. If the process stopped, or a directory sync failed, after lsm-db installed a new manifest by a rename and before it synced the directory, the next open read the new manifest and wiped the runs only the old one named; a power cut before the rename reached the disk then brought back the old manifest naming the wiped runs, and the store refused to open. nex-db now syncs each store directory just before lsm-db opens it, on every path that opens a store (database open, realms and spaces opened later, the split auth process, restore), so the rename is durable before anything is wiped. A failed sync refuses the open with `SyncFailed`. Linux and macOS: the standard library cannot sync a directory on Windows. Cost: one directory sync per store open, nothing on the write path. It stays after lsm-db 1.13.1, which fixes the order of steps itself.
+- A failed checkpoint (a store's flush to disk) now stops writes, as a failed commit log write already did, and marks the database (`SyncFailed`). Before, it returned its error and a later checkpoint could take the store's word for data the failed flush had lost, then cut the commit log that still held it.
+
+### Known issues
+
+- Windows only: a power cut can lose data that a checkpoint already covered. A store's flush can return before its new manifest is durable, and the checkpoint then drops the commit log records the flush covered. Linux is not affected. The fix is planned for lsm-db.
+- A power cut during a new database's first commit can leave a log a strict open refuses. No acknowledged commit is lost, but that database does not open; it holds nothing yet and can be created again. The fix is planned for wal-db 1.8.1.
+- A store an earlier version left with its old manifest naming wiped runs (the case fixed above) still refuses to open ("bad magic; not an lsm-db sorted run"), and on Windows the case can still happen until lsm-db 1.13.1, which the next release requires. The data is usually still in the store, in the output of the compaction that replaced those runs: `docs/RECOVERY.md` gives the steps to bring it back.
+- A power cut while a group of commits is being written can leave a torn record with a whole one after it, on every platform. The open refuses with `LogDamaged`; no acknowledged commit is lost, and `docs/RECOVERY.md` gives the steps to open it again. Telling this case apart from damage at open, so that it opens on its own, needs a change to the log record format and comes with the next one.
+
+### Tests
+
+- With no policy set, types and space settings encode to the bytes 0.9.39 wrote (golden tests); 0.9.39 itself refuses a database with the feature on as made by a newer nex-db.
+- Power cuts on the simulated disk (`--cfg outage`) during groups of commits written before one flush, as the commit pipeline writes them: every state opens with every acknowledged commit, or refuses with `LogDamaged` and a cut at the damage keeps every acknowledged commit. Of 117 states, 29 refused.
+- Power cuts on the simulated disk around a store's manifest change, with lsm-db's steps (a rename with no directory sync after it, then an open that wipes the runs the manifest does not name): with the directory synced before the open, no state loses a flushed run; without it, one does (checked, so the test cannot pass by missing the case).
+- `tests/recovery.rs`: a content store left with an old manifest naming wiped runs (built with the files such a power cut leaves) refuses to open, and the recovery steps bring back every entity from the compaction's output, with a deleted one still deleted.
+- A failed store flush at a checkpoint stops writes and marks the database; the next opens refuse with `SyncFailed` until the mark is removed, and then every acknowledged commit is there. Damage found at apply stops writes without the mark.
+- CI fails if lsm-db's `durability` feature is ever on in nex-db's build, under the default, all, or TOTP-only feature sets. nex-db does not use it, and lsm-db before 1.13.1 can lose acknowledged writes with it and `secure_delete` both on.
+- `tests/recovery.rs`: damage in the middle of the log is `LogDamaged`; the preview reports the cut without changing the log and refuses an existing scratch directory; with the cut log in place, an open that would lose saved commits reports `Corrupt`.
+- `tests/revision_policy.rs`: the feature gate and `Keep(0)` refused; `Keep(2)` across saves, a publish that moves the protection, a revert to a removed revision refused, and a reopen; an unpublish and a publish of a recorded revision removing what they stop publishing; a narrowed policy and a 300-revision history; several revisions in one commit; a type's policy over the space's default, `set_space` and a redefinition keeping policies; a snapshot reading a removed revision as the published body and as a marked draft; a replica and a restore; a delete after removals.
+
 ## [0.9.39] - 2026-12-12
 
 A publish can write a draft's fields once instead of twice.
@@ -945,7 +993,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.39...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.40...HEAD
+[0.9.40]: https://github.com/jamesgober/nex-db/compare/v0.9.39...v0.9.40
 [0.9.39]: https://github.com/jamesgober/nex-db/compare/v0.9.38...v0.9.39
 [0.9.38]: https://github.com/jamesgober/nex-db/compare/v0.9.37...v0.9.38
 [0.9.37]: https://github.com/jamesgober/nex-db/compare/v0.9.36...v0.9.37

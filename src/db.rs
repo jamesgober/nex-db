@@ -1263,7 +1263,8 @@ impl Database {
     pub fn health(&self) -> Health {
         if self.inner.core.halted() || self.inner.engines.failed().is_some() {
             Health::ReadOnly {
-                reason: "a write could not be made durable; restart to recover",
+                reason: "a write could not be made durable; copy the database directory before \
+                         restarting (docs/RECOVERY.md)",
             }
         } else {
             Health::Ready
@@ -2223,6 +2224,17 @@ impl Database {
     ///   catalog with a bit they do not know: 0.9.29 to 0.9.38 report the
     ///   database as made by a newer nex-db, 0.9.28 and older as corrupt.
     ///   It is not corrupt; it needs 0.9.39 or later.
+    /// - [`Feature::RevisionPolicy`] lets a content type
+    ///   ([`Type::revisions`](crate::Type::revisions)) or a space
+    ///   ([`ContentTx::set_default_revisions`](crate::ContentTx::set_default_revisions))
+    ///   keep only its newest revisions ([`Revisions::Keep`](crate::Revisions::Keep)):
+    ///   the commit that records a revision removes the older ones, except
+    ///   any a locale publishes. Enabling it changes nothing until a policy
+    ///   is set; from then on types, space settings and commits are written
+    ///   in formats versions before 0.9.40 cannot read, and the catalog
+    ///   carries a bit they do not know: 0.9.29 to 0.9.39 report the
+    ///   database as made by a newer nex-db, 0.9.28 and older as corrupt.
+    ///   It is not corrupt; it needs 0.9.40 or later.
     ///
     /// A database where no feature was enabled opens in any version.
     ///
@@ -2264,6 +2276,16 @@ impl Database {
             Feature::DraftReferences => Err(Error::invalid(
                 "feature",
                 "draft references need the content feature of nex-db",
+            )),
+            #[cfg(feature = "content")]
+            Feature::RevisionPolicy => self.inner.core.enable_features(
+                &self.inner.engines,
+                crate::core::catalog::FEATURE_REVISION_POLICY,
+            ),
+            #[cfg(not(feature = "content"))]
+            Feature::RevisionPolicy => Err(Error::invalid(
+                "feature",
+                "revision policies need the content feature of nex-db",
             )),
         }
     }
@@ -2634,14 +2656,18 @@ pub enum Feature {
     /// Draft references (0.9.39): a content draft unchanged since its
     /// publish is stored as a mark naming its published revision.
     DraftReferences,
+    /// Revision policies (0.9.40): a content type or space can keep only
+    /// its newest revisions.
+    RevisionPolicy,
 }
 
 impl Feature {
-    const ALL: [Feature; 4] = [
+    const ALL: [Feature; 5] = [
         Feature::CommitKeys,
         Feature::Releases,
         Feature::SealedAudit,
         Feature::DraftReferences,
+        Feature::RevisionPolicy,
     ];
 
     fn bit(self) -> u64 {
@@ -2650,6 +2676,7 @@ impl Feature {
             Feature::Releases => crate::core::catalog::FEATURE_RELEASES,
             Feature::SealedAudit => crate::core::catalog::FEATURE_SEALED_AUDIT,
             Feature::DraftReferences => crate::core::catalog::FEATURE_DRAFT_REFERENCES,
+            Feature::RevisionPolicy => crate::core::catalog::FEATURE_REVISION_POLICY,
         }
     }
 }
@@ -2807,6 +2834,9 @@ impl<'db> Transaction<'db> {
                         .draft_marks(
                             cfg!(nex_draft_marks)
                                 || features & crate::core::catalog::FEATURE_DRAFT_REFERENCES != 0,
+                        )
+                        .revision_policy(
+                            features & crate::core::catalog::FEATURE_REVISION_POLICY != 0,
                         ),
                 );
                 self.content.len() - 1

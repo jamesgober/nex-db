@@ -22,6 +22,14 @@ use crate::{
 /// Format of the stored types: 2 adds the taxonomy of each terms field, 3
 /// the searchable fields and their weights.
 const TYPES_FORMAT: u8 = 3;
+/// As [`TYPES_FORMAT`], with each type's revision policy (0.9.40): written
+/// only when a type has one, which needs
+/// [`Feature::RevisionPolicy`](crate::Feature::RevisionPolicy).
+const TYPES_FORMAT_REVISIONS: u8 = 4;
+/// Revision policy codes, in the stored types and space settings.
+const POLICY_NONE: u8 = 0;
+const POLICY_ALL: u8 = 1;
+const POLICY_KEEP: u8 = 2;
 /// The formats before, read only.
 const TYPES_FORMAT_1: u8 = 1;
 const TYPES_FORMAT_2: u8 = 2;
@@ -152,6 +160,9 @@ impl FieldType {
 pub struct Type {
     pub(crate) name: String,
     pub(crate) singleton: bool,
+    /// How many revisions its entities keep; the space's default when
+    /// `None`.
+    pub(crate) revisions: Option<Revisions>,
     pub(crate) fields: Vec<(String, FieldType, u8)>,
     /// Each terms field and the taxonomy (a type) its terms are of.
     pub(crate) taxonomies: Vec<(String, String)>,
@@ -165,6 +176,7 @@ impl Type {
         Type {
             name: name.into(),
             singleton: false,
+            revisions: None,
             fields: Vec::new(),
             taxonomies: Vec::new(),
             search: Vec::new(),
@@ -234,6 +246,14 @@ impl Type {
     /// navigation.
     pub fn singleton(mut self) -> Type {
         self.singleton = true;
+        self
+    }
+
+    /// How many revisions its entities keep, in place of the space's
+    /// default ([`Revisions`], 0.9.40). Defining a type with a policy needs
+    /// [`Feature::RevisionPolicy`](crate::Feature::RevisionPolicy).
+    pub fn revisions(mut self, policy: Revisions) -> Type {
+        self.revisions = Some(policy);
         self
     }
 
@@ -310,7 +330,7 @@ impl Types {
     }
 
     /// The types with `next` defined: added, or an existing type extended.
-    pub(crate) fn with(&self, next: Type) -> Result<Types> {
+    pub(crate) fn with(&self, mut next: Type) -> Result<Types> {
         if next.fields.len() > MAX_TYPE_FIELDS {
             return Err(Error::invalid("type", "at most 256 fields"));
         }
@@ -336,6 +356,11 @@ impl Types {
             }
         }
         if let Some(old) = self.get(&next.name) {
+            // A redefinition that sets no revision policy keeps the one
+            // the type had.
+            if next.revisions.is_none() {
+                next.revisions = old.revisions;
+            }
             // A reference rule may change; a unique flag stays.
             for (name, kind, flags) in &old.fields {
                 let unique = flags & FLAG_UNIQUE;
@@ -454,10 +479,26 @@ impl Types {
         keys
     }
 
+    /// The revision policy of entities of `kind`: its type's, else none
+    /// (the space's default applies).
+    pub(crate) fn revisions(&self, kind: &str) -> Option<Revisions> {
+        self.get(kind).and_then(|ty| ty.revisions)
+    }
+
+    /// True when a type has a revision policy.
+    pub(crate) fn has_policies(&self) -> bool {
+        self.types.iter().any(|ty| ty.revisions.is_some())
+    }
+
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut w = Writer::new(&mut out);
-        w.u8(TYPES_FORMAT);
+        let policies = self.has_policies();
+        w.u8(if policies {
+            TYPES_FORMAT_REVISIONS
+        } else {
+            TYPES_FORMAT
+        });
         w.u16(self.types.len() as u16);
         for ty in &self.types {
             w.str16(&ty.name)?;
@@ -478,6 +519,9 @@ impl Types {
                 w.str16(name)?;
                 w.u8(*weight);
             }
+            if policies {
+                write_policy(&mut w, ty.revisions);
+            }
         }
         Ok(out)
     }
@@ -485,7 +529,10 @@ impl Types {
     pub(crate) fn decode(bytes: &[u8], at: u64) -> Result<Types> {
         let mut r = Reader::new(bytes, "the content types", at);
         let format = r.u8()?;
-        if !matches!(format, TYPES_FORMAT | TYPES_FORMAT_1 | TYPES_FORMAT_2) {
+        if !matches!(
+            format,
+            TYPES_FORMAT | TYPES_FORMAT_REVISIONS | TYPES_FORMAT_1 | TYPES_FORMAT_2
+        ) {
             return Err(Error::corrupt("the content types format", at));
         }
         let mut types = Vec::new();
@@ -513,7 +560,7 @@ impl Types {
                 }
             }
             let mut search = Vec::new();
-            if format == TYPES_FORMAT {
+            if matches!(format, TYPES_FORMAT | TYPES_FORMAT_REVISIONS) {
                 for _ in 0..r.u16()? {
                     let field = r.str16()?.to_owned();
                     let weight = r.u8()?;
@@ -523,9 +570,15 @@ impl Types {
                     search.push((field, weight));
                 }
             }
+            let revisions = if format == TYPES_FORMAT_REVISIONS {
+                read_policy(&mut r, at)?
+            } else {
+                None
+            };
             types.push(Type {
                 name,
                 singleton,
+                revisions,
                 fields,
                 taxonomies,
                 search,
@@ -533,6 +586,59 @@ impl Types {
         }
         r.finish()?;
         Ok(Types { types })
+    }
+}
+
+/// How many revisions an entity keeps (0.9.40): set on a [`Type`]
+/// ([`Type::revisions`]) or as a space's default
+/// ([`ContentTx::set_default_revisions`](crate::ContentTx::set_default_revisions)).
+/// Needs [`Feature::RevisionPolicy`](crate::Feature::RevisionPolicy).
+///
+/// A revision a locale publishes is never removed, whatever the policy.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Revisions {
+    /// Every revision, for good (the default).
+    #[default]
+    All,
+    /// The newest `n` (1 or more), and any older one a locale publishes.
+    /// Older ones are removed in the commit that records a new revision.
+    Keep(u32),
+}
+
+impl Revisions {
+    /// Refuse `Keep(0)`.
+    pub(crate) fn check(self) -> Result<Self> {
+        match self {
+            Revisions::Keep(0) => Err(Error::invalid(
+                "revisions",
+                "keep at least one (Revisions::Keep(1) or more)",
+            )),
+            policy => Ok(policy),
+        }
+    }
+}
+
+pub(crate) fn write_policy(w: &mut Writer<'_>, policy: Option<Revisions>) {
+    match policy {
+        None => w.u8(POLICY_NONE),
+        Some(Revisions::All) => w.u8(POLICY_ALL),
+        Some(Revisions::Keep(n)) => {
+            w.u8(POLICY_KEEP);
+            w.u32(n);
+        }
+    }
+}
+
+pub(crate) fn read_policy(r: &mut Reader<'_>, at: u64) -> Result<Option<Revisions>> {
+    match r.u8()? {
+        POLICY_NONE => Ok(None),
+        POLICY_ALL => Ok(Some(Revisions::All)),
+        POLICY_KEEP => match r.u32()? {
+            0 => Err(Error::corrupt("a revision policy", at)),
+            n => Ok(Some(Revisions::Keep(n))),
+        },
+        _ => Err(Error::corrupt("a revision policy", at)),
     }
 }
 
@@ -637,6 +743,50 @@ impl TypeIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_revision_policies_round_trip_and_are_written_only_when_set() {
+        let plain = Types::default()
+            .with(Type::new("post").field("title", FieldType::Text))
+            .unwrap();
+        let bytes = plain.encode().unwrap();
+        // As 0.9.39 wrote them: format 3, one type, name, not a singleton,
+        // one field (text, no flags), no taxonomies, no search fields.
+        // Lengths are little-endian.
+        let mut want = vec![TYPES_FORMAT, 1, 0, 4, 0];
+        want.extend_from_slice(b"post");
+        want.extend_from_slice(&[0, 1, 0, 5, 0]);
+        want.extend_from_slice(b"title");
+        want.extend_from_slice(&[FieldType::Text.code(), 0, 0, 0, 0, 0]);
+        assert_eq!(bytes, want);
+
+        let types = plain
+            .with(Type::new("page").revisions(Revisions::Keep(3)))
+            .unwrap()
+            .with(Type::new("note").revisions(Revisions::All))
+            .unwrap();
+        let bytes = types.encode().unwrap();
+        assert_eq!(bytes[0], TYPES_FORMAT_REVISIONS);
+        let back = Types::decode(&bytes, 0).unwrap();
+        assert_eq!(back, types);
+        assert_eq!(back.revisions("post"), None);
+        assert_eq!(back.revisions("page"), Some(Revisions::Keep(3)));
+        assert_eq!(back.revisions("note"), Some(Revisions::All));
+        // A redefinition with no policy keeps the type's.
+        let again = back.with(Type::new("page")).unwrap();
+        assert_eq!(again.revisions("page"), Some(Revisions::Keep(3)));
+        // `Keep(0)` and unknown codes are refused when read.
+        let mut zero = Vec::new();
+        let mut w = Writer::new(&mut zero);
+        write_policy(&mut w, Some(Revisions::Keep(0)));
+        assert!(read_policy(&mut Reader::new(&zero, "test", 0), 0).is_err());
+        assert!(read_policy(&mut Reader::new(&[3], "test", 0), 0).is_err());
+        assert!(Revisions::Keep(0).check().is_err());
+        assert_eq!(Revisions::Keep(1).check().unwrap(), Revisions::Keep(1));
+        for cut in 1..bytes.len() {
+            assert!(Types::decode(&bytes[..cut], 0).is_err());
+        }
+    }
 
     #[test]
     fn test_types_round_trip_and_only_grow() {

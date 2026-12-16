@@ -1189,6 +1189,11 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
             put_text(w, what);
             w.u16(*format);
         }
+        Error::LogDamaged { at } => {
+            w.u8(16);
+            w.u64(*at);
+        }
+        Error::SyncFailed => w.u8(17),
     }
 }
 
@@ -1244,6 +1249,8 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
             what: text(r)?,
             format: r.u16()?,
         },
+        16 => Error::LogDamaged { at: r.u64()? },
+        17 => Error::SyncFailed,
         _ => return Err(Error::corrupt(REPLY, 0)),
     };
     r.finish()?;
@@ -1348,6 +1355,11 @@ mod tests {
                 format: 4
             }
         ));
+        assert!(matches!(
+            round(&Error::LogDamaged { at: 77 }),
+            Error::LogDamaged { at: 77 }
+        ));
+        assert!(matches!(round(&Error::SyncFailed), Error::SyncFailed));
     }
 
     #[test]

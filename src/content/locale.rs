@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use super::types::{Revisions, read_policy, write_policy};
 use crate::{
     core::codec::{Reader, Writer},
     error::{Error, Result},
@@ -15,6 +16,10 @@ const MAX_CHAIN: usize = 8;
 const MAX_CHAINS: usize = 64;
 /// Format of stored space settings.
 const SPACE_FORMAT: u8 = 1;
+/// As [`SPACE_FORMAT`], with the space's default revision policy (0.9.40):
+/// written only when it has one, which needs
+/// [`Feature::RevisionPolicy`](crate::Feature::RevisionPolicy).
+const SPACE_FORMAT_REVISIONS: u8 = 2;
 
 /// A locale such as `en`, `fr`, or `fr-CA`: a small `Copy` tag.
 ///
@@ -129,6 +134,9 @@ impl fmt::Debug for Locale {
 pub struct SpaceSpec {
     pub(crate) default_locale: Locale,
     pub(crate) chains: Vec<(Locale, Vec<Locale>)>,
+    /// The revision policy of entities whose type has none; set only by
+    /// `ContentTx::set_default_revisions`.
+    pub(crate) revisions: Option<Revisions>,
 }
 
 impl Default for SpaceSpec {
@@ -143,6 +151,7 @@ impl SpaceSpec {
         SpaceSpec {
             default_locale,
             chains: Vec::new(),
+            revisions: None,
         }
     }
 
@@ -181,10 +190,23 @@ impl SpaceSpec {
         std::iter::once(locale).chain(chain.iter().copied())
     }
 
+    /// The revision policy of entities whose type sets none (0.9.40):
+    /// [`Revisions::All`] unless
+    /// [`ContentTx::set_default_revisions`](crate::ContentTx::set_default_revisions)
+    /// set another.
+    #[must_use]
+    pub fn default_revisions(&self) -> Revisions {
+        self.revisions.unwrap_or_default()
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut w = Writer::new(&mut out);
-        w.u8(SPACE_FORMAT);
+        w.u8(if self.revisions.is_some() {
+            SPACE_FORMAT_REVISIONS
+        } else {
+            SPACE_FORMAT
+        });
         self.default_locale.write(&mut w);
         w.u8(self.chains.len() as u8);
         for (locale, chain) in &self.chains {
@@ -194,12 +216,16 @@ impl SpaceSpec {
                 l.write(&mut w);
             }
         }
+        if self.revisions.is_some() {
+            write_policy(&mut w, self.revisions);
+        }
         out
     }
 
     pub(crate) fn decode(bytes: &[u8], at: u64) -> Result<SpaceSpec> {
         let mut r = Reader::new(bytes, "the space settings", at);
-        if r.u8()? != SPACE_FORMAT {
+        let format = r.u8()?;
+        if !matches!(format, SPACE_FORMAT | SPACE_FORMAT_REVISIONS) {
             return Err(Error::corrupt("the space settings format", at));
         }
         let default_locale = Locale::read(&mut r, at)?;
@@ -211,10 +237,19 @@ impl SpaceSpec {
                 .collect::<Result<Vec<_>>>()?;
             chains.push((locale, chain));
         }
+        let revisions = if format == SPACE_FORMAT_REVISIONS {
+            match read_policy(&mut r, at)? {
+                None => return Err(Error::corrupt("the space's revision policy", at)),
+                policy => policy,
+            }
+        } else {
+            None
+        };
         r.finish()?;
         Ok(SpaceSpec {
             default_locale,
             chains,
+            revisions,
         })
     }
 }
@@ -222,6 +257,33 @@ impl SpaceSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_space_default_policy_round_trips_and_is_written_only_when_set() {
+        let plain = SpaceSpec::new(Locale::EN);
+        let bytes = plain.encode();
+        // As 0.9.39 wrote them: format 1, the locale, no chains.
+        let mut want = vec![SPACE_FORMAT];
+        Locale::EN.write(&mut Writer::new(&mut want));
+        want.push(0);
+        assert_eq!(bytes, want);
+        assert_eq!(plain.default_revisions(), Revisions::All);
+
+        let mut kept = plain.clone();
+        kept.revisions = Some(Revisions::Keep(5));
+        let bytes = kept.encode();
+        assert_eq!(bytes[0], SPACE_FORMAT_REVISIONS);
+        let back = SpaceSpec::decode(&bytes, 0).unwrap();
+        assert_eq!(back, kept);
+        assert_eq!(back.default_revisions(), Revisions::Keep(5));
+        for cut in 1..bytes.len() {
+            assert!(SpaceSpec::decode(&bytes[..cut], 0).is_err());
+        }
+        // Format 2 always holds a policy.
+        let mut none = bytes[..bytes.len() - 5].to_vec();
+        none.push(0);
+        assert!(SpaceSpec::decode(&none, 0).is_err());
+    }
 
     #[test]
     fn test_locale_normalizes_and_refuses_junk() {

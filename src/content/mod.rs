@@ -44,7 +44,6 @@ use std::{
     time::SystemTime,
 };
 
-use lsm_db::Lsm;
 use store::{Batch, DUE_KEYED, DUE_SEALED, META_KEYED, Store};
 
 use self::{
@@ -59,7 +58,7 @@ use self::{
     route_cache::RouteCache,
     schedule::{Schedules, Wake},
     search::{Hits, Search, SearchIndex},
-    types::{Rule, Type, TypeIndex, Types},
+    types::{Revisions, Rule, Type, TypeIndex, Types},
 };
 use crate::{
     Database,
@@ -126,6 +125,8 @@ const OP_DELETE_RELEASE: u8 = 13;
 const OP_PUT_RELEASE_ITEM: u8 = 14;
 /// Remove one item of a release (0.9.30).
 const OP_DELETE_RELEASE_ITEM: u8 = 15;
+/// Remove one revision of an entity, outside its revision policy (0.9.40).
+const OP_DELETE_REVISION: u8 = 16;
 
 /// Most entities one delete removes, counting those it cascades to.
 const MAX_CASCADE: usize = 1000;
@@ -560,9 +561,7 @@ impl ContentEngine {
         store: lsm_db::LsmConfig,
         shares: crate::budget::Shares,
     ) -> Result<Self> {
-        let store = Store::open(Lsm::open_with(dir, store)?, collection, keys)?;
-        // lsm-db syncs what is inside the store; its name is ours to sync.
-        crate::core::fs::sync_parent(dir)?;
+        let store = Store::open(crate::core::fs::open_store(dir, store)?, collection, keys)?;
         // A store under keyed digests needs the index key.
         if store.index().is_none() && applied_is_keyed(&store)? {
             return Err(Error::KeyUnavailable);
@@ -1815,6 +1814,7 @@ enum Op<'a> {
     DeleteRelease(ReleaseId),
     PutReleaseItem(ReleaseId, EntityId, &'a [u8]),
     DeleteReleaseItem(ReleaseId, EntityId),
+    DeleteRevision(EntityId, u32),
 }
 
 fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
@@ -1854,6 +1854,9 @@ fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
                 ReleaseId::from_bytes(r.fixed()?),
                 EntityId::from_bytes(r.fixed()?),
             ),
+            (FORMAT, OP_DELETE_REVISION) => {
+                Op::DeleteRevision(EntityId::from_bytes(r.fixed()?), r.u32()?)
+            }
             _ => return Err(Error::corrupt("a content operation", seq)),
         };
         ops.push(op);
@@ -2087,6 +2090,14 @@ impl Engine for ContentEngine {
                         entity: *rid,
                         revision: 0,
                     });
+                }
+                Op::DeleteRevision(rid, n) => {
+                    // A snapshot from before this commit still reads it,
+                    // from the kept versions.
+                    let key = revision_key(self.collection, *rid, *n);
+                    let old = self.store.get(&key)?;
+                    self.versions.record(&key, seq, None, || Ok(old))?;
+                    batch.delete(key);
                 }
                 Op::PutLink(target, source) => {
                     batch.put(link_key(self.collection, *target, *source), []);
@@ -2401,6 +2412,17 @@ pub(crate) struct ContentStaged<'e> {
     /// True when the database has draft references enabled: heads are
     /// written with draft marks (`Feature::DraftReferences`).
     draft_marks: bool,
+    /// True when the database has revision policies enabled
+    /// (`Feature::RevisionPolicy`).
+    revision_policy: bool,
+    /// Entities this work recorded a revision of.
+    recorded: HashSet<EntityId>,
+    /// Stored revisions this work removes, by entity: those outside the
+    /// entity's policy as its head was last put.
+    pruned: HashMap<EntityId, Vec<u32>>,
+    /// The newest revision and the published revisions of each stored head
+    /// this work rewrites, as the store held them.
+    before: HashMap<EntityId, (u32, Vec<u32>)>,
     writes: Vec<Vec<u8>>,
     /// Checked at commit as well as the writes: a serializable commit.
     serializable: bool,
@@ -2424,6 +2446,10 @@ impl<'e> ContentStaged<'e> {
             release_items: std::collections::BTreeMap::new(),
             releases: false,
             draft_marks: false,
+            revision_policy: false,
+            recorded: HashSet::new(),
+            pruned: HashMap::new(),
+            before: HashMap::new(),
             writes: Vec::new(),
             serializable: false,
             reads: std::sync::Mutex::new(Vec::new()),
@@ -2446,6 +2472,13 @@ impl<'e> ContentStaged<'e> {
     /// enabled.
     pub(crate) fn draft_marks(mut self, on: bool) -> Self {
         self.draft_marks = on;
+        self
+    }
+
+    /// Let this work set revision policies and remove revisions: the
+    /// database has them enabled.
+    pub(crate) fn revision_policy(mut self, on: bool) -> Self {
+        self.revision_policy = on;
         self
     }
 
@@ -2619,6 +2652,15 @@ impl ContentStaged<'_> {
                 }
             }
         }
+        let mut pruned: Vec<_> = self.pruned.iter().collect();
+        pruned.sort_unstable_by_key(|(rid, _)| **rid);
+        for (rid, numbers) in pruned {
+            for n in numbers {
+                w.u8(OP_DELETE_REVISION);
+                w.bytes(rid.as_bytes());
+                w.u32(*n);
+            }
+        }
         Ok(())
     }
 }
@@ -2719,6 +2761,19 @@ impl ContentTx<'_, '_> {
         self.check_terms(&types, &head, &old)?;
         self.check_original(&head, &old)?;
         self.link(head.rid, &old, &refs)?;
+        // A commit that records a revision, or that takes a revision out of
+        // what is published, applies the policy.
+        let unprotects = self.staged.before.get(&head.rid).is_some_and(|(_, was)| {
+            was.iter().any(|n| {
+                !head
+                    .variants
+                    .iter()
+                    .any(|v| v.published.as_ref().is_some_and(|p| p.revision == *n))
+            })
+        });
+        if unprotects || self.staged.recorded.contains(&head.rid) {
+            self.prune(&types, &head)?;
+        }
         let key = entity_key(self.staged.engine.collection, head.rid);
         match self.staged.heads.iter_mut().find(|h| h.rid == head.rid) {
             Some(slot) => *slot = head,
@@ -2799,6 +2854,16 @@ impl ContentTx<'_, '_> {
         };
         // References and a record from 0.1 to 0.3, which holds its draft.
         let stored = Head::decode(&bytes, 0, DraftFields::Skip)?;
+        let _ = self.staged.before.entry(rid).or_insert_with(|| {
+            (
+                stored.last_revision,
+                stored
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.published.as_ref().map(|p| p.revision))
+                    .collect(),
+            )
+        });
         if Head::is_legacy(&bytes) {
             let base = stored.base();
             if let Some(published) = &base.published {
@@ -2895,16 +2960,158 @@ impl ContentTx<'_, '_> {
         Ok(())
     }
 
+    /// The revision policy of entities of `kind`, as this work sees it:
+    /// their type's, else the space's default.
+    fn policy(&self, types: &Types, kind: &str) -> Revisions {
+        types
+            .revisions(kind)
+            .or_else(|| self.space_settings().revisions)
+            .unwrap_or_default()
+    }
+
+    /// The space's settings as this work left them.
+    fn space_settings(&self) -> SpaceSpec {
+        for op in self.staged.ops.iter().rev() {
+            if let StagedOp::Space(bytes) = op {
+                // This work encoded them: they decode.
+                if let Ok(spec) = SpaceSpec::decode(bytes, 0) {
+                    return spec;
+                }
+            }
+        }
+        self.staged.engine.space()
+    }
+
+    /// Note the revisions of `head` outside its revision policy: all but
+    /// the newest `n` of [`Revisions::Keep`], except any a locale
+    /// publishes. Those this work recorded are not written; the commit
+    /// removes the stored ones. Called each time a head is put that
+    /// recorded a revision or stopped publishing one, so the last call
+    /// (the head as the commit writes it) decides.
+    fn prune(&mut self, types: &Types, head: &Head) -> Result<()> {
+        let rid = head.rid;
+        let keep = match self.policy(types, &head.kind) {
+            Revisions::Keep(n) => n,
+            Revisions::All => u32::MAX,
+        };
+        let cutoff = head.last_revision.saturating_sub(keep);
+        if cutoff == 0 {
+            let _ = self.staged.pruned.remove(&rid);
+            return Ok(());
+        }
+        let published: Vec<u32> = head
+            .variants
+            .iter()
+            .filter_map(|v| v.published.as_ref().map(|p| p.revision))
+            .collect();
+        let out = |n: u32| n <= cutoff && !published.contains(&n);
+        self.staged
+            .ops
+            .retain(|op| !matches!(op, StagedOp::Revision(r, n, _) if *r == rid && out(*n)));
+        self.staged
+            .revisions
+            .retain(|(r, n), _| *r != rid || !out(*n));
+        let engine = self.staged.engine;
+        let collection = engine.collection;
+        let (last, was_published) = self.staged.before.get(&rid).cloned().unwrap_or_default();
+        // Every commit that records a revision, or stops publishing one,
+        // under the policy removes what falls outside it, so the stored
+        // revisions at or below the cutoff the stored head had are those
+        // it published. Only the numbers past that cutoff and those it
+        // published can be left; each is checked by key. A revision still
+        // there at that cutoff, and not published, means the history was
+        // never pruned under this policy (it was set or narrowed since):
+        // then every stored revision up to the cutoff is listed, once. The
+        // listing passes the delete marks of revisions removed before, so
+        // it is kept off the common path.
+        let before = last.saturating_sub(keep);
+        let swept = before == 0
+            || was_published.contains(&before)
+            || !engine
+                .store
+                .contains(&revision_key(collection, rid, before))?;
+        let mut gone = Vec::new();
+        if swept {
+            let mut numbers: Vec<u32> = (before + 1..=cutoff).collect();
+            numbers.extend(was_published.iter().copied().filter(|n| *n <= before));
+            for n in numbers {
+                if out(n) && engine.store.contains(&revision_key(collection, rid, n))? {
+                    gone.push(n);
+                }
+            }
+        } else {
+            let start = revision_prefix(collection, rid);
+            let keys = engine.store.keys_in(
+                revision_key(collection, rid, 0)..=revision_key(collection, rid, cutoff),
+            )?;
+            for key in keys {
+                let n = key
+                    .get(start.len()..)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .map(u32::from_be_bytes)
+                    .ok_or_else(|| Error::corrupt("a revision key", 0))?;
+                if out(n) {
+                    gone.push(n);
+                }
+            }
+        }
+        gone.sort_unstable();
+        gone.dedup();
+        if gone.is_empty() {
+            let _ = self.staged.pruned.remove(&rid);
+        } else {
+            let _ = self.staged.pruned.insert(rid, gone);
+        }
+        Ok(())
+    }
+
+    /// Keep `policy`'s revisions of entities whose type sets no policy of
+    /// its own (0.9.40). With [`Revisions::Keep`], the next commit that
+    /// records a revision of such an entity removes the revisions past
+    /// the newest `n`, except any a locale publishes. Kept by
+    /// [`set_space`](Self::set_space).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for `Revisions::Keep(0)`, or when the database
+    /// does not have [`Feature::RevisionPolicy`](crate::Feature::RevisionPolicy)
+    /// enabled.
+    pub fn set_default_revisions(&mut self, policy: Revisions) -> Result<()> {
+        if !self.staged.revision_policy {
+            return Err(Error::invalid(
+                "revisions",
+                "needs Feature::RevisionPolicy (Database::enable)",
+            ));
+        }
+        let mut spec = self.space_settings();
+        spec.revisions = Some(policy.check()?);
+        self.put_space(spec);
+        Ok(())
+    }
+
     /// Define `ty` in the space, or extend it: a redefinition keeps every
-    /// field, kind, and flag it had.
+    /// field, kind, and flag it had, and the revision policy it had unless
+    /// it sets one ([`Type::revisions`]).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when the name or a field name breaks its rule, a
     /// field is declared twice, a redefinition drops something, the type
-    /// becomes a singleton while it has more than one entity, or a new
-    /// unique field already has a value two published entities share.
+    /// becomes a singleton while it has more than one entity, a new
+    /// unique field already has a value two published entities share, or
+    /// the type sets a revision policy that is `Revisions::Keep(0)` or the
+    /// database does not have
+    /// [`Feature::RevisionPolicy`](crate::Feature::RevisionPolicy) enabled.
     pub fn define(&mut self, ty: Type) -> Result<()> {
+        if let Some(policy) = ty.revisions {
+            if !self.staged.revision_policy {
+                return Err(Error::invalid(
+                    "revisions",
+                    "needs Feature::RevisionPolicy (Database::enable)",
+                ));
+            }
+            let _ = policy.check()?;
+        }
         entity::check_name("type", &ty.name)?;
         for (name, _, _) in &ty.fields {
             entity::check_name("field name", name)?;
@@ -3055,6 +3262,7 @@ impl ContentTx<'_, '_> {
             .ops
             .push(StagedOp::Revision(head.rid, n, revision.encode()?));
         let _ = self.staged.revisions.insert((head.rid, n), (locale, draft));
+        let _ = self.staged.recorded.insert(head.rid);
         head.last_revision = n;
         Ok(n)
     }
@@ -3734,6 +3942,7 @@ impl ContentTx<'_, '_> {
             .ops
             .retain(|op| !matches!(op, StagedOp::Revision(r, ..) if *r == rid));
         self.staged.revisions.retain(|(r, _), _| *r != rid);
+        let _ = self.staged.pruned.remove(&rid);
         let _ = self.staged.deleted.insert(rid);
         self.staged.ops.push(StagedOp::Delete(rid));
         self.staged
@@ -4417,8 +4626,15 @@ impl ContentTx<'_, '_> {
 
     /// Replace the space's settings: its default locale and fallback
     /// chains. Entities keep the locales they were written in; readers who
-    /// ask for no locale get the new default.
-    pub fn set_space(&mut self, spec: SpaceSpec) {
+    /// ask for no locale get the new default. The space's default revision
+    /// policy stays as it is
+    /// ([`set_default_revisions`](Self::set_default_revisions)).
+    pub fn set_space(&mut self, mut spec: SpaceSpec) {
+        spec.revisions = self.space_settings().revisions;
+        self.put_space(spec);
+    }
+
+    fn put_space(&mut self, spec: SpaceSpec) {
         self.staged
             .ops
             .retain(|op| !matches!(op, StagedOp::Space(_)));
@@ -4516,6 +4732,20 @@ impl Content<'_> {
     /// The space's settings.
     pub fn space(&self) -> SpaceSpec {
         self.engine().space()
+    }
+
+    /// Set the space's default revision policy in its own commit. See
+    /// [`ContentTx::set_default_revisions`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ContentTx::set_default_revisions`], and the errors of
+    /// [`Database::commit`].
+    pub fn set_default_revisions(&self, policy: Revisions) -> Result<()> {
+        self.db.commit(|tx| {
+            tx.content_of(self.engine.collection)
+                .set_default_revisions(policy)
+        })
     }
 
     /// Replace the space's settings in their own commit. See
@@ -5545,6 +5775,7 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lsm_db::Lsm;
 
     /// The shares of a database's default space under the default budget.
     fn test_shares() -> crate::budget::Shares {

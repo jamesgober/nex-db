@@ -6,14 +6,19 @@
 //! policy, and turns wal-db errors into nex-db errors.
 //!
 //! Strict open cuts only an unfinished last record, which never returned
-//! `Ok`. Damage with an intact record after it, a missing segment, or a record
-//! above the size limit fails the open and leaves the log as it is.
+//! `Ok`. Damage with an intact record after it ([`Error::LogDamaged`]), a
+//! missing segment, or a record above the size limit fails the open and
+//! leaves the log as it is. A power cut during a group write (several
+//! records appended, then one sync) can leave the first of these with
+//! nothing acknowledged past the damage; [`preview_log_cut`] shows what a
+//! cut would drop, on a copy.
 
 use std::path::Path;
 
-use wal_db::{Lsn, OpenPolicy, SegmentedStore, Wal, WalConfig};
+use wal_db::{Lsn, OpenPolicy, SegmentedStore, Wal, WalConfig, WalError};
 
 use crate::error::{Error, Result};
+use crate::feed::Position;
 
 /// Segment file size: 16 MiB.
 const SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
@@ -28,15 +33,18 @@ pub(crate) struct CommitLog {
     wal: Wal<SegmentedStore>,
 }
 
+fn config(policy: OpenPolicy) -> WalConfig {
+    WalConfig::new()
+        .with_max_record_size(MAX_RECORD as u32)
+        .with_open_policy(policy)
+        .with_secure_delete(true)
+}
+
 impl CommitLog {
     /// Open (or create) the log in `dir`. A torn tail left by a crash is cut
     /// here, by wal-db; damage before the tail refuses the open.
     pub(crate) fn open(dir: &Path) -> Result<Self> {
-        let config = WalConfig::new()
-            .with_max_record_size(MAX_RECORD as u32)
-            .with_open_policy(OpenPolicy::Strict)
-            .with_secure_delete(true);
-        let wal = Wal::open_segmented_with(dir, SEGMENT_SIZE, config)?;
+        let wal = Wal::open_segmented_with(dir, SEGMENT_SIZE, config(OpenPolicy::Strict))?;
         Ok(CommitLog { wal })
     }
 
@@ -120,6 +128,240 @@ impl CommitLog {
             f(record.lsn().get(), record.data())?;
         }
         Ok(())
+    }
+}
+
+/// What cutting a database's commit log at its first damaged record would
+/// drop, from [`preview_log_cut`] (0.9.40).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LogCut {
+    damaged_at: Option<u64>,
+    kept_records: u64,
+    last_kept: Option<Position>,
+    cut_bytes: u64,
+}
+
+impl LogCut {
+    /// Byte offset of the first damaged record, or `None` when the log has
+    /// none (nothing would be cut but an unfinished last record).
+    #[must_use]
+    pub const fn damaged_at(&self) -> Option<u64> {
+        self.damaged_at
+    }
+
+    /// Records the log keeps after the cut.
+    #[must_use]
+    pub const fn kept_records(&self) -> u64 {
+        self.kept_records
+    }
+
+    /// The last commit the cut log keeps, or `None` when it keeps none.
+    /// Compare it with the last commit known to be saved: the
+    /// [`Database::position`](crate::Database::position) the application
+    /// last recorded, a replica's position, or the newest backup's
+    /// ([`BackupInfo::position`](crate::BackupInfo::position)). Any saved
+    /// commit after it is lost by the cut.
+    #[must_use]
+    pub const fn last_kept(&self) -> Option<Position> {
+        self.last_kept
+    }
+
+    /// Bytes of log the cut removes, from the damaged record to the end.
+    #[must_use]
+    pub const fn cut_bytes(&self) -> u64 {
+        self.cut_bytes
+    }
+}
+
+/// Show what cutting `database`'s commit log at its first damaged record
+/// would drop, without changing it (0.9.40). The log's files are copied to
+/// `scratch` (a directory that must not exist yet), and only the copy is
+/// opened and cut; the database's own files are read, never written.
+///
+/// For a database that refuses to open with
+/// [`Error::LogDamaged`](crate::Error::LogDamaged): the recovery steps in
+/// `docs/RECOVERY.md` use this to decide whether a cut is safe. A cut that
+/// drops commits the application saw acknowledged loses them; restore a
+/// backup instead.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when `scratch` already exists or `database` has no
+/// commit log; [`Error::Storage`] when a file cannot be read or copied.
+pub fn preview_log_cut(database: impl AsRef<Path>, scratch: impl AsRef<Path>) -> Result<LogCut> {
+    let source = database.as_ref().join("core").join("log");
+    let scratch = scratch.as_ref();
+    if scratch.exists() {
+        return Err(Error::invalid(
+            "scratch",
+            "already exists; give a new directory",
+        ));
+    }
+    if !source.is_dir() {
+        return Err(Error::invalid("database", "has no commit log"));
+    }
+    std::fs::create_dir_all(scratch)
+        .map_err(|e| Error::storage("creating the scratch directory", e))?;
+    let mut before = 0;
+    for entry in
+        std::fs::read_dir(&source).map_err(|e| Error::storage("reading the commit log", e))?
+    {
+        let entry = entry.map_err(|e| Error::storage("reading the commit log", e))?;
+        let path = entry.path();
+        // The lock file of a later wal-db is not copied: the copy is not
+        // the database's log.
+        if !path.is_file() || entry.file_name() == "LOCK" {
+            continue;
+        }
+        before += std::fs::copy(&path, scratch.join(entry.file_name()))
+            .map_err(|e| Error::storage("copying the commit log", e))?;
+    }
+    let damaged_at =
+        match Wal::open_segmented_with(scratch, SEGMENT_SIZE, config(OpenPolicy::Strict)) {
+            Ok(_) => None,
+            Err(WalError::Corruption { offset, .. }) => Some(offset),
+            Err(other) => return Err(Error::storage("opening the copy of the commit log", other)),
+        };
+    let wal = Wal::open_segmented_with(scratch, SEGMENT_SIZE, config(OpenPolicy::TruncateTail))
+        .map_err(|e| Error::storage("cutting the copy of the commit log", e))?;
+    let mut kept_records = 0;
+    let mut last_kept = None;
+    for entry in wal
+        .iter()
+        .map_err(|e| Error::storage("reading the cut copy", e))?
+    {
+        let record = entry.map_err(|e| Error::storage("reading the cut copy", e))?;
+        kept_records += 1;
+        last_kept = record
+            .data()
+            .get(2..10)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+            .map(Position::from_u64);
+    }
+    drop(wal);
+    let mut after = 0;
+    for entry in
+        std::fs::read_dir(scratch).map_err(|e| Error::storage("reading the cut copy", e))?
+    {
+        let entry = entry.map_err(|e| Error::storage("reading the cut copy", e))?;
+        if entry.path().is_file() && entry.file_name() != "LOCK" {
+            after += entry
+                .metadata()
+                .map_err(|e| Error::storage("reading the cut copy", e))?
+                .len();
+        }
+    }
+    Ok(LogCut {
+        damaged_at,
+        kept_records,
+        last_kept,
+        cut_bytes: before.saturating_sub(after),
+    })
+}
+
+/// Power cuts on the simulated disk (`RUSTFLAGS="--cfg outage"`), with the
+/// log opened as a database opens it: a group of commits appended before
+/// one sync, as the commit pipeline writes them.
+#[cfg(all(test, outage))]
+mod power_cut {
+    use super::*;
+
+    fn record(seq: u64) -> Vec<u8> {
+        // Two format bytes, the sequence number, a body.
+        let mut bytes = vec![0, 0];
+        bytes.extend_from_slice(&seq.to_le_bytes());
+        bytes.extend_from_slice(&[seq as u8; 600]);
+        bytes
+    }
+
+    fn seqs(log: &CommitLog) -> Vec<u64> {
+        let mut out = Vec::new();
+        log.replay(|_, data| {
+            out.push(u64::from_le_bytes(data[2..10].try_into().unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// Every state a power cut can leave, through the whole run: the log opens with every
+    /// acknowledged commit, or refuses as [`Error::LogDamaged`] and a cut
+    /// at the damage keeps every acknowledged commit (the group past it was
+    /// never acknowledged). Counts the refusals it sees.
+    #[test]
+    fn test_a_power_cut_during_a_group_commit() {
+        let refused = std::sync::atomic::AtomicUsize::new(0);
+        // Windows cannot flush a directory: wal-db leaves a new name to the
+        // file flushes after it, which NTFS's journal keeps in order.
+        let model = if cfg!(windows) {
+            outage::Model::ordered()
+        } else {
+            outage::Model::strict()
+        };
+        let report = outage::Outage::new()
+            .model(model)
+            .run(
+                |root, acks| {
+                    let log = CommitLog::open(&root.join("log"))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    let err = |e: Error| std::io::Error::other(e.to_string());
+                    log.append(&record(1)).map_err(err)?;
+                    log.sync().map_err(err)?;
+                    acks.push(1);
+                    for group in [[2, 3, 4], [5, 6, 7]] {
+                        for seq in group {
+                            log.append(&record(seq)).map_err(err)?;
+                        }
+                        log.sync().map_err(err)?;
+                        for seq in group {
+                            acks.push(seq);
+                        }
+                    }
+                    std::io::Result::Ok(())
+                },
+                |root, acked: &[u64]| {
+                    let dir = root.join("log");
+                    match CommitLog::open(&dir) {
+                        Ok(log) => {
+                            let got = seqs(&log);
+                            if got.len() < acked.len() || got[..acked.len()] != *acked {
+                                return Err(format!("acknowledged {acked:?}, read {got:?}"));
+                            }
+                            Ok(())
+                        }
+                        Err(Error::LogDamaged { .. }) => {
+                            let _ = refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let wal = Wal::open_segmented_with(
+                                &dir,
+                                SEGMENT_SIZE,
+                                config(OpenPolicy::TruncateTail),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            drop(wal);
+                            let log = CommitLog::open(&dir).map_err(|e| e.to_string())?;
+                            let got = seqs(&log);
+                            if got.len() < acked.len() || got[..acked.len()] != *acked {
+                                return Err(format!(
+                                    "a cut lost acknowledged commits: {acked:?}, kept {got:?}"
+                                ));
+                            }
+                            Ok(())
+                        }
+                        Err(other) => Err(format!("the log did not open: {other}")),
+                    }
+                },
+            )
+            .unwrap();
+        assert!(report.states_checked > 0);
+        // The case is reached: a torn record with a whole one after it.
+        assert!(refused.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        println!(
+            "{} power-cut states, {} refused as a damaged record with whole ones after it",
+            report.states_checked,
+            refused.load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }
 

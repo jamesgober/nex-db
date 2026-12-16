@@ -6,6 +6,35 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.41] - 2026-12-15
+
+Requires lsm-db 1.13.1 and wal-db 1.8.1, which fix data loss after a power cut. No API or format change.
+
+### Upgrading
+
+- Nothing to do but update. Databases are read and written as 0.9.40 reads and writes them, and 0.9.40 opens a database 0.9.41 has used.
+- A store an earlier version already left unable to open after a power cut ("bad magic; not an lsm-db sorted run") is not repaired by updating: follow `docs/RECOVERY.md`.
+
+### Changed
+
+- Requires lsm-db 1.13.1. It fixes, with nex-db's settings (`secure_delete` on, its `durability` feature off):
+  - an open that could wipe runs an older manifest still named, so that after a power cut the store did not open and data flushed long before was lost (Linux, macOS, and Windows; on Linux and macOS 0.9.40 already synced each store directory before the open, and that sync stays as a second guard);
+  - on Windows, a flush that a power cut could undo after it returned, so that a checkpoint could drop commit log records the store no longer held (the first known issue of 0.9.40);
+  - on Linux and macOS, a power cut that could take a new store's directory;
+  - a `rebuild_manifest` after a power cut during a compaction that could bring back a deleted value.
+  Its file format is unchanged. Value separation, new in lsm-db 1.13, is not turned on: every store is written as lsm-db 1.12 wrote it.
+- Requires wal-db 1.8.1. It fixes a strict open refusing a log whose first record a power cut had cut short, the second known issue of 0.9.40: a new database whose first commit a power cut interrupted now opens.
+
+### Known issues
+
+- A store an earlier version left with its old manifest naming wiped runs still refuses to open; `docs/RECOVERY.md` gives the steps to bring the data back from the compaction's output.
+- A power cut while a group of commits is being written can leave a torn record with a whole one after it. The open refuses with `LogDamaged`; no acknowledged commit is lost, and `docs/RECOVERY.md` gives the steps. Telling this case apart at open needs a change to the log record format and comes with the next one.
+- Power-cut runs against lsm-db on ext4 and XFS, with nex-db's settings, are still going on. lsm-db 1.13.1 fixes everything they have found so far.
+
+### Tests
+
+- Log bytes measured again on lsm-db 1.13.1 (`tests/write_cost.rs`, Windows, where it counts log bytes only), as a baseline for value files: saving then publishing a 267 KiB field writes 802 KiB to the log with draft references off and 535 KiB with them on, as in 0.9.39; a 1,200-byte save writes 1,468 bytes and takes about 1.5 ms. The store's flushes and compactions, which value files will cut, come on top and are measured with value files in the next version.
+
 ## [0.9.40] - 2026-12-12
 
 A content type, or a space by default, can keep only its newest revisions.
@@ -993,7 +1022,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.40...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.41...HEAD
+[0.9.41]: https://github.com/jamesgober/nex-db/compare/v0.9.40...v0.9.41
 [0.9.40]: https://github.com/jamesgober/nex-db/compare/v0.9.39...v0.9.40
 [0.9.39]: https://github.com/jamesgober/nex-db/compare/v0.9.38...v0.9.39
 [0.9.38]: https://github.com/jamesgober/nex-db/compare/v0.9.37...v0.9.38

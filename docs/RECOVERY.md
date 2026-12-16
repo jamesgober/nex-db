@@ -110,8 +110,9 @@ stop and then a power cut: a compaction installed a new manifest by a
 rename, the process stopped (or the directory sync after the rename failed),
 the next open read the new manifest and wiped the runs the compaction had
 replaced, and the power cut brought the old manifest back, naming the wiped
-runs. nex-db 0.9.40 on Linux and macOS, and lsm-db 1.13.1 everywhere, do not
-leave this, but neither repairs a store already left this way.
+runs. nex-db 0.9.41 requires lsm-db 1.13.1, which does not leave this on any
+platform (0.9.40 already prevented it on Linux and macOS), but no version
+repairs a store already left this way.
 
 These steps assume the zeroed runs are the ones such an open wiped, and the
 leftover run is the compaction's output. A run damaged another way (a

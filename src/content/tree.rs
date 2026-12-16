@@ -80,8 +80,8 @@ pub(crate) fn put(batch: &mut Batch, collection: u32, head: &Head) {
 pub(crate) fn children(store: &Store, collection: u32, parent: EntityId) -> Result<Vec<EntityId>> {
     let start = parent_prefix(collection, parent);
     store
-        .scan_prefix(&start)?
-        .map(|(key, _)| {
+        .keys_prefix(&start)?
+        .map(|key| {
             key.get(start.len() + 8..)
                 .and_then(|b| <[u8; 16]>::try_from(b).ok())
                 .map(EntityId::from_bytes)

@@ -528,9 +528,8 @@ pub(crate) fn with_hash(store: &Store, collection: u32, hash: &[u8; 32]) -> Resu
     let mut end = start.clone();
     end.extend_from_slice(&[0xFF; 17]);
     store
-        .lsm()
-        .scan_limit(start.clone()..end, MAX_SAME)?
-        .map(|(key, _)| {
+        .keys_limit(start.clone()..end, MAX_SAME)?
+        .map(|key| {
             key.get(start.len()..)
                 .and_then(|b| <[u8; 16]>::try_from(b).ok())
                 .map(EntityId::from_bytes)

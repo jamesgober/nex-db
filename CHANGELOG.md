@@ -6,6 +6,32 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.43] - 2026-12-16
+
+Requires lsm-db 1.14.0. Revision pruning and the reads that need only keys no longer read values. No format change.
+
+### Upgrading
+
+- Nothing to do but update. Databases are read and written as 0.9.42 reads and writes them, and 0.9.42 opens a database 0.9.43 has used.
+
+### Changed
+
+- Requires lsm-db 1.14.0, for its key-only reads (`contains`, `scan_keys`, `scan_keys_limit`). It carries lsm-db 1.13.2's fixes and the same file format. Value separation stays off.
+- A revision policy checks the revisions that fall outside it by key, without reading their bodies: each commit that records a revision under `Revisions::Keep(n)` reads none, and the first commit after a policy is narrowed lists the stored revisions by key instead of reading every body up to the cutoff.
+- Reads that need only keys no longer read or open values: the index rows dropped when an index is rebuilt at open, `assets_with_hash`, the draft path claims, `related` by reference, children, referrers, releases, schedules, and the route rows moved to keyed digests.
+
+### Performance
+
+Measured with `benches/revisions.rs` on Windows, 64 KiB revision bodies, the 0.9.42 and 0.9.43 builds run alternately, three times each (medians):
+
+- The first recorded revision after a policy is narrowed to two over 100 revisions: 13.5, 14.6, and 13.8 ms before; 12.4, 12.2, and 12.4 ms after, about 11% less.
+- A recorded revision under `Keep(2)`: 3.1, 3.3, and 3.7 ms before; 3.2, 3.3, and 3.1 ms after. No change shows outside the noise: the commit's sync to disk takes most of that time.
+
+### Tests
+
+- A unit test that the key reads agree with `get` and the scans over live, deleted, and overwritten keys, in a sealed space, before and after a flush, and over a prefix ending in `0xFF` bytes.
+- `benches/revisions.rs`: a recorded revision with a 64 KiB body, keeping every revision and keeping two, and the first recorded revision after a policy is narrowed to two over 100 such revisions.
+
 ## [0.9.42] - 2026-12-16
 
 Every check a store fails when it is opened is now `StoreDamaged` (NEX-1018), with its copy-first message. No format change.
@@ -1053,7 +1079,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.42...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.43...HEAD
+[0.9.43]: https://github.com/jamesgober/nex-db/compare/v0.9.42...v0.9.43
 [0.9.42]: https://github.com/jamesgober/nex-db/compare/v0.9.41...v0.9.42
 [0.9.41]: https://github.com/jamesgober/nex-db/compare/v0.9.40...v0.9.41
 [0.9.40]: https://github.com/jamesgober/nex-db/compare/v0.9.39...v0.9.40

@@ -125,9 +125,8 @@ pub(crate) fn at(store: &Store, collection: u32, site: &str, path: &str) -> Resu
     let mut end = start.clone();
     end.extend_from_slice(&[0xFF; 17]);
     store
-        .lsm()
-        .scan_limit(start.clone()..end, MAX_CLAIMS)?
-        .map(|(key, _)| {
+        .keys_limit(start.clone()..end, MAX_CLAIMS)?
+        .map(|key| {
             key.get(start.len()..)
                 .and_then(|b| <[u8; 16]>::try_from(b).ok())
                 .map(EntityId::from_bytes)

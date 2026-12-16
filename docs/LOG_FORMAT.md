@@ -32,7 +32,8 @@ All integers are little endian. Lengths are in bytes.
 ## Framing
 
 The log lives in `core/log/` as a series of segment files of at most 16 MiB,
-written by [wal-db](https://github.com/jamesgober/wal-db) 1.1. wal-db frames
+written by [wal-db](https://github.com/jamesgober/wal-db) (nex-db requires
+wal-db 1.8.2). wal-db frames
 each record with its length and a CRC32C checksum. On open it cuts an
 unfinished record at the end of the log (a write the crash interrupted, which
 never returned `Ok`). nex-db opens the log under wal-db's strict policy, so
@@ -59,6 +60,8 @@ offset  size  field
 ```
 
 Format 1 has no time field: its sections start at offset 30. Both read.
+Format 2 was first written by 0.5; 0.1 to 0.4.1 read format 1 only and
+report a format 2 record as corrupt.
 
 - **seq** starts at 1 and rises by exactly 1 per record. Recovery refuses a
   log whose sequence numbers skip or repeat.
@@ -160,17 +163,19 @@ Format 3 (0.9.29) has the same operations. It is the format of a catalog
 section that defines the commit keys collection, so versions before 0.9.29
 refuse to replay it; every other catalog section stays format 2.
 
-Format 4 (0.9.30) adds one operation, in sections of that format only:
+Format 4 (0.9.30) adds two operations, in sections of that format only:
 
 | Code | Operation | Fields |
 |---|---|---|
-| 3 | enable features | `mask u64`: bits to set (bit 1 releases; bit 2 sealed audit records, 0.9.31) |
+| 3 | enable features | `mask u64`: bits to set (bit 1 releases; bit 2 sealed audit records, 0.9.31; bit 3 draft references, 0.9.39; bit 4 revision policy, 0.9.40; bit 5 value files, 0.9.44) |
+| 4 | value files backup (0.9.44) | `path str16`, `position u64`: the absolute path of the backup taken before value files were enabled, and the last commit it holds. It follows the operation 3 that sets bit 5, in the same section |
 
 It is the format of a section that enables a feature, so versions before
 0.9.30 refuse to replay it. A version refuses a bit it does not know as made
 by a newer nex-db. Bit 2 takes effect at its own commit: the auth audit
 records of every later commit are sealed (`FILE_FORMATS.md`, the audit
-chain).
+chain). What bits 3 to 5 allow, and which versions refuse each, is in
+`FILE_FORMATS.md`, core/catalog.ckpt.
 
 ### Commit keys (engine 6), format 1 (0.9.29)
 
@@ -223,7 +228,10 @@ The operations:
 | 15 | create account (0.5) | `account [16]`, `identifier digest [32]`, `created ms u64`, `record bytes32` (sealed under the account's data key, so the time is in the clear: a replay never needs the key) |
 | 16 | erase an account (0.5) | `account [16]`, `identifier count u8` (at most 5), `identifier digest [32]` each, `at ms u64`; applying it removes the account's records and destroys its data key. The same commit raises the account's epoch to `u32::MAX`, which ends its sessions as erased |
 | 17 | plant a decoy (0.7) | `token digest [32]`, `at ms u64`; the session table holds the digest as a decoy, never reclaimed; a revoke of it (op 3) removes it |
+| 18 | evict a session (0.8) | `token digest [32]`, `at ms u64`: an account's oldest session or single-use token, removed for a new one when the account holds the most it may |
 | 19 | a re-key (0.9.15) | `generation u32`, `at ms u64`; the first section of each realm under the new keys; applying it changes nothing but the audit chain |
+| 20 | store a device key (0.9.25) | `account [16]`, `device [16]`, `what u8` (1 bound, 2 removed), `record bytes32` (sealed, as stored; empty when removed), `at ms u64` |
+| 21 | issue a session bound to a device (0.9.25) | the fields of operation 5, then `device [16]`, `proof interval ms u64`; only bound sessions use it, an unbound one is still operation 5 |
 | 13 | store an account's TOTP record (0.5) | `account [16]`, `what u8` (1 added, 2 confirmed, 3 a code used, 4 removed), `record bytes32` (sealed, as stored; empty when removed), `at ms u64` |
 
 A session is valid only while its epoch equals the account's current epoch
@@ -232,6 +240,10 @@ account at once. An epoch never goes down. Operations 1 and 2 appear only in
 format 1 logs; operation 2 is read as epoch 0. Operation 7 is read as
 operation 8 with `what` 1. A single operation of any kind still fills one
 512-byte bucket; only operation 10 (the whole role policy) can be larger.
+
+An auth operation code a version does not know is reported as corrupt: 0.1
+to 0.7 refuse a section that holds operation 18, and 0.1 to 0.9.24 one that
+holds operation 20 or 21.
 
 From 0.3 a new account is
 operation 4: its record, the password hash included, is sealed under the file
@@ -261,6 +273,7 @@ an Argon2id string in the PHC format.
 | 13 | delete a release (0.9.30) | `release id [16]`: its head, items, and schedule row |
 | 14 | store a release item (0.9.30) | `release id [16]`, `rid [16]`, `item bytes16` |
 | 15 | delete a release item (0.9.30) | `release id [16]`, `rid [16]` |
+| 16 | delete a revision (0.9.40) | `rid [16]`, `number u32`: a revision past what the entity's revision policy keeps. Written only under a policy, which needs catalog feature bit 4, so versions before 0.9.40 refuse the catalog before they meet it |
 
 From 0.9.18 a database that holds its root key seals every content section:
 the flags have bit 0 set and the body is

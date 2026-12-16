@@ -68,16 +68,31 @@ format 2 policy: they report the realm definition corrupt. A space's
 definition is the settings it starts with, encoded as the `'m'` record
 below, or empty.
 
-Later versions add `auth/hot/` (session checkpoints), `content/routes/` and
-`content/search/` (rebuildable indexes). A restored database (0.5) may hold
-`core/reapply/` until it first opens: see [Backups](#backups). A file that
-can be rebuilt from the log is rebuilt when it is missing or fails its check;
-every other file that fails its check keeps the database closed.
+Three more entries can appear:
+
+- `core/SYNC_FAILED` (0.9.40): left when a write or sync to disk failed
+  while the database was open. It holds a short text note; only its
+  presence counts. An open that finds it fails with `Error::SyncFailed`
+  until it is removed (see `RECOVERY.md`).
+- `core/reapply/` (0.5): a restored database holds it until it first
+  opens: see [Backups](#backups).
+- Value files (0.9.44): once the catalog holds feature bit 5 (value files),
+  each content store (`content/store/`, `content/spaces/<id>/store/`) opens
+  with lsm-db's value files. Each value of 8 KiB or more, as stored
+  (sealed), goes to a value file of the store, `val-<sequence>.vlog`, with
+  a pointer to it in the store's runs, and the store writes lsm-db's
+  version 2 `MANIFEST`, which lists the value files. Older versions do
+  not read such a store; they refuse the catalog before they reach it
+  (see [core/catalog.ckpt](#corecatalogckpt)).
+
+A file that can be rebuilt from the log is rebuilt when it is missing or
+fails its check; every other file that fails its check keeps the database
+closed.
 
 Every file nex-db writes whole (`catalog.ckpt`, `keys`, `key.check`,
-`keyring`, `sessions.ckpt`, `sealed`, a backup's `BACKUP`, and
-`account-keys` when sealed again) is written to a temporary file, synced,
-and renamed over the old one, so a crash leaves the old file or the new one,
+`keyring`, `sessions.ckpt`, `sealed`, `core/SYNC_FAILED`, a backup's
+`BACKUP` and `SWITCH`, and `account-keys` when sealed again) is written to
+a temporary file, synced, and renamed over the old one, so a crash leaves the old file or the new one,
 never a mix. Since 0.9.22 the synced file is first renamed to the file's
 name with `.next` added (`account-keys.next` since 0.9.21), and a read that
 finds no file but a `.next` copy takes the copy: on FAT and exFAT a rename
@@ -118,10 +133,16 @@ format u16                2, or 3 when the catalog holds the commit keys
                           collection (0.9.29), or 4 when a feature other than
                           commit keys is enabled (0.9.30)
 features u64              format 4 only: bit 0 commit keys, bit 1 releases,
-                          bit 2 sealed audit records (0.9.31)
+                          bit 2 sealed audit records (0.9.31), bit 3 draft
+                          references (0.9.39), bit 4 revision policy
+                          (0.9.40), bit 5 value files (0.9.44)
 sealed from u64           only when bit 2 is set: the sequence number of the
                           commit that set it; audit records of later commits
                           are sealed
+backup path str16         only when bit 5 is set: the absolute path of the
+                          backup taken before value files were enabled
+backup position u64       only when bit 5 is set: the last commit that
+                          backup holds
 through u64               the sequence number of the last catalog change it holds
 count u32
 count times:
@@ -142,6 +163,16 @@ versions before 0.9.30 from opening a database with releases enabled; a database
 commit keys enabled stays in format 3. Format 3 is laid out as format 2; its number is what keeps
 versions before 0.9.29 from opening a database with commit keys enabled. A checkpoint with an empty log means the log was lost and
 also keeps it closed.
+
+Bit 0 is set in the stored mask whenever the catalog holds the commit keys
+collection; it is never enabled on its own. A version from 0.9.29 on that
+does not know a bit reports the database as made by a newer nex-db: bit 3
+in 0.9.29 to 0.9.38, bit 4 in 0.9.29 to 0.9.39, bit 5 in 0.9.29 to 0.9.43.
+0.9.28 and older report any format 4 checkpoint as corrupt. Bit 3 lets
+entity heads be written in format 7, bit 4 lets types and space settings
+carry revision policies (types format 4, space settings format 2, content
+operation 16 in the log), and bit 5 turns on value files in content stores
+(see [The directory](#the-directory)).
 
 ## auth/keys
 
@@ -198,6 +229,9 @@ ciphertext
 tag [16]
 ```
 
+Format 2 was first written by 0.9.20; 0.9.15 to 0.9.19 read format 1 only
+and report a format 2 key ring as corrupt.
+
 XChaCha20-Poly1305 under `keyed BLAKE3(root key, "nex-db 2026 key ring")`,
 the first 14 bytes as associated data. The plaintext:
 
@@ -230,8 +264,9 @@ random per account and do not belong to a generation.
 ## The engine stores
 
 The account store and the content store are
-[lsm-db](https://github.com/jamesgober/lsm-db) 1.1 databases with lsm-db's own
-log turned off: the commit log already holds every change. Each commit's
+[lsm-db](https://github.com/jamesgober/lsm-db) databases (nex-db requires
+lsm-db 1.14) with lsm-db's own log turned off: the commit log already holds
+every change. Each commit's
 changes reach a store as one batch that also writes the store's mark:
 
 | Key | Value |
@@ -268,7 +303,7 @@ identifier digest: an `i` row and an entry of the account record.
 | `collection, 'w', credential digest [32]` | a passkey (0.5), sealed: `format u8 (1)`, `account [16]`, `sign count u32`, `created ms u64`, `last used ms u64`, then the COSE public key; the digest is keyed BLAKE3 (label `nex-db 2026 auth passkey credential digest`) of the credential id |
 | `collection, 'd', account [16], device [16]` | a device key (0.9.25), sealed as an account record is: `format u8 (1)`, `algorithm u8` (1 P-256, 2 Ed25519), `key length u8`, the key (65 uncompressed SEC1 bytes, or 32), `created ms u64` |
 | `collection, 'W', account [16], credential digest [32]` | empty: the account's passkeys, read by a prefix scan |
-| `collection, 't', account [16]` | the account's TOTP record (0.5), sealed: `format u8 (1)`, `confirmed u8`, `last step u64` (the step of the last code accepted), `secret [20]` |
+| `collection, 't', account [16]` | the account's TOTP record (0.5), sealed: `format u8 (2)`, `confirmed u8`, `last step u64` (the step of the last code accepted), `secret [20]`, `pending u8`, then when 1 the pending secret [20]: a new secret from `add_totp` while the confirmed one stays in force until a code of the new one confirms it (format 2, 0.8). Format 1 (before 0.8) ends after `secret` and is still read; versions before 0.8 report a format 2 record as corrupt |
 | `collection, 'p'` | the realm's roles (0.4), plain: `format u8 (1)`, `role count u16`, then per role `name str16`, `permission count u16`, `permission str16` each, `inherited count u16`, `role id u32` each. A role's id is its position |
 
 A sealed account record (written from 0.3) is
@@ -344,7 +379,8 @@ its header names; format 1 is under generation 0. That re-key writes
 `account-keys.next`, syncs it, closes the old file, and renames the new one
 over it. Where a crash leaves `account-keys.next` and no `account-keys` (a
 file system whose rename over a file is not one step, such as exFAT), the
-next open takes `account-keys.next` (0.9.21).
+next open takes `account-keys.next` (0.9.21). 0.5 to 0.9.14 read format 1
+only and report a format 2 file as corrupt.
 
 ## auth/sessions.ckpt
 
@@ -382,7 +418,8 @@ slot count times:         token digest [32], kind u8, then by kind:
 Format 2 adds the lock-outs after the slots (`count u32`, then `account [16]`,
 `until ms u64` each); format 1 (0.1 to 0.7) has none. Format 3 is written only
 while a live session is bound to a device, so a database that binds none
-keeps format 2, which 0.9.24 reads. A proof of a device key is never saved:
+keeps format 2, which 0.9.24 reads. Format 3 was first written by 0.9.25;
+0.8 to 0.9.24 report a format 3 checkpoint as corrupt. A proof of a device key is never saved:
 after a restart every bound session needs a new one.
 
 Each checkpoint first drops sessions that have expired and tombstones whose
@@ -429,7 +466,7 @@ sessions.
 
 | Key | Value |
 |---|---|
-| `collection, 'e', rid [16]` | entity head (format 6; format 5 from 0.4 and formats 2 to 4 from builds before 0.4.0 still read), or a 0.1 to 0.3 entity record (format 1) |
+| `collection, 'e', rid [16]` | entity head (format 6, or format 7 (0.9.39) once catalog feature bit 3 is set; format 5 from 0.4 and formats 2 to 4 from builds before 0.4.0 still read), or a 0.1 to 0.3 entity record (format 1) |
 | `collection, 'v', rid [16], number u32 (big-endian)` | a fixed revision |
 | `collection, 'R', digest [32]` | a route (0.9.20); the digest is of its site and path (Keyed store keys, below) |
 | `collection, 'r', site, 0, path` | a route, before 0.9.20; moved to `'R'` at the first open with 0.9.20 |
@@ -439,8 +476,18 @@ sessions.
 | `collection, 'H', rid [16], digest [32]` | `site str16`, `path str16`: a route names `rid` (0.9.27): its page, a redirect to it, or a path it left gone; never a canary. The digest is of the site and path under the tag `H`. Written with each route write; a route that passes to another entity drops the old entity's row when the store held the route before the commit. `routes(id)` reads the entity's range and keeps a row only when the route at its path names the entity. In a store without an index key: `collection, 'h', rid [16], site len u16, site, path len u16, path` |
 | `collection, 'A', digest [32], rid [16]` | empty: a draft of asset `rid`, in some locale, holds the media hash (0.9.32); the digest is keyed BLAKE3 of the 32-byte hash under the tag `A`. One row per distinct hash an asset's drafts hold, in any status; `assets_with_hash` reads the digest's range. In a store without an index key: `collection, 'a', hash [32], rid [16]` |
 | `collection, 'b', target rid [16], source rid [16]` | empty: `source` refers to `target` (a draft or published field); `referenced_by` reads the target's prefix |
-| `collection, 'm'` | the space's settings: `format u8 (1)`, `default locale`, `chain count u8`, then per chain `locale`, `count u8`, and that many `locale` |
-| `collection, 't'` | the space's types: `format u8 (3)`, `type count u16`, then per type `name str16`, `singleton u8`, `field count u16`, per field `name str16`, `kind u8` (1 text, 2 int, 3 bool, 4 account, 5 entity, 6 list, 7 terms), `flags u8` (bit 0 unique; bits 1 and 2 the reference rule of an entity or terms field: 0 none, 1 restrict, 2 detach, 3 cascade), then `taxonomy count u16` and per terms field `name str16`, `taxonomy str16`, then `searchable count u16` and per searchable field `name str16`, `weight u8` (1 to 10). Format 1 has no taxonomies; formats 1 and 2 have no searchable fields |
+| `collection, 'm'` | the space's settings: `format u8 (1, or 2)`, `default locale`, `chain count u8`, then per chain `locale`, `count u8`, and that many `locale`; in format 2 (0.9.40) then the space's default revision policy (below, never 0). Format 2 is written only when the space has a default policy, which needs catalog feature bit 4 |
+| `collection, 't'` | the space's types: `format u8 (3, or 4)`, `type count u16`, then per type `name str16`, `singleton u8`, `field count u16`, per field `name str16`, `kind u8` (1 text, 2 int, 3 bool, 4 account, 5 entity, 6 list, 7 terms), `flags u8` (bit 0 unique; bits 1 and 2 the reference rule of an entity or terms field: 0 none, 1 restrict, 2 detach, 3 cascade), then `taxonomy count u16` and per terms field `name str16`, `taxonomy str16`, then `searchable count u16` and per searchable field `name str16`, `weight u8` (1 to 10), then in format 4 (0.9.40) the type's revision policy. Format 4 is written only when a type has a policy, which needs catalog feature bit 4. Format 1 has no taxonomies; formats 1 and 2 have no searchable fields; all four are read |
+| `collection, 'i', site len u16 (big-endian), site, type len u16 (big-endian), type, filter, order u8, inverted ms u64 (big-endian), rid [16]` | a listing row as the `'I'` row, under its names: before 0.9.20, and in a store without an index key. The filter and order are as in the `'I'` digest's part (Keyed store keys, below) |
+| `collection, 'u', type, 0, field, 0, value kind u8, value` | a unique value as the `'U'` row (`rid [16]`), under the unique key itself: before 0.9.20, and in a store without an index key |
+| `collection, 's', at ms u64 (big-endian), rid [16], action u8, locale tag` | empty: a schedule of the head (action 1 publish, 2 unpublish), written with the head; the locale tag is its ASCII bytes, with no length |
+| `collection, 'c', parent rid [16], order u64 (big-endian), rid [16]` | empty: the page tree, one row per entity with a parent, written with its head; the order is the head's `order` with its top bit flipped, so rows sort as the signed number |
+
+A revision policy is `policy u8`: 0 none (the space's default applies), 1
+all revisions, 2 keep the newest, then `count u32` (at least 1). Space
+settings format 2 and types format 4 were first written by 0.9.40; versions
+before 0.9.40 do not open a database with catalog feature bit 4: they refuse
+its catalog (see [core/catalog.ckpt](#corecatalogckpt)).
 
 A locale is stored as `length u8` and its ASCII tag (at most 15 bytes).
 
@@ -450,7 +497,7 @@ From 0.9.18 the values of the `e`, `v`, `r` (`R` from 0.9.20), `m`, and
 
 ```text
 0xE0 u8                   no plaintext value starts with it (they start
-                          with their format byte, 1 to 6)
+                          with their format byte, 1 to 7)
 key id u32                generation << 8 | 2
 nonce [24]
 ciphertext                the value as above, encrypted
@@ -473,6 +520,8 @@ catalog (collection names and space settings).
 | `\0meta/applied` | in a store under keyed digests (0.9.20), 9 bytes: the `u64`, then `1`. Versions before 0.9.20 read this mark first at every open and refuse anything but 8 bytes as damage, so they do not open such a store |
 | `\0meta/keyed` | `1`: every route, unique value, and listing row is under keyed digests (0.9.20). Written by the open that moves them, after the rows |
 | `\0meta/due` | one byte (0.9.23): bit 0, rows were moved to keyed digests or dropped under their names; bit 1, plaintext values were sealed or are still to be. Written in the first batch of the move, in the pass's batch that seals plaintext, by an open that finds plaintext, and by the first open from 0.9.23 on (both bits for a store holding content that is keyed and under keys, as nothing records what an earlier version converted); cleared by `compact` after its merge, bit 1 only once the store is marked sealed on disk. Absent before 0.9.23; other bits are damage |
+| `\0meta/lists` | `u64`: the sequence number the listing rows were last written at, written with `\0meta/applied`. An open that finds another value or none (a store from before the rows, or one a build without them wrote to) builds the rows again from the heads |
+| `\0meta/indexes` | `u64`: the sequence number the page tree, schedule, and unique value rows were last written at, written with `\0meta/applied`, except while the unique value rows are written again for changed types (it is written once they are done). An open that finds another value or none builds those rows again from the heads |
 | `\0meta/drafts` | `u64` (0.9.24): the sequence number the draft route rows were last written at, written with `\0meta/applied`. An open that finds another value or none (a store from before 0.9.24, or one such a build wrote to) drops the rows and builds them from the heads |
 | `\0meta/paths` | `u64` (0.9.27): the sequence number the path rows were last written at, written with `\0meta/applied`. An open that finds another value or none (a store from before 0.9.27, or one such a build wrote to) keeps the rows, drops those no key will open again (an older build does not seal them again in a re-key; an open that holds no keys leaves the mark behind instead), and adds rows for the paths every head holds (published, draft, and gone) and every revision was published at. A redirect such a build added with `add_redirect`, or left at a path served only between two moves, gets no row |
 | `\0meta/assets` | `u64` (0.9.32): the sequence number the asset hash rows were last written at, written with `\0meta/applied`. An open that finds another value or none (a store from before 0.9.32, or one such a build wrote to) drops the rows and builds them from the heads |
@@ -544,10 +593,10 @@ already. Reference records of format 1 and format 2 heads, which have none,
 are written at open from the heads (format 2 published references taken from
 the drafts).
 
-### Entity head (format 6)
+### Entity head (formats 6 and 7)
 
 ```text
-format u8                 6
+format u8                 6, or 7 (0.9.39)
 rid [16]
 created ms u64
 updated ms u64
@@ -567,7 +616,10 @@ locale count times:
     published refs u16    entities the published body refers to, then
                           each rid [16], sorted (format 2: absent)
     draft path str16      empty for none
-    draft fields          as in the entity record below
+    draft mark u8         format 7 only: 0 the draft fields follow, 1 the
+                          draft's fields are the published revision's and
+                          none follow (only for a published locale)
+    draft fields          as in the entity record below (absent after mark 1)
     schedule u8           0 none, 1 publish, 2 unpublish; then at ms u64
                           (format 4: absent)
 gone count u16            paths left gone (410) by a trash, then each:
@@ -580,6 +632,11 @@ flags u8                  bit 0: sticky; the other bits 0 (format 5: absent)
 ```
 
 Format 3 ends after the gone paths (no authors, no parent, order 0).
+
+Format 7 is written once catalog feature bit 3 (draft references) is set;
+until then heads are written in format 6. Versions before 0.9.39 do not
+open a database that has the bit: they refuse its catalog (see
+[core/catalog.ckpt](#corecatalogckpt)).
 
 A format 1 record reads as an entity in `en`. When one is first rewritten,
 its body is stored as the revision its head points at.
@@ -647,7 +704,9 @@ A release's rows, in its space's store:
 ### Commit keys store (`keys/store/`, 0.9.29)
 
 The idempotency keys of `commit_with`, in the store of the commit keys
-collection (`.commit-keys`, engine 6). Its keys carry no collection id.
+collection (`.commit-keys`, engine 6). Its catalog definition is one byte,
+`format u8 (1)`; any other definition is refused. Its keys carry no
+collection id.
 
 | Key | Value |
 |---|---|
@@ -673,6 +732,22 @@ A backup directory (0.5) holds:
                     segments, records as in LOG_FORMAT.md)
 ```
 
+Each file the base holds keeps its path in the database directory under
+`base/`, and each store's dump is a wal-db log at `base/<path>.dump`, where
+`<path>` is the store directory's path in the database directory (for
+example `base/content/store.dump`, `base/auth/accounts.dump`). Two more
+files can be present:
+
+- `LOCK`: the same kind of lock as the database's own (see [LOCK](#lock)),
+  taken by a backup into the directory and by a read-back of it, and left
+  in place.
+- `SWITCH` (0.9.44): written by `enable_value_files` after its backup is
+  written and read back, before the commit that enables value files. It
+  holds the text `value files` and a newline; only its presence counts. A
+  directory that holds a backup and no `SWITCH` file is refused by
+  `enable_value_files`; one that holds both is brought up to date and used
+  again.
+
 The manifest, written last and atomically: `"NXDBBKUP" [8]`, `format u16
 (1)`, `base seq u64`, `holds key u8`, `item count u16`, then per item `kind
 u8` (1 a file, 2 a store, 3 a data key file, copied again by each later
@@ -691,6 +766,72 @@ A restore writes the archived records up to its point as the new log, and
 the records after it of the priority class into `core/reapply/` (a wal-db
 log of whole records). The first open applies their revocations again in
 one commit and then removes the directory.
+
+## Replica shipments
+
+What `Database::ship` writes and `Replica::receive` reads (0.8): the
+commits after a position, for a replica to commit in order. A shipment is
+not a file nex-db keeps; the application carries the bytes.
+
+```text
+magic "NXDBSHIP" [8]
+version u16               1
+shipment id [16]          random, new for each shipment
+frames, one after another:
+    length u32            of what follows: nonce, ciphertext, and tag
+    nonce [24]
+    ciphertext
+    tag [16]
+```
+
+Each frame is XChaCha20-Poly1305 under the shipment key, with associated
+data the 26 bytes before the frames and the frame's number (`u64`, from 0).
+The shipment key is `keyed BLAKE3(root key, "nex-db replication stream
+v1")`; once a database has been re-keyed it is the one `auth/keyring`
+holds, so it does not change with the root key. A frame's length is at
+least 40 and at most 16 MiB plus 40.
+
+Frame 0's plaintext is `after u64` (the position the shipment continues
+from), `hash [32]` (BLAKE3 of the primary's record at that position), and
+`count u32` (the records that follow). Every later frame holds one commit
+record, as in `LOG_FORMAT.md`. A shipment holds at most about 16 MiB of
+records. A replica refuses another magic or version, checks `hash`
+against its own record at `after`, and stops at a frame cut short; the
+records before it are committed.
+
+## Signed audit exports
+
+What `Auth::audit_export` returns and `AuditExport::to_bytes` writes
+(0.8, feature `audit-export`): a realm's audit records in a range of ids,
+signed. It is not a file nex-db keeps.
+
+```text
+magic "NXDBAUDT" [8]
+version u16               1
+realm u32                 the realm's collection id
+chain length u64          records in the chain when the export was made
+first u64                 the first id exported
+end u64                   the id after the last one exported
+link before [32]          the chain's hash link before record `first`
+link after [32]           the chain's hash link before record `end`, or the
+                          last record's hash when `end` is past it
+count u32
+count times:
+    id u64
+    time ns u64
+    commit u64            the commit sequence number of the record's actor
+    n u32                 the operation's number in that commit
+    action str32          a `u32` length, then UTF-8
+    target str32
+signature [64]            Ed25519 over every byte before it
+```
+
+An empty chain links to 32 zero bytes. The signing key's seed is a
+lasting key of the realm, derived with the label `nex-db audit export
+signing v1` from the realm's root (the root key for the default realm) and
+kept by a re-key (see [auth/keyring](#authkeyring)), and
+`Auth::audit_public_key` gives its public key. `AuditExport::from_bytes`
+checks the signature first, then refuses another magic or version.
 
 ## Ids
 

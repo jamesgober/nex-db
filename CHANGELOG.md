@@ -6,6 +6,18 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.46] - 2026-12-16
+
+A re-key no longer makes commits fail while it switches keys. No format change.
+
+### Upgrading
+
+- Nothing to do but update. Databases are read and written as 0.9.45 reads and writes them, and 0.9.45 opens a database 0.9.46 has used.
+
+### Fixed
+
+- A commit with an auth part could fail with `Error::Conflict` (NEX-1002) after every retry while `Database::rekey` switched to the new keys. A realm's keys are held in 32 stripes, and the switch raised the key generation before it filled them one at a time: work staged in between took its stripe's keys, still the previous generation's, and was refused at commit as begun under the previous keys, on every retry. The switch now raises the generation while it holds one more copy of the keys, and a thread whose stripe is older than the generation reads that copy, so a commit conflicts with a re-key at most once. Reads had the same window and are covered the same way.
+
 ### Documentation
 
 - The value-files write cost measured on Linux (ext4): 1.10 MB per 267 KB save and publish with value files on and 3.31 MB off, against 1.08 to 1.09 MB and 3.87 to 4.09 MB on Windows. A trace of the write calls splits the 1.10 MB into 536 KB to the commit log (the record, and its overwrite when a checkpoint truncates it), 527 KB to value files (each value once, and once more when a file holding replaced revisions is rewritten), and 5 KB to store runs.
@@ -19,6 +31,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Tests
 
+- A unit test holds a re-key's switch open while another thread commits eight sessions; each commits. Without the fix every one failed with `Conflict`, the error a CI run of `test_a_rekey_under_steady_writes_finishes_at_its_checkpoint` had shown.
 - `write_cost_large_values` reports `wchar` on Linux, the same measure as the Windows figure, and `write_bytes` beside it, and writes mark files around the measured rounds so a trace of the write calls can split the bytes by file.
 
 ## [0.9.45] - 2026-12-16
@@ -1147,7 +1160,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.45...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.46...HEAD
+[0.9.46]: https://github.com/jamesgober/nex-db/compare/v0.9.45...v0.9.46
 [0.9.45]: https://github.com/jamesgober/nex-db/compare/v0.9.44...v0.9.45
 [0.9.44]: https://github.com/jamesgober/nex-db/compare/v0.9.43...v0.9.44
 [0.9.43]: https://github.com/jamesgober/nex-db/compare/v0.9.42...v0.9.43

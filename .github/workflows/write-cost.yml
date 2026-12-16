@@ -32,7 +32,8 @@ jobs:
       - name: Write calls by file
         run: |
           sudo apt-get install -y strace > /dev/null
-          bin=$(ls -t target/release/deps/write_cost-* | grep -v '\.d$' | head -1)
+          bin=$(cargo test --release --all-features --test write_cost --no-run 2>&1 | grep -o '(/[^)]*write_cost-[^)]*)\|(target/[^)]*write_cost-[^)]*)' | tr -d '()' | tail -1)
+          echo "binary: $bin"
           strace -f -y -qq -s 0 -e trace=write,pwrite64,writev,pwritev,pwritev2 -o "$RUNNER_TEMP/trace" \
             "$bin" --ignored --nocapture --exact write_cost_large_values
           awk -f .github/write-cost-trace.awk "$RUNNER_TEMP/trace"

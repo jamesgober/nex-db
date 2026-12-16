@@ -245,7 +245,7 @@ fn write_cost_large_values() {
         // own count covers it. The two mark files bound the measured rounds
         // for a trace of the write calls (`strace -y`), which can then split
         // the bytes by file.
-        std::fs::write(dir.with_extension("mark-start"), b"").unwrap();
+        std::fs::write(dir.with_extension("mark-start"), b"m").unwrap();
         let start = process_writes();
         let disk_start = disk_bytes();
         for i in 0..ROUNDS {
@@ -260,7 +260,7 @@ fn write_cost_large_values() {
         drop(db);
         let all = process_writes() - start;
         let disk = disk_bytes() - disk_start;
-        std::fs::write(dir.with_extension("mark-end"), b"").unwrap();
+        std::fs::write(dir.with_extension("mark-end"), b"m").unwrap();
         println!(
             "{label} 267 KB save+publish x{ROUNDS} over {PAGES} pages, then close: {:>9} B written per round",
             all / ROUNDS

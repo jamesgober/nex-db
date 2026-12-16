@@ -44,7 +44,6 @@ use std::{
     time::SystemTime,
 };
 
-use lsm_db::Lsm;
 use store::{Batch, DUE_KEYED, DUE_SEALED, META_KEYED, Store};
 
 use self::{
@@ -562,9 +561,7 @@ impl ContentEngine {
         store: lsm_db::LsmConfig,
         shares: crate::budget::Shares,
     ) -> Result<Self> {
-        let store = Store::open(Lsm::open_with(dir, store)?, collection, keys)?;
-        // lsm-db syncs what is inside the store; its name is ours to sync.
-        crate::core::fs::sync_parent(dir)?;
+        let store = Store::open(crate::core::fs::open_store(dir, store)?, collection, keys)?;
         // A store under keyed digests needs the index key.
         if store.index().is_none() && applied_is_keyed(&store)? {
             return Err(Error::KeyUnavailable);
@@ -5778,6 +5775,7 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lsm_db::Lsm;
 
     /// The shares of a database's default space under the default budget.
     fn test_shares() -> crate::budget::Shares {

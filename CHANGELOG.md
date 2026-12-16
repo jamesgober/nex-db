@@ -30,6 +30,10 @@ A content type, or a space by default, can keep only its newest revisions.
 
 - Requires wal-db 1.8. nex-db opens its commit log segmented and strict, and 1.8.0 fixes a strict open refusing a segmented log after a power cut during an append that spans two segments, and on Windows a moved log head that was not durable when the call returned. Under `--cfg outage` the crash tests now put the log's files on the simulated disk too.
 
+### Fixed
+
+- A store could lose data flushed long before after a crash and then a power cut, on Linux file systems (ext4 and XFS) as well as Windows. If the process stopped, or a directory sync failed, after lsm-db installed a new manifest by a rename and before it synced the directory, the next open read the new manifest and wiped the runs only the old one named; a power cut before the rename reached the disk then brought back the old manifest naming wiped runs, and the store did not open. nex-db now syncs each store directory before lsm-db opens it (on Windows, flushes the manifest under its name), so the rename is durable before anything is wiped, and refuses the open when that sync fails. Cost: one directory sync per store open, nothing on the write path. lsm-db 1.13.1 fixes the order of steps itself.
+
 ### Known issues
 
 - Windows only: a power cut can lose data that a checkpoint already covered. A store's flush can return before its new manifest is durable, and the checkpoint then drops the commit log records the flush covered. Linux is not affected. The fix is planned for lsm-db.
@@ -40,6 +44,7 @@ A content type, or a space by default, can keep only its newest revisions.
 
 - With no policy set, types and space settings encode to the bytes 0.9.39 wrote (golden tests); 0.9.39 itself refuses a database with the feature on as made by a newer nex-db.
 - Power cuts on the simulated disk (`--cfg outage`) during groups of commits written before one flush, as the commit pipeline writes them: every state opens with every acknowledged commit, or refuses with `LogDamaged` and a cut at the damage keeps every acknowledged commit. Of 117 states, 29 refused.
+- Power cuts on the simulated disk around a store's manifest change, with lsm-db's steps (a rename with no directory sync after it, then an open that wipes the runs the manifest does not name): with the directory synced before the open, no state loses a flushed run; without it, one does (checked, so the test cannot pass by missing the case).
 - CI fails if lsm-db's `durability` feature is ever on in nex-db's build, under the default, all, or TOTP-only feature sets. nex-db does not use it, and lsm-db before 1.13.1 can lose acknowledged writes with it and `secure_delete` both on.
 - `tests/recovery.rs`: damage in the middle of the log is `LogDamaged`; the preview reports the cut without changing the log and refuses an existing scratch directory; with the cut log in place, an open that would lose saved commits reports `Corrupt`.
 - `tests/revision_policy.rs`: the feature gate and `Keep(0)` refused; `Keep(2)` across saves, a publish that moves the protection, a revert to a removed revision refused, and a reopen; an unpublish and a publish of a recorded revision removing what they stop publishing; a narrowed policy and a 300-revision history; several revisions in one commit; a type's policy over the space's default, `set_space` and a redefinition keeping policies; a snapshot reading a removed revision as the published body and as a marked draft; a replica and a restore; a delete after removals.

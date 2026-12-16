@@ -236,7 +236,22 @@ fn database_of(store: &Path) -> Option<&Path> {
 #[cfg(any(feature = "auth", feature = "content"))]
 pub(crate) fn open_store(dir: &Path, config: lsm_db::LsmConfig) -> Result<lsm_db::Lsm> {
     settle_store(dir)?;
-    let store = lsm_db::Lsm::open_with(dir, config)?;
+    let store = lsm_db::Lsm::open_with(dir, config).map_err(|err| match err {
+        // lsm-db 1.13.2 refuses a store whose named runs are damaged while
+        // a run file it does not name may hold their data, and names the
+        // steps; nothing was removed. A missing manifest also names
+        // `rebuild_manifest`, but not that, and stays `Storage`.
+        lsm_db::Error::Corruption { reason }
+            if reason.contains("nothing was removed")
+                && reason.contains("Lsm::rebuild_manifest") =>
+        {
+            Error::StoreDamaged {
+                store: dir.to_path_buf(),
+                reason,
+            }
+        }
+        other => Error::from(other),
+    })?;
     sync_parent(dir)?;
     Ok(store)
 }

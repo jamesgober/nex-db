@@ -90,8 +90,8 @@ impl Host {
         };
         let new_database = get_bool(&mut r)?;
         let max_sessions = usize::try_from(r.u64()?).unwrap_or(usize::MAX).max(1);
-        // Checked before anything is opened: an application from another
-        // version may read every later message wrongly.
+        // Checked before anything is opened: an application that speaks
+        // other messages would read every later one wrongly.
         if r.is_empty() {
             return Err(super::older_peer(super::Peer::Application));
         }
@@ -1221,22 +1221,25 @@ mod tests {
         body
     }
 
-    /// An application from another version, or from before the hello
-    /// carried one, is refused before the auth process opens or makes a
-    /// file; the error names both versions.
+    /// An application that speaks other messages, or one from before the
+    /// hello named them, is refused before the auth process opens or makes
+    /// a file, with an error that names both sides' messages and versions.
+    /// One that speaks the same messages is served whatever its version.
     #[test]
-    fn test_a_hello_from_another_version_is_refused_before_anything_opens() {
+    fn test_the_hello_is_refused_on_its_protocol_never_its_version() {
+        use super::super::{PROTOCOL, VERSION};
+
         let dir =
             std::env::temp_dir().join(format!("nex-db-hello-{}", id_forge::ulid::Ulid::new()));
         for (version, says) in [
             (None, "before 0.9.47".to_owned()),
             (
-                Some((super::super::PROTOCOL, "0.0.1")),
-                "nex-db 0.0.1".to_owned(),
+                Some((PROTOCOL + 1, VERSION)),
+                format!("messages {} (nex-db {VERSION})", PROTOCOL + 1),
             ),
             (
-                Some((super::super::PROTOCOL + 1, super::super::VERSION)),
-                format!("messages {}", super::super::PROTOCOL + 1),
+                Some((PROTOCOL + 1, "0.0.1")),
+                format!("messages {} (nex-db 0.0.1)", PROTOCOL + 1),
             ),
         ] {
             let err = match Host::open(&hello(&dir, version)) {
@@ -1246,9 +1249,16 @@ mod tests {
             let text = err.to_string();
             assert!(matches!(err, Error::Storage { .. }), "{text}");
             assert!(text.contains(&says), "{text}");
-            assert!(text.contains(super::super::VERSION), "{text}");
+            assert!(text.contains(VERSION), "{text}");
             assert!(!dir.exists(), "{text}");
         }
+
+        // The same messages from another nex-db version: the database opens.
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = Host::open(&hello(&dir, Some((PROTOCOL, "0.0.1")))).unwrap();
+        assert!(dir.join("auth").exists());
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Before 0.8 a reply too long for a frame was not sent at all, so the

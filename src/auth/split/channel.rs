@@ -593,7 +593,7 @@ pub(crate) const HELLO_REPLY: &[u8; 8] = b"NXDBAUTH";
 pub(crate) const HELLO: &str = "the hello";
 
 /// The auth process's answer to the hello: [`HELLO_REPLY`], its protocol,
-/// and its nex-db version, which must be this program's.
+/// which must be this program's, and its nex-db version.
 pub(crate) fn read_hello_reply(r: &mut Reader<'_>) -> Result<()> {
     if r.fixed::<8>()? != *HELLO_REPLY {
         return Err(Error::corrupt(REPLY, 0));
@@ -686,15 +686,17 @@ mod tests {
         assert!(LONG_WAIT > REQUEST_WAIT * 10);
     }
 
-    /// The application takes the reply of an auth program built from its
-    /// own version, and refuses one from another version, one from before
-    /// the reply carried a version, and the error such a program answers
-    /// the hello with; each error names this program's version.
+    /// The application takes the reply of an auth program that speaks its
+    /// messages, whatever its nex-db version, and refuses one that speaks
+    /// other messages, one from before the reply named them, and the error
+    /// such a program answers the hello with; each error names this
+    /// program's messages and version.
     #[test]
-    fn test_the_hello_reply_must_come_from_the_same_version() {
+    fn test_the_hello_reply_is_refused_on_its_protocol_never_its_version() {
+        use super::super::{PROTOCOL, VERSION};
+
         let read = |body: &[u8]| read_hello_reply(&mut Reader::new(body, REPLY, 0));
-        let ours = hello_reply();
-        read(&ours).unwrap();
+        read(&hello_reply()).unwrap();
 
         let reply = |protocol: u32, version: &str| {
             let mut body = HELLO_REPLY.to_vec();
@@ -703,22 +705,29 @@ mod tests {
             wire::put_str(&mut w, version).unwrap();
             body
         };
+        // The same messages from other nex-db versions.
+        read(&reply(PROTOCOL, "0.0.1")).unwrap();
+        read(&reply(PROTOCOL, "1.2.3")).unwrap();
+
         let refused = [
             read(HELLO_REPLY).unwrap_err(),
-            read(&reply(super::super::PROTOCOL, "0.0.1")).unwrap_err(),
-            read(&reply(super::super::PROTOCOL + 1, super::super::VERSION)).unwrap_err(),
+            read(&reply(PROTOCOL + 1, VERSION)).unwrap_err(),
+            read(&reply(PROTOCOL + 1, "0.0.1")).unwrap_err(),
             hello_refused(Error::corrupt(HELLO, 40)),
         ];
         for (err, says) in refused.iter().zip([
             "before 0.9.47".to_owned(),
-            "nex-db 0.0.1".to_owned(),
-            format!("messages {}", super::super::PROTOCOL + 1),
+            format!("messages {} (nex-db {VERSION})", PROTOCOL + 1),
+            format!("messages {} (nex-db 0.0.1)", PROTOCOL + 1),
             "before 0.9.47".to_owned(),
         ]) {
             let text = err.to_string();
             assert!(matches!(err, Error::Storage { .. }), "{text}");
             assert!(text.contains(&says), "{text}");
-            assert!(text.contains(super::super::VERSION), "{text}");
+            assert!(
+                text.contains(&format!("messages {PROTOCOL} (nex-db {VERSION})")),
+                "{text}"
+            );
         }
         // Other errors from the hello pass through.
         assert!(matches!(

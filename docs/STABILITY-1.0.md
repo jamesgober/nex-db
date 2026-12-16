@@ -65,8 +65,9 @@ hold, and this draft may change.
   describe one machine; they are not limits.
 - The engine contract, which stays inside the crate.
 - The messages between the application and its auth process with split
-  auth. Both must run the same nex-db version; since 0.9.47 the hello
-  carries the version and a mismatch is refused at the open.
+  auth. Since 0.9.47 the hello carries their protocol number; two builds
+  with the same number work together, and a different number is refused at
+  the open (`docs/API.md`, Auth messages).
 - Value files (`enable_value_files`) are not for production until the
   power-cut runs on ext4 and XFS cover them; their format is lsm-db's.
 

@@ -8,19 +8,19 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [0.9.47] - 2026-12-16
 
-The application and its auth process refuse each other when they were built from different nex-db versions. No format change.
+The application and its auth process refuse each other when they speak different auth messages. No format change.
 
 ### Upgrading
 
-- Update the application and the auth program together. With `AuthMode::separate_process()` the auth process is the running program, so nothing changes. With `AuthMode::separate_process_program(path)`, a program built from another version, older ones included, is now refused at the open with `Error::Storage` naming both versions, where before it was started and its messages could be read wrongly. Databases are read and written as 0.9.46 reads and writes them, and 0.9.46 opens a database 0.9.47 has used.
+- With `AuthMode::separate_process()` nothing changes: the auth process is the running program itself. With `AuthMode::separate_process_program(path)`, restart the application and the auth program together on this release: a program from before 0.9.47 names no message protocol and is refused at the open with `Error::Storage`. After that, builds that speak the same protocol work together whatever their versions. Databases are read and written as 0.9.46 reads and writes them, and 0.9.46 opens a database 0.9.47 has used.
 
 ### Changed
 
-- The split auth hello and its reply carry the nex-db version and a message protocol number, and each process checks the other's before the auth process opens anything. A 0.9.47 application also reports an auth program from before 0.9.47 as a version mismatch, and a 0.9.47 auth program refuses an application from before 0.9.47.
+- The split auth hello and its reply carry a protocol number, the number of the message set, with the nex-db version beside it. Each process refuses the other only when the numbers differ, before the auth process opens anything, with an error that names both sides' numbers and versions. The number is 1; `docs/API.md` (Auth messages) lists each raise.
 
 ### Documentation
 
-- `docs/STABILITY-1.0.md`: the split auth messages are not covered by 1.x; both sides run the same version, and the open checks it. The open item is closed.
+- `docs/STABILITY-1.0.md`: the split auth messages are not covered by 1.x; the open checks their protocol number. The open item is closed.
 
 ## [0.9.46] - 2026-12-16
 

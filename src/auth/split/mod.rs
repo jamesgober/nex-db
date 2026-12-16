@@ -35,12 +35,19 @@ use crate::error::Result;
 pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 
 /// The number of the messages the two processes exchange. The hello and its
-/// reply carry it with the nex-db version (since 0.9.47), and each side
-/// refuses the other unless both match: no message carries a version of its
-/// own, so a program built from another version could read them wrongly.
+/// reply carry it (since 0.9.47), and each side refuses the other unless the
+/// numbers match: no message carries a version of its own, so a program
+/// that speaks other messages would read them wrongly. Two builds with the
+/// same number work together whatever their nex-db versions, so one side
+/// can be restarted on a patch release without the other.
+///
+/// Raised only when a message changes: its layout, a new message either
+/// side may send, or what one means. Each raise is listed in
+/// `docs/API.md` (Split auth).
 pub(crate) const PROTOCOL: u32 = 1;
 
-/// The nex-db version this program was built with.
+/// The nex-db version this program was built with: sent with the protocol
+/// so an error can name both sides' versions. Never compared.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The other side of the channel, as an error names it.
@@ -61,30 +68,32 @@ impl Peer {
     }
 }
 
-/// Refuse a peer whose hello or reply names another protocol or version.
+/// Refuse a peer whose hello or reply names another protocol. Its nex-db
+/// version, `version`, only goes in the error.
 pub(crate) fn check_peer(peer: Peer, protocol: u32, version: &str) -> Result<()> {
-    if protocol == PROTOCOL && version == VERSION {
+    if protocol == PROTOCOL {
         return Ok(());
     }
     let (theirs, ours) = peer.names();
     Err(crate::error::Error::storage(
         "starting the auth process",
         format!(
-            "{theirs} is nex-db {version} (messages {protocol}) and {ours} nex-db {VERSION} \
-             (messages {PROTOCOL}): build both from the same nex-db version"
+            "{theirs} speaks auth messages {protocol} (nex-db {version}) and {ours} \
+             messages {PROTOCOL} (nex-db {VERSION}): run builds that speak the same messages"
         ),
     ))
 }
 
 /// The error for a peer from before 0.9.47, whose hello or reply names no
-/// version.
+/// protocol.
 pub(crate) fn older_peer(peer: Peer) -> crate::error::Error {
     let (theirs, ours) = peer.names();
     crate::error::Error::storage(
         "starting the auth process",
         format!(
-            "{theirs} is from a nex-db version before 0.9.47 and {ours} nex-db {VERSION}: \
-             build both from the same nex-db version"
+            "{theirs} is from a nex-db version before 0.9.47, which names no auth messages, \
+             and {ours} speaks messages {PROTOCOL} (nex-db {VERSION}): restart both from \
+             builds of 0.9.47 or later"
         ),
     )
 }

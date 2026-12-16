@@ -78,9 +78,9 @@ space for one more copy of the log.
 NEX-1017: a write or sync to disk failed while the database was open, ...
 ```
 
-`Error::SyncFailed`. While the database was open, writing to disk or
-flushing to it failed: the commit log's, or a store's flush at a
-checkpoint. The database stopped taking writes at
+`Error::SyncFailed`. Writing to disk or flushing to it failed: the commit
+log's or a store's flush at a checkpoint while the database was open, or the
+sync of a store directory just before the store opened. The database stopped taking writes at
 that moment, and left the file `core/SYNC_FAILED` so that no later open
 takes it.
 
@@ -106,12 +106,18 @@ and opening the database again as it is could write on top of a gap.
 
 The open fails with `Storage` (NEX-1008), and its source says a store's run
 is not an lsm-db sorted run. lsm-db 1.12 and 1.13.0 can leave this after a
-stop and then a power cut, on every platform: a compaction installed a new
-manifest by a rename, the process stopped (or the directory sync after the
-rename failed), the next open read the new manifest and wiped the runs the
-compaction had replaced, and the power cut brought the old manifest back,
-naming the wiped runs. lsm-db 1.13.1 does not leave this, but does not
-repair a store already left this way.
+stop and then a power cut: a compaction installed a new manifest by a
+rename, the process stopped (or the directory sync after the rename failed),
+the next open read the new manifest and wiped the runs the compaction had
+replaced, and the power cut brought the old manifest back, naming the wiped
+runs. nex-db 0.9.40 on Linux and macOS, and lsm-db 1.13.1 everywhere, do not
+leave this, but neither repairs a store already left this way.
+
+These steps assume the zeroed runs are the ones such an open wiped, and the
+leftover run is the compaction's output. A run damaged another way (a
+failing disk) can still hold data that reads; moving it out drops that data.
+So keep the original directory, and compare the recovered copy with the
+newest backup before replacing anything.
 
 The compaction's output is usually still in the store directory, and holds
 everything the wiped runs held.
@@ -132,7 +138,10 @@ everything the wiped runs held.
 6. **Check for deletions coming back.** A rebuilt manifest can bring back a
    value a compaction had dropped; look for entities or accounts that were
    deleted and should stay gone, and delete them again if they are back.
-7. Only then put the copy in place of the damaged directory, keeping the
+7. **Compare** the recovered copy with the newest backup (or a replica):
+   everything the backup holds should be in the copy, unless the
+   application deleted it since.
+8. Only then put the copy in place of the damaged directory, keeping the
    damaged one.
 
 ### The worse case

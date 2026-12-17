@@ -17,7 +17,7 @@ hold, and this draft may change.
   its first open or through an explicit step. Each such step is listed in the
   changelog under "Upgrading". Every database written by 0.8.1 or later
   opens in the current version; `tests/upgrade.rs` checks it from 0.8.1
-  fixtures.
+  fixtures, and from 0.9.48 fixtures with every one-way step taken.
 
 ## What 1.x is to promise
 
@@ -122,13 +122,11 @@ backup directory holds, and every format older versions refuse.
   what an older version does when it meets one.
 - The torn group commit is decided (`dev/PLAN.md` D-186, D-197 and D-203):
   the open keeps refusing it with `LogDamaged`, and no format changes.
-
-Still open before a freeze:
-
-- **A frozen fixture per format.** `tests/upgrade.rs` opens databases 0.8.1
-  wrote. A database written by the release before 1.0, with every one-way
-  step taken, should join it, so that every 1.x release is tested against
-  it.
+- A fixture per format: databases 0.9.48 wrote with every one-way step
+  taken (`dev/PLAN.md` D-204), with a backup and a signed audit export,
+  opened and checked by `tests/upgrade.rs`. `examples/write_fixture.rs`
+  writes them; the release before 1.0 writes them again, and every 1.x
+  release is tested against those.
 
 ## Before 1.0
 

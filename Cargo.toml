@@ -145,6 +145,10 @@ loom = "0.7"
 name = "site"
 required-features = ["auth", "content"]
 
+[[example]]
+name = "write_fixture"
+required-features = ["auth", "content", "totp", "passkey", "device", "audit-export"]
+
 [[test]]
 name = "commit"
 required-features = ["auth", "content"]

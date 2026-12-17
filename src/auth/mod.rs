@@ -67,7 +67,7 @@ use crate::{
         record::{SEALED, Section, Seq},
         versions::Versions,
     },
-    engine::{Conflict, Engine, EngineId, Staged},
+    engine::{Conflict, Engine, EngineId, ShippedKey, Staged},
     error::{Error, Result},
     feed::Change,
     ids::AccountId,
@@ -2944,6 +2944,21 @@ enum Op<'a> {
     },
 }
 
+impl Op<'_> {
+    /// The account and value of an operation that writes one of the
+    /// account's private records: those sealed under its data key (the
+    /// account record, its recovery codes, its TOTP secret).
+    fn private(&self) -> Option<(AccountId, &[u8])> {
+        match self {
+            Op::CreateSealedAccount { account, value, .. }
+            | Op::UpdateAccount { account, value, .. }
+            | Op::PutRecovery { account, value, .. }
+            | Op::PutTotp { account, value, .. } => Some((*account, value)),
+            _ => None,
+        }
+    }
+}
+
 fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
     let mut r = Reader::new(body, "an auth section", seq);
     let mut ops = Vec::new();
@@ -3482,6 +3497,54 @@ impl Engine for AuthEngine {
                 | Op::PutDevice { .. }
                 | Op::Rekeyed { .. } => {}
             }
+        }
+        Ok(())
+    }
+
+    fn ship_keys(&self, seq: Seq, section: &Section<'_>, out: &mut Vec<ShippedKey>) -> Result<()> {
+        if section.collection != self.collection {
+            return Err(Error::corrupt("an auth section header", seq));
+        }
+        let unsealed = self.unsealed()?;
+        let plain;
+        let body = match (section.format, section.flags) {
+            (FORMAT_PLAIN, 0) => section.body,
+            (FORMAT, SEALED) => {
+                (plain, _) = open(&unsealed.enc, seq, section)?;
+                unpad(&plain, seq)?
+            }
+            _ => return Err(Error::corrupt("an auth section header", seq)),
+        };
+        for op in decode_ops(seq, body)? {
+            let Some((account, value)) = op.private() else {
+                continue;
+            };
+            // Records from before 0.5, and plain ones, are under no data key.
+            if value.first() != Some(&VALUE_SEALED) || key_id(value).ok() != Some(DATA_KEY_ID) {
+                continue;
+            }
+            if out.iter().any(|k| k.account == *account.as_bytes()) {
+                continue;
+            }
+            // None when the account was erased since: the replica needs no
+            // key for it.
+            if let Some(key) = unsealed.keys.get(account)? {
+                out.push(ShippedKey {
+                    account: *account.as_bytes(),
+                    key,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn take_keys(&self, keys: &[ShippedKey]) -> Result<()> {
+        let unsealed = self.unsealed()?;
+        let now = now_ms();
+        for shipped in keys {
+            unsealed
+                .keys
+                .put(AccountId::from_bytes(shipped.account), &shipped.key, now)?;
         }
         Ok(())
     }

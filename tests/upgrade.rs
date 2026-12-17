@@ -797,3 +797,123 @@ mod steps {
         assert!(nex_db::AuditExport::from_bytes(&tampered, &CLOSED.audit_key).is_err());
     }
 }
+
+/// A replica shipment 0.9.49 wrote, read by this version: a replica
+/// restored from `shipment-0.9.49-backup` receives `shipment-0.9.49.bin`
+/// (format 2, with the data keys of the accounts it writes) and reads
+/// everything in it, also once promoted. Written by
+/// `examples/write_fixture.rs`.
+mod shipment {
+    use super::TempDir;
+    use nex_db::{
+        AccountId, DEFAULT_SITE, Database, EntityId, Keys, RestorePoint, SessionSpec, SignIn,
+        Validation,
+    };
+
+    /// The test root key the fixture database was made under.
+    const ROOT_KEY: [u8; 32] = [
+        0x6e, 0x65, 0x78, 0x2d, 0x64, 0x62, 0x20, 0x66, 0x69, 0x78, 0x74, 0x75, 0x72, 0x65, 0x20,
+        0x6b, 0x65, 0x79, 0x2c, 0x20, 0x74, 0x65, 0x73, 0x74, 0x73, 0x20, 0x6f, 0x6e, 0x6c, 0x79,
+        0x21, 0x0a,
+    ];
+
+    /// What `write_fixture` printed.
+    struct Shipped {
+        name: &'static str,
+        position: u64,
+        ann: &'static str,
+        gil: &'static str,
+        eve: &'static str,
+        token: &'static str,
+        recovery: &'static str,
+        page: &'static str,
+    }
+
+    // Printed by `examples/write_fixture.rs` when it wrote the fixtures.
+    // Written by nex-db 0.9.49.
+    const SHIPPED: Shipped = Shipped {
+        name: "shipment-0.9.49",
+        position: 12,
+        ann: "01MA1H13DQADKZC205WHJHF8FC",
+        gil: "01MA1H13J1HC06XHWPH8X2BBQA",
+        eve: "01MA1H13JWJT7W54T6J4Z3M0J0",
+        token: "AQAAAOPdE39l_74Qj7UJKgnmoMy442CGzWckEVKF_dsSvudQ",
+        recovery: "smyvs-ep170",
+        page: "01MA1H13K53CY3PHM3Y90KW9WS",
+    };
+
+    fn builder(path: &std::path::Path) -> nex_db::Builder {
+        let mut key = ROOT_KEY;
+        Database::builder(path).keys(Keys::secret(&mut key))
+    }
+
+    fn account(text: &str) -> AccountId {
+        text.parse().unwrap()
+    }
+
+    /// The shipment reaches the replica's position from the backup, and
+    /// the account it creates reads there, signs in once the replica is
+    /// promoted, and is the account its session and recovery codes name.
+    #[test]
+    fn test_a_replica_receives_it_and_reads_everything_in_it() {
+        let s = &SHIPPED;
+        let dir = TempDir::new("shipment");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let replica_dir = dir.0.join("replica");
+        let _ = nex_db::restore(
+            fixtures.join(format!("{}-backup", s.name)),
+            &replica_dir,
+            RestorePoint::Latest,
+        )
+        .unwrap();
+        let bytes = std::fs::read(fixtures.join(format!("{}.bin", s.name))).unwrap();
+        assert_eq!(&bytes[..10], b"NXDBSHIP\x02\x00");
+
+        let replica = builder(&replica_dir).open_replica().unwrap();
+        let page: EntityId = s.page.parse().unwrap();
+        assert!(replica.auth().account(account(s.gil)).unwrap().is_none());
+        assert!(replica.content().get(page).unwrap().is_none());
+        let at = replica.receive(&mut bytes.as_slice()).unwrap();
+        assert_eq!(at.get(), s.position);
+        // Received again: nothing changes.
+        assert!(replica.receive(&mut bytes.as_slice()).is_err());
+        assert_eq!(replica.position().get(), s.position);
+
+        assert!(replica.auth().account(account(s.ann)).unwrap().is_some());
+        assert!(replica.auth().account(account(s.gil)).unwrap().is_some());
+        assert!(replica.auth().account(account(s.eve)).unwrap().is_none());
+        assert!(matches!(
+            replica.auth().validate(s.token).unwrap(),
+            Validation::Valid(session) if session.account() == account(s.gil)
+        ));
+        assert!(replica.content().get(page).unwrap().is_some());
+        assert!(
+            replica
+                .content()
+                .resolve(DEFAULT_SITE, "/shipped")
+                .unwrap()
+                .is_some()
+        );
+        drop(replica);
+
+        // Promoted: the directory opens as a database that writes.
+        let db = builder(&replica_dir).open().unwrap();
+        assert_eq!(db.position().get(), s.position);
+        let signs_in = |who: &str, password: &str| {
+            matches!(
+                db.auth()
+                    .sign_in(who, password, SessionSpec::web())
+                    .unwrap(),
+                SignIn::Success { .. }
+            )
+        };
+        assert!(signs_in("gil@example.com", "shipped to the replica"));
+        assert!(signs_in("ann@example.com", "correct horse battery staple"));
+        assert!(!signs_in("eve@example.com", "erased before shipping"));
+        assert!(
+            db.auth()
+                .use_recovery_code(account(s.gil), s.recovery)
+                .unwrap()
+        );
+    }
+}

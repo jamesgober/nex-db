@@ -1327,11 +1327,22 @@ impl Database {
     /// later shipments read no file; a replica behind those is shipped
     /// records read from the log, while writes wait.
     ///
+    /// The per-account data keys never travel in the log, so a shipment
+    /// also carries the data key of each account whose private records
+    /// (the account record, its TOTP secret, its recovery codes) its
+    /// commits write, sealed with the rest. Treat a shipment as the log:
+    /// one kept after the account is erased still opens the records it
+    /// holds of it, for whoever holds the root key. Shipments are written
+    /// in format 2 from 0.9.49, which replicas from before 0.9.49 refuse:
+    /// upgrade replicas before their primary.
+    ///
     /// # Errors
     ///
     /// - [`Error::ReplicaBehind`] when the log no longer holds `after` (a
     ///   checkpoint has dropped it): seed the replica again from a backup.
     /// - [`Error::Invalid`] with split auth (this process holds no root key).
+    /// - [`Error::Sealed`] when the commits to ship include an auth commit
+    ///   and the database is sealed: ship again once it is unsealed.
     /// - [`Error::Storage`] when writing to `out` fails.
     pub fn ship(&self, after: Position, out: &mut impl std::io::Write) -> Result<Position> {
         crate::replica::ship(self, after, out)
@@ -1339,6 +1350,11 @@ impl Database {
 
     pub(crate) fn core(&self) -> &Core {
         &self.inner.core
+    }
+
+    /// The engines, for a shipment to find the keys its records need.
+    pub(crate) fn registry(&self) -> &dyn Registry {
+        &self.inner.engines
     }
 
     pub(crate) fn ship_key(&self) -> Option<&[u8; 32]> {

@@ -274,6 +274,53 @@ fn test_a_replica_restarts_and_is_promoted() {
 }
 
 #[test]
+fn test_accounts_made_after_the_seed_backup_read_on_the_replica_and_after_promotion() {
+    let t = TempDir::new("account-keys");
+    let (primary, replica) = open_pair(&t);
+    let ann = primary.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let bob = primary.auth().sign_up("bob@example.com", PASSWORD).unwrap();
+    // Made and erased before it is shipped: its key is gone, and none
+    // travels.
+    let carol = primary
+        .auth()
+        .sign_up("carol@example.com", PASSWORD)
+        .unwrap();
+    primary.auth().erase_account(carol).unwrap();
+    follow(&primary, &replica);
+    assert!(replica.auth().account(ann).unwrap().is_some());
+    assert!(replica.auth().account(bob).unwrap().is_some());
+    assert!(replica.auth().account(carol).unwrap().is_none());
+
+    // An erasure reaches the replica, and takes the key there too.
+    primary.auth().erase_account(bob).unwrap();
+    follow(&primary, &replica);
+    assert!(replica.auth().account(bob).unwrap().is_none());
+
+    // The replica restarts and still reads it; promoted, ann signs in.
+    drop(replica);
+    let replica = nex_db::open_replica(t.at("replica")).unwrap();
+    assert!(replica.auth().account(ann).unwrap().is_some());
+    drop(replica);
+    let promoted = Database::open(t.at("replica")).unwrap();
+    assert!(promoted.auth().account(ann).unwrap().is_some());
+    assert!(promoted.auth().account(bob).unwrap().is_none());
+    assert!(matches!(
+        promoted
+            .auth()
+            .sign_in("ann@example.com", PASSWORD, SessionSpec::web())
+            .unwrap(),
+        SignIn::Success { .. }
+    ));
+    assert!(!matches!(
+        promoted
+            .auth()
+            .sign_in("bob@example.com", PASSWORD, SessionSpec::web())
+            .unwrap(),
+        SignIn::Success { .. }
+    ));
+}
+
+#[test]
 fn test_a_replica_behind_a_checkpoint_is_told_to_reseed() {
     let t = TempDir::new("behind");
     let primary = Database::builder(t.at("primary"))

@@ -133,6 +133,14 @@ pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     out.store_retired_runs += usage.retired_runs();
 }
 
+/// A key a replica needs and the log does not carry: an account's data key.
+pub(crate) struct ShippedKey {
+    /// The account the key seals the records of.
+    pub(crate) account: [u8; 16],
+    /// The key.
+    pub(crate) key: crypt_io::Zeroizing<[u8; 32]>,
+}
+
 /// Implemented once per engine.
 pub(crate) trait Engine: Send + Sync {
     /// The engine's fixed id.
@@ -176,6 +184,33 @@ pub(crate) trait Engine: Send + Sync {
     /// [`Error::KeyUnavailable`] when the section is sealed under a key this
     /// engine does not hold (the primary was re-keyed).
     fn readable(&self, _seq: Seq, _section: &Section<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    /// The keys a replica needs to read what `section` writes and that the
+    /// log never carries (the auth engine's per-account data keys), added
+    /// to `out`. Nothing for an engine without such keys.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sealed`] when the engine cannot open the section now, and
+    /// [`Error::Corrupt`] when it does not decode.
+    fn ship_keys(
+        &self,
+        _seq: Seq,
+        _section: &Section<'_>,
+        _out: &mut Vec<ShippedKey>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Keep keys a shipment carried, before the records that need them
+    /// apply. Keys already held are kept as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when writing a key fails.
+    fn take_keys(&self, _keys: &[ShippedKey]) -> Result<()> {
         Ok(())
     }
 

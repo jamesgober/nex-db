@@ -20,10 +20,22 @@
 //! Frame 0 holds the position the shipment continues from and a BLAKE3
 //! hash of the primary's record at that position; the replica checks it
 //! against its own last record, so it only ever extends the same history.
+//! From version 2, frame 1 holds the keys the records need that the log
+//! never carries: the per-account data keys of the accounts whose private
+//! records they write, each with its engine, collection, and the first
+//! commit that needs it:
+//!
+//! ```text
+//! keys      count u32 | count x (engine u16 | collection u32 | seq u64 |
+//!           account [16] | key [32])
+//! ```
+//!
 //! Every later frame holds one commit record. The authenticated data of a
-//! frame is the preamble and the frame's number.
+//! frame is the preamble and the frame's number. A replica reads version 1
+//! and 2; a primary writes version 2, so replicas are upgraded first.
 
 use std::{
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::Path,
     sync::{Arc, Mutex, PoisonError},
@@ -34,8 +46,9 @@ use crate::{
     core::{
         codec::{Reader, Writer},
         log::MAX_RECORD,
-        record::Seq,
+        record::{self, Seq},
     },
+    engine::{EngineId, ShippedKey},
     error::{Error, Result},
     feed::{Feed, Position},
     observe::Health,
@@ -43,7 +56,12 @@ use crate::{
 use crypt_io::{Crypt, Zeroizing};
 
 const MAGIC: &[u8; 8] = b"NXDBSHIP";
-const VERSION: u16 = 1;
+/// The version written: frame 1 holds keys (0.9.49).
+const VERSION: u16 = 2;
+/// The version before frame 1 held keys, still read.
+const VERSION_NO_KEYS: u16 = 1;
+/// One key in frame 1: engine, collection, seq, account, key.
+const KEY_ENTRY: usize = 2 + 4 + 8 + 16 + 32;
 /// Magic, version, shipment id.
 const PREAMBLE: usize = 8 + 2 + 16;
 /// Nonce and tag around each frame's plaintext.
@@ -82,10 +100,14 @@ fn key_of(db: &Database) -> Result<&[u8; 32]> {
 /// nothing new).
 pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Result<Position> {
     let key = key_of(db)?;
-    let records = db.core().shipment(after.0, SHIPMENT_BYTES)?;
-    let (_, first) = records
-        .first()
-        .ok_or(Error::ReplicaBehind { oldest: after.0 })?;
+    let mut records = db.core().shipment(after.0, SHIPMENT_BYTES)?;
+    let first = hash(
+        &records
+            .first()
+            .ok_or(Error::ReplicaBehind { oldest: after.0 })?
+            .1,
+    );
+    let keys = keys_frame(db, &mut records)?;
     let mut preamble = [0u8; PREAMBLE];
     preamble[..8].copy_from_slice(MAGIC);
     preamble[8..10].copy_from_slice(&VERSION.to_le_bytes());
@@ -99,7 +121,7 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
     {
         let mut w = Writer::new(&mut head);
         w.u64(after.0);
-        w.bytes(&hash(first));
+        w.bytes(&first);
         w.u32(count);
     }
     let mut frame = |index: u64, plain: &[u8]| -> Result<()> {
@@ -113,13 +135,63 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
             .map_err(io("writing a shipment"))
     };
     frame(0, &head)?;
+    frame(1, &keys)?;
+    drop(keys);
     let mut last = after.0;
     for (index, (seq, record)) in records.iter().enumerate().skip(1) {
-        frame(index as u64, record)?;
+        frame(index as u64 + 1, record)?;
         last = *seq;
     }
     out.flush().map_err(io("writing a shipment"))?;
     Ok(Position(last))
+}
+
+/// Frame 1 of a shipment of `records` (the first is the record the replica
+/// holds): the keys the others need on a replica. Records past the one
+/// whose keys would not fit the frame are left for the next shipment.
+fn keys_frame(db: &Database, records: &mut Vec<(Seq, Arc<[u8]>)>) -> Result<Zeroizing<Vec<u8>>> {
+    let registry = db.registry();
+    let mut keys: Vec<(EngineId, u32, Seq, ShippedKey)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    let mut end = records.len();
+    for (index, (seq, bytes)) in records.iter().enumerate().skip(1) {
+        let before = keys.len();
+        let view = record::decode(bytes, *seq)?;
+        for section in &view.sections {
+            let Some(engine) = registry.get(section.engine, section.collection) else {
+                continue;
+            };
+            engine.ship_keys(view.seq, section, &mut found)?;
+            for shipped in found.drain(..) {
+                if seen.insert((section.engine, section.collection, shipped.account)) {
+                    keys.push((section.engine, section.collection, view.seq, shipped));
+                }
+            }
+        }
+        if 4 + keys.len() * KEY_ENTRY > MAX_RECORD {
+            if index == 1 {
+                return Err(Error::invalid("shipment", "a record needs too many keys"));
+            }
+            for (engine, collection, _, shipped) in keys.drain(before..) {
+                let _ = seen.remove(&(engine, collection, shipped.account));
+            }
+            end = index;
+            break;
+        }
+    }
+    records.truncate(end);
+    let mut plain = Zeroizing::new(Vec::with_capacity(4 + keys.len() * KEY_ENTRY));
+    let mut w = Writer::new(&mut plain);
+    w.u32(u32::try_from(keys.len()).map_err(|_| Error::invalid("shipment", "too many keys"))?);
+    for (engine, collection, seq, shipped) in &keys {
+        w.u16(engine.0);
+        w.u32(*collection);
+        w.u64(*seq);
+        w.bytes(&shipped.account);
+        w.bytes(&shipped.key[..]);
+    }
+    Ok(plain)
 }
 
 /// A read replica: a database that follows another's log and serves reads.
@@ -221,6 +293,10 @@ impl Replica {
                 "its history differs from this replica's: another database",
             ));
         }
+        if frames.version != VERSION_NO_KEYS {
+            let keys = frames.keys()?;
+            self.take_keys(last.0, keys)?;
+        }
         let mut batch: Vec<Arc<[u8]>> = Vec::new();
         let mut bytes = 0;
         let mut taken = 0u32;
@@ -238,6 +314,29 @@ impl Replica {
         }
         self.commit(&mut last, batch)?;
         Ok(Position(last.0))
+    }
+
+    /// Keep the keys of a shipment's frame 1, before its records apply:
+    /// only those of commits after `held`, so a key never comes back for an
+    /// account whose erasure this replica has applied.
+    fn take_keys(&self, held: Seq, keys: Vec<(EngineId, u32, Seq, ShippedKey)>) -> Result<()> {
+        let mut by_engine: HashMap<(EngineId, u32), Vec<ShippedKey>> = HashMap::new();
+        for (engine, collection, seq, shipped) in keys {
+            if seq > held {
+                by_engine
+                    .entry((engine, collection))
+                    .or_default()
+                    .push(shipped);
+            }
+        }
+        let registry = self.db.registry();
+        for ((engine, collection), taken) in by_engine {
+            registry
+                .get(engine, collection)
+                .ok_or_else(|| engine.missing())?
+                .take_keys(&taken)?;
+        }
+        Ok(())
     }
 
     fn commit(&self, last: &mut (Seq, [u8; 32]), batch: Vec<Arc<[u8]>>) -> Result<()> {
@@ -351,6 +450,7 @@ struct Frames<'a, R: Read + ?Sized> {
     from: &'a mut R,
     key: &'a [u8; 32],
     preamble: [u8; PREAMBLE],
+    version: u16,
     index: u64,
 }
 
@@ -361,13 +461,15 @@ impl<'a, R: Read + ?Sized> Frames<'a, R> {
         if read_full(from, &mut preamble)? < PREAMBLE {
             return Err(Error::invalid("shipment", "too short"));
         }
-        if &preamble[..8] != MAGIC || preamble[8..10] != VERSION.to_le_bytes() {
+        let version = u16::from_le_bytes([preamble[8], preamble[9]]);
+        if &preamble[..8] != MAGIC || !(VERSION_NO_KEYS..=VERSION).contains(&version) {
             return Err(Error::invalid("shipment", "not a shipment of this version"));
         }
         Ok(Frames {
             from,
             key,
             preamble,
+            version,
             index: 0,
         })
     }
@@ -418,6 +520,27 @@ impl<'a, R: Read + ?Sized> Frames<'a, R> {
         r.finish()?;
         Ok((after, first, count))
     }
+
+    /// Frame 1 of a version 2 shipment: the keys its records need.
+    fn keys(&mut self) -> Result<Vec<(EngineId, u32, Seq, ShippedKey)>> {
+        let plain = self.next()?.ok_or(Error::corrupt(HEAD, 1))?;
+        let mut r = Reader::new(&plain[..], HEAD, 1);
+        let count = r.u32()? as usize;
+        if count > plain.len() / KEY_ENTRY {
+            return Err(Error::corrupt(HEAD, 1));
+        }
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            let engine = EngineId(r.u16()?);
+            let collection = r.u32()?;
+            let seq = r.u64()?;
+            let account = r.fixed()?;
+            let key = Zeroizing::new(r.fixed()?);
+            keys.push((engine, collection, seq, ShippedKey { account, key }));
+        }
+        r.finish()?;
+        Ok(keys)
+    }
 }
 
 /// The shipment reader, for fuzzing and tests: arbitrary bytes under a
@@ -431,6 +554,9 @@ pub(crate) fn fuzz(data: &[u8]) {
         return;
     };
     if frames.head().is_err() {
+        return;
+    }
+    if frames.version != VERSION_NO_KEYS && frames.keys().is_err() {
         return;
     }
     while let Ok(Some(_)) = frames.next() {}

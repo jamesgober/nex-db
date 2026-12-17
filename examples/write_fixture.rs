@@ -18,8 +18,14 @@
 //! - `steps-V-audit.bin`: a signed export of `steps-V`'s default realm's
 //!   audit chain.
 //!
-//! Then it prints the two `Written` constants for `tests/upgrade.rs`;
-//! paste them over the ones there. The test passes straight after: TOTP
+//! - `shipment-V-backup` and `shipment-V.bin`: a backup of another new
+//!   database, and the replica shipment of its commits after the backup,
+//!   for a replica restored from it (see `write_shipment`).
+//!
+//! Then it prints the two `Written` constants and the `SHIPPED` constant
+//! for `tests/upgrade.rs`; paste them over the ones there. With
+//! `--shipment <fixtures directory>` it writes and prints only the
+//! shipment fixtures. The test passes straight after: TOTP
 //! is confirmed with the previous step's code. The content is made up for
 //! the test, and the root key the databases are re-keyed to is
 //! [`ROOT_KEY`], a test key that protects nothing else.
@@ -43,8 +49,8 @@ use std::{
 
 use nex_db::{
     Action, Asset, AuditExport, CommitOptions, Database, DeviceKey, Entity, Feature, Keys, Locale,
-    PasskeyRegistration, Patch, RealmPolicy, RelyingParty, Revisions, Role, SessionSpec, SpaceSpec,
-    Type,
+    PasskeyRegistration, Patch, RealmPolicy, RelyingParty, RestorePoint, Revisions, Role,
+    SessionSpec, SpaceSpec, Type,
 };
 
 /// The root key the database is re-keyed to. A test key, made for this
@@ -57,6 +63,8 @@ pub const ROOT_KEY: [u8; 32] = [
 const ANN: (&str, &str) = ("ann@example.com", "correct horse battery staple");
 const BOB: (&str, &str) = ("bob@example.com", "staff password one");
 const DAN: (&str, &str) = ("dan@example.com", "second factor password");
+const GIL: (&str, &str) = ("gil@example.com", "shipped to the replica");
+const EVE: (&str, &str) = ("eve@example.com", "erased before shipping");
 const ORIGIN: &str = "https://example.com";
 const DEVICE_SEED: [u8; 32] = [9; 32];
 const PASSKEY_SEED: [u8; 32] = [7; 32];
@@ -66,7 +74,8 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let outcome = match args.as_slice() {
-        [dir] => write_all(Path::new(dir)),
+        [dir] => write_all(Path::new(dir)).and_then(|()| write_shipment(Path::new(dir))),
+        [flag, dir] if flag == "--shipment" => write_shipment(Path::new(dir)),
         // The stopped fixture, run as a child process that exits without
         // closing: `--stopped <database> <scratch>`.
         [flag, db, scratch] if flag == "--stopped" => {
@@ -83,7 +92,7 @@ fn main() -> ExitCode {
                 })
                 .map(|_| ())
         }
-        _ => Err("usage: write_fixture <fixtures directory>".into()),
+        _ => Err("usage: write_fixture [--shipment] <fixtures directory>".into()),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -125,6 +134,92 @@ fn write_all(dir: &Path) -> Res<()> {
         &String::from_utf8(child.stdout)?,
     );
     Ok(())
+}
+
+/// Write the shipment fixtures into `dir` and print the `SHIPPED`
+/// constant. A new database under [`ROOT_KEY`] with commit keys: an
+/// account and a published page, then the backup (`shipment-V-backup`);
+/// then an account with recovery codes and a session, an account made and
+/// erased, and a published page. A replica restored from the backup
+/// receives the shipment of the commits after it (`shipment-V.bin`) before
+/// it is written.
+fn write_shipment(dir: &Path) -> Res<()> {
+    let name = format!("shipment-{}", env!("CARGO_PKG_VERSION"));
+    let backup = dir.join(format!("{name}-backup"));
+    let shipment = dir.join(format!("{name}.bin"));
+    let scratch = dir.join(format!(".{name}-scratch"));
+    for path in [&backup, &shipment, &scratch] {
+        if path.exists() {
+            return Err(format!("{} exists", path.display()).into());
+        }
+    }
+    let written = ship_into(&backup, &shipment, &scratch);
+    std::fs::remove_dir_all(&scratch)?;
+    let values = written?;
+    println!("    // Written by nex-db {}.", env!("CARGO_PKG_VERSION"));
+    println!("    const SHIPPED: Shipped = Shipped {{");
+    println!("        name: \"{name}\",");
+    for line in values.lines() {
+        println!("        {line}");
+    }
+    println!("    }};");
+    Ok(())
+}
+
+fn ship_into(backup: &Path, shipment: &Path, scratch: &Path) -> Res<String> {
+    let open = |path: &Path| {
+        let mut root = ROOT_KEY;
+        Database::builder(path).keys(Keys::secret(&mut root))
+    };
+    let db = open(&scratch.join("primary")).open()?;
+    db.enable_commit_keys()?;
+    let ann = db.auth().sign_up(ANN.0, ANN.1)?;
+    let before = db
+        .content()
+        .create(Entity::new("page").field("title", "Before").path("/before"))?;
+    let _ = db.content().publish(before)?;
+    let _ = db.backup(backup)?;
+
+    let gil = db.auth().sign_up(GIL.0, GIL.1)?;
+    let codes = db.auth().new_recovery_codes(gil)?;
+    let token = db.auth().issue_session(gil, SessionSpec::new(days(400))?)?;
+    let eve = db.auth().sign_up(EVE.0, EVE.1)?;
+    db.auth().erase_account(eve)?;
+    let page = db.content().create(
+        Entity::new("page")
+            .field("title", "Shipped")
+            .path("/shipped"),
+    )?;
+    let _ = db.content().publish(page)?;
+
+    let replica = scratch.join("replica");
+    let _ = nex_db::restore(backup, &replica, RestorePoint::Latest)?;
+    let follower = open(&replica).open_replica()?;
+    let mut bytes = Vec::new();
+    let last = db.ship(follower.position(), &mut bytes)?;
+    if last != db.position() || follower.receive(&mut bytes.as_slice())? != last {
+        return Err("the shipment did not reach the primary's position".into());
+    }
+    if follower.auth().account(gil)?.is_none() {
+        return Err("the replica does not read the shipped account".into());
+    }
+    std::fs::write(shipment, &bytes)?;
+
+    use std::fmt::Write as _;
+    let mut v = String::new();
+    let recovery = codes.codes().next().ok_or("no recovery codes")?.to_owned();
+    writeln!(v, "position: {},", last.get())?;
+    for (field, value) in [
+        ("ann", ann.to_string()),
+        ("gil", gil.to_string()),
+        ("eve", eve.to_string()),
+        ("token", token.as_str().to_owned()),
+        ("recovery", recovery),
+        ("page", page.to_string()),
+    ] {
+        writeln!(v, "{field}: \"{value}\",")?;
+    }
+    Ok(v)
 }
 
 fn print_written(constant: &str, name: &str, values: &str) {

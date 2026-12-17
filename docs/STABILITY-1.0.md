@@ -45,8 +45,9 @@ hold, and this draft may change.
   refuses a database after that step with `NewerFormat` and changes no file.
 - A database written by the last 0.x release opens in every 1.x version.
 - Backups and signed audit exports follow the same rule: a 1.x version
-  reads what an older 1.x version wrote. Replica shipments are not frozen
-  yet (see "Replica shipments are not frozen yet").
+  reads what an older 1.x version wrote. Replica shipments too: a 1.x
+  replica reads what an older 1.x primary ships, so replicas are upgraded
+  before their primary.
 - The building blocks that own a format (wal-db for the commit log, lsm-db
   for the stores) keep it frozen for their own 1.x lines.
 
@@ -102,7 +103,7 @@ the lower one. "Read" lists the older numbers the current version still opens.
 | Release head and item | 1 | | FILE_FORMATS.md |
 | Content stores, account stores | lsm-db's (lsm-db 1.x); its version 2 manifest after `enable_value_files` | | FILE_FORMATS.md, The engine stores |
 | Backup manifest `BACKUP` | 1 | | FILE_FORMATS.md, Backups |
-| Replica shipment (not frozen yet) | 1 | | FILE_FORMATS.md, Replica shipments |
+| Replica shipment | 2 | 1 | FILE_FORMATS.md, Replica shipments |
 | Signed audit export | 1 | | FILE_FORMATS.md, Signed audit exports |
 
 ## The freeze rehearsal
@@ -124,8 +125,9 @@ backup directory holds, and every format older versions refuse.
 - The torn group commit is decided (`dev/PLAN.md` D-186, D-197 and D-203):
   the open keeps refusing it with `LogDamaged`, and no format changes.
 - A fixture per format: databases 0.9.48 wrote with every one-way step
-  taken (`dev/PLAN.md` D-204), described below. The release before 1.0
-  writes them again, and every 1.x release is tested against those.
+  taken (`dev/PLAN.md` D-204), and a replica shipment 0.9.49 wrote
+  (D-206), described below. The release before 1.0 writes them again, and
+  every 1.x release is tested against those.
 
 ## The step fixtures
 
@@ -188,17 +190,25 @@ Builds before 0.9.29 report any newer format as damage
 (`docs/RECOVERY.md`, "After going back to an older version"). Each build
 refuses at the catalog, the first file it reads.
 
-## Replica shipments are not frozen yet
+## The shipment fixture
 
-Shipment format 1 is left out of the freeze until a known issue is fixed.
-A replica cannot read an account created on its primary after the backup
-the replica was restored from: each account's record is sealed under a key
-of its own, kept in `auth/account-keys`, and a shipment does not carry
-that key. On the replica such an account reads as erased, and it stays so
-after the replica is promoted. Sessions, content, and the accounts the
-backup held are not affected. The fix may change what a shipment carries,
-so the shipment format is frozen once the fix is in, with a shipment
-fixture written by that version.
+`tests/fixtures/shipment-0.9.49-backup` is a backup of a new database with
+commit keys, an account, and a published page, and `shipment-0.9.49.bin`
+the shipment of its commits after that backup, in format 2: an account
+with recovery codes and a session, an account made and erased, and a
+published page. The two take 7 KiB. `tests/upgrade.rs` restores the backup
+as a replica, receives the shipment, reads the account, its session, and
+the page, finds the erased account gone, and promotes the replica: the
+account signs in and its recovery code works. The generator writes them
+with the step fixtures, or alone with `--shipment`:
+
+```text
+cargo run --release --features totp,passkey,device,audit-export --example write_fixture -- --shipment tests/fixtures
+```
+
+Format 1, which 0.9.48 and earlier ship, carries no account keys: a
+replica that received one cannot read an account it created (0.9.49 fixed
+this, `dev/PLAN.md` D-206). 1.x reads it as 0.9.49 does.
 
 ## Before 1.0
 

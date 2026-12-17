@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.48" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.49" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.48", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.49", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -1960,6 +1960,14 @@ assert!(replica.content().get(id)?.is_some());
   hold exactly the primary's commits; its change feed reports them.
   Receiving a shipment twice is harmless; one cut short commits the records
   that arrived whole.
+- **Account keys (0.9.49).** Each account's private records are sealed
+  under a key of its own that the log never carries, so a shipment carries
+  the key of each account whose private records its commits write, sealed
+  with the rest. The replica keeps only the keys of commits it does not
+  hold yet. Keep shipments no longer than the log: one kept after an
+  account is erased still opens what it holds of that account, for whoever
+  holds the root key. Shipments are format 2 from 0.9.49, which older
+  replicas refuse: upgrade replicas before their primary.
 - **Reads only.** Every write on a replica fails with
   `Error::ReadOnlyReplica`; scheduled publishing fires on the primary,
   whose commits the replica receives.

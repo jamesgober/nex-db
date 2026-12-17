@@ -775,7 +775,7 @@ not a file nex-db keeps; the application carries the bytes.
 
 ```text
 magic "NXDBSHIP" [8]
-version u16               1
+version u16               2 (1 before 0.9.49)
 shipment id [16]          random, new for each shipment
 frames, one after another:
     length u32            of what follows: nonce, ciphertext, and tag
@@ -793,11 +793,30 @@ least 40 and at most 16 MiB plus 40.
 
 Frame 0's plaintext is `after u64` (the position the shipment continues
 from), `hash [32]` (BLAKE3 of the primary's record at that position), and
-`count u32` (the records that follow). Every later frame holds one commit
-record, as in `LOG_FORMAT.md`. A shipment holds at most about 16 MiB of
-records. A replica refuses another magic or version, checks `hash`
-against its own record at `after`, and stops at a frame cut short; the
-records before it are committed.
+`count u32` (the records that follow). In version 2, frame 1 holds the
+keys the records need that the log never carries: the data key of each
+account whose private records (account record, recovery codes, TOTP
+secret) the records write and which the primary still holds, once each:
+
+```text
+count u32
+count entries:
+    engine u16            1, the auth engine
+    collection u32        the realm's collection
+    seq u64               the first record in the shipment that needs it
+    account [16]
+    key [32]
+```
+
+Every later frame holds one commit record, as in `LOG_FORMAT.md`. A
+shipment holds at most about 16 MiB of records, and fewer when frame 1
+would pass 16 MiB. A replica refuses another magic or a version other
+than 1 or 2, checks `hash` against its own record at `after`, writes the
+keys of frame 1 whose `seq` it does not hold yet to its own
+`auth/account-keys` (a key it holds is kept), and stops at a frame cut
+short; the records before it are committed. Version 1 has no keys frame:
+a replica reads it, but cannot read an account a version 1 shipment
+created (0.9.48 and earlier; see the changelog for 0.9.49).
 
 ## Signed audit exports
 

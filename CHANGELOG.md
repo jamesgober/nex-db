@@ -6,14 +6,31 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.49] - 2026-12-17
+
+A replica reads every account its primary creates. Replica shipments are written in format 2.
+
+### Upgrading
+
+- Upgrade replicas before their primary: a 0.9.49 replica reads format 1 and 2 shipments, a replica from before 0.9.49 refuses format 2 ("not a shipment of this version") and changes nothing.
+- A replica that followed a primary from before 0.9.49 cannot read the accounts created after its seed backup: the commits that created them were already shipped without their keys, and a later shipment carries such an account's key only with a commit that writes its private records again. Seed such a replica again from a new backup (`Database::backup`, `restore`, `open_replica`). Nothing else changes on disk; going back to 0.9.48 is possible, apart from the shipment format.
+
+### Fixed
+
+- A replica could not read an account created on its primary after the backup it was restored from, and the account stayed unreadable after the replica was promoted: each account's private records are sealed under a key of its own, kept in `auth/account-keys`, which the commit log never carries. A shipment now carries the key of each account whose private records (the account record, recovery codes, a TOTP secret) its commits write, sealed under the shipment key with the rest, and the replica keeps it before those commits apply. It keeps only the keys of commits it does not hold yet, so a key never comes back for an account it has seen erased (`dev/PLAN.md` D-206).
+
+### Changed
+
+- Shipments are written in format 2: frame 1 holds the keys (`docs/FILE_FORMATS.md`, Replica shipments). `Database::ship` opens the auth sections of the commits it ships to find them, and fails with `Sealed` while the database is sealed if one of them is an auth commit. COST_LINE
+- A shipment holds keys of the accounts it writes: keep shipments no longer than the log. One kept after an account is erased still opens what it holds of that account, for whoever holds the root key.
+- Replica shipments are part of the format freeze (`docs/STABILITY-1.0.md`).
+
 ### Tests
 
 - Databases 0.9.48 wrote with every one-way step taken open in this version, one closed and one stopped without closing: commit keys and every feature but value files enabled, a re-key to a key the caller holds, a bound device and a device-bound session, a second factor of each kind, a released and a scheduled release, an asset and a variant, a keyed commit, a translation, a revision policy, draft references, and a value in a value file all read back, and writes after the upgrade survive a reopen. The backup `enable_value_files` took restores, and the signed audit export verifies (`tests/upgrade.rs`). `examples/write_fixture.rs` writes all four with one command, given in `docs/STABILITY-1.0.md` with their size (222 KiB); the release before 1.0 writes them again. Releases from before each step, built from their tags, refuse the databases without changing a file (`docs/STABILITY-1.0.md`, The step fixtures).
 - The step fixtures' TOTP check passes straight after `write_fixture` runs: the generator confirms the factor with the previous 30-second step's code, so the test's code is always for a later step. The fixtures were written again with it.
-
-### Known issues
-
-- A replica cannot read an account created on its primary after the backup it was restored from, and the account stays unreadable after the replica is promoted: shipments do not carry the key each account's record is sealed under (`auth/account-keys`). Sessions, content, and the accounts in the backup are not affected. Replica shipments are left out of the format freeze until it is fixed (`docs/STABILITY-1.0.md`).
+- A shipment 0.9.49 wrote reaches a replica restored from the backup it continues, and the replica reads everything in it, also once promoted: an account and its session and recovery codes, an erased account gone, and a page (`tests/upgrade.rs`, `tests/fixtures/shipment-0.9.49*`, 7 KiB). `examples/write_fixture.rs --shipment` writes them.
+- A replica reads accounts created after its seed backup, finds an account erased on the primary gone, and the promoted database signs them in (`tests/replica.rs`). A benchmark of shipments of auth commits, `replica/ship_receive_100_auth`.
 
 ## [0.9.48] - 2026-12-16
 
@@ -1197,7 +1214,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.48...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.49...HEAD
+[0.9.49]: https://github.com/jamesgober/nex-db/compare/v0.9.48...v0.9.49
 [0.9.48]: https://github.com/jamesgober/nex-db/compare/v0.9.47...v0.9.48
 [0.9.47]: https://github.com/jamesgober/nex-db/compare/v0.9.46...v0.9.47
 [0.9.46]: https://github.com/jamesgober/nex-db/compare/v0.9.45...v0.9.46

@@ -201,6 +201,7 @@ What a first production deploy on a shared host needs.
 - [x] lsm-db 1.4 (its data-safety fixes: no run deleted without a manifest, a directory lock, a checked footer, no stale write-ahead log replay), in 0.8.1.
 - [x] Seal the audit chain once crypt-io offers deterministic sealing (0.9.31, D-173).
 - [x] Format freeze rehearsal; documentation complete; `docs/STABILITY-1.0.md` drafted (after 0.9.45, D-198). Fixtures with every one-way step taken, written by 0.9.48 and `examples/write_fixture.rs`, opened by `tests/upgrade.rs` (D-204); the release before 1.0 writes them again.
+- [ ] A replica reads accounts created on its primary after its seed backup: shipments do not carry the per-account keys (`auth/account-keys`), so such an account reads as erased on the replica and after its promotion (found while adding a shipment fixture, D-205). Replica shipments stay out of the format freeze until it is fixed; then a shipment fixture is written by the fixed version.
 - **Exit:** every 0.8 database opens, and a downgrade is refused cleanly.
   - [x] Tested from 0.8.1 fixtures, closed and stopped without closing; 0.8.1 refuses an upgraded database without changing a file, with a message `docs/RECOVERY.md` explains (D-190).
 

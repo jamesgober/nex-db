@@ -19,11 +19,10 @@
 //!   audit chain.
 //!
 //! Then it prints the two `Written` constants for `tests/upgrade.rs`;
-//! paste them over the ones there. Run the test a few minutes later: the
-//! fixture's TOTP code check takes a code for a later 30-second step than
-//! the one the generator confirmed. The
-//! content is made up for the test, and the root key the databases are
-//! re-keyed to is [`ROOT_KEY`], a test key that protects nothing else.
+//! paste them over the ones there. The test passes straight after: TOTP
+//! is confirmed with the previous step's code. The content is made up for
+//! the test, and the root key the databases are re-keyed to is
+//! [`ROOT_KEY`], a test key that protects nothing else.
 //!
 //! The steps, in order: commit keys and every `Feature` but value files
 //! enabled; accounts in two realms (one with a listing budget), a session,
@@ -175,8 +174,17 @@ fn write(dir: &Path, backup: &Path, audit: &Path, stop: bool) -> Res<String> {
     let dan = auth.sign_up(DAN.0, DAN.1)?;
     let enrollment = auth.add_totp(dan)?;
     let secret = base32_decode(&enrollment.secret());
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let code = format!("{:06}", crypt_io::otp::totp(&secret, now, 6)?);
+    // Confirmed with the previous step's code (inside the one step of drift
+    // a check allows), so the step the test signs in with is later than the
+    // last one taken even straight after this run. Not in a step's last two
+    // seconds, so the check runs in the step the code was made for.
+    let mut now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    if now.as_secs() % 30 >= 28 {
+        std::thread::sleep(Duration::from_secs(3));
+        now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    }
+    let previous = now.as_secs() - 30;
+    let code = format!("{:06}", crypt_io::otp::totp(&secret, previous, 6)?);
     if !auth.confirm_totp(dan, &code)? {
         return Err("the TOTP code was refused".into());
     }

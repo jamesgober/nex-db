@@ -44,8 +44,9 @@ hold, and this draft may change.
   step (such as `Database::enable`), off by default. An older 1.x version
   refuses a database after that step with `NewerFormat` and changes no file.
 - A database written by the last 0.x release opens in every 1.x version.
-- Backups, the replica stream, and signed audit exports follow the same
-  rule: a 1.x version reads what an older 1.x version wrote.
+- Backups and signed audit exports follow the same rule: a 1.x version
+  reads what an older 1.x version wrote. Replica shipments are not frozen
+  yet (see "Replica shipments are not frozen yet").
 - The building blocks that own a format (wal-db for the commit log, lsm-db
   for the stores) keep it frozen for their own 1.x lines.
 
@@ -101,7 +102,7 @@ the lower one. "Read" lists the older numbers the current version still opens.
 | Release head and item | 1 | | FILE_FORMATS.md |
 | Content stores, account stores | lsm-db's (lsm-db 1.x); its version 2 manifest after `enable_value_files` | | FILE_FORMATS.md, The engine stores |
 | Backup manifest `BACKUP` | 1 | | FILE_FORMATS.md, Backups |
-| Replica shipment | 1 | | FILE_FORMATS.md, Replica shipments |
+| Replica shipment (not frozen yet) | 1 | | FILE_FORMATS.md, Replica shipments |
 | Signed audit export | 1 | | FILE_FORMATS.md, Signed audit exports |
 
 ## The freeze rehearsal
@@ -145,6 +146,10 @@ or later, for the `device` feature), which prints the values
 cargo run --release --features totp,passkey,device,audit-export --example write_fixture -- tests/fixtures
 ```
 
+The test passes straight after a run: the generator confirms the TOTP
+factor with the previous 30-second step's code, so the code the test signs
+in with is for a later step than the last one taken, however soon it runs.
+
 `tests/upgrade.rs` opens a copy of each database, checks that what every
 step wrote reads back, takes the one-time steps once, writes, and checks
 again after two reopens. It restores the backup, verifies the export, and
@@ -182,6 +187,18 @@ databases. None changed a file but `LOCK`:
 Builds before 0.9.29 report any newer format as damage
 (`docs/RECOVERY.md`, "After going back to an older version"). Each build
 refuses at the catalog, the first file it reads.
+
+## Replica shipments are not frozen yet
+
+Shipment format 1 is left out of the freeze until a known issue is fixed.
+A replica cannot read an account created on its primary after the backup
+the replica was restored from: each account's record is sealed under a key
+of its own, kept in `auth/account-keys`, and a shipment does not carry
+that key. On the replica such an account reads as erased, and it stays so
+after the replica is promoted. Sessions, content, and the accounts the
+backup held are not affected. The fix may change what a shipment carries,
+so the shipment format is frozen once the fix is in, with a shipment
+fixture written by that version.
 
 ## Before 1.0
 

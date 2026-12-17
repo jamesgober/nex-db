@@ -43,7 +43,12 @@ impl AuthMode {
 
     /// As [`separate_process`](Self::separate_process), started from
     /// `program` instead of the running program. Its `main` calls
-    /// [`serve_auth_process`](crate::serve_auth_process) the same way.
+    /// [`serve_auth_process`](crate::serve_auth_process) the same way, and
+    /// it must speak the same auth messages, which builds of 0.9.47 or later
+    /// with the same protocol number do whatever their versions: the open
+    /// fails with [`Error::Storage`](crate::Error::Storage), naming both
+    /// sides' numbers and versions, when it does not. A program from before
+    /// 0.9.47 names no number and is refused.
     #[cfg(feature = "split-auth")]
     #[cfg_attr(docsrs, doc(cfg(feature = "split-auth")))]
     #[must_use]

@@ -64,6 +64,10 @@ hold, and this draft may change.
 - Performance figures. The benchmarks and the figures in `docs/API.md`
   describe one machine; they are not limits.
 - The engine contract, which stays inside the crate.
+- The messages between the application and its auth process with split
+  auth. Since 0.9.47 the hello carries their protocol number; two builds
+  with the same number work together, and a different number is refused at
+  the open (`docs/API.md`, Auth messages).
 - Value files (`enable_value_files`) are not for production until the
   power-cut runs on ext4 and XFS cover them; their format is lsm-db's.
 
@@ -119,12 +123,6 @@ backup directory holds, and every format older versions refuse.
 
 Still open before a freeze:
 
-- **Split auth messages.** The application process and the auth process
-  exchange messages that carry no version, and
-  `AuthMode::separate_process_program(path)` can start a program built from
-  another version. Until the hello carries the version and a mismatch is
-  refused, both must be built from the same nex-db version. This needs a
-  code change.
 - **The torn group commit** (`dev/PLAN.md` D-186 and D-197). The chosen
   design changes none of nex-db's formats; it uses wal-db's `synced` file,
   behind a wal-db setting that is off by default.

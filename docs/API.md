@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.46" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.47" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.46", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.47", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -1081,9 +1081,8 @@ returns `Ok`.
 
 With the `split-auth` feature, `Database::builder(dir).auth(AuthMode::separate_process())`
 runs the auth engines in a process of their own, started from the running
-program (or from `AuthMode::separate_process_program(path)`, which must be
-built from the same nex-db version: the messages between the two processes
-carry no version, and none is checked). That process
+program (or from `AuthMode::separate_process_program(path)`, which must
+speak the same messages: see "Auth messages" below). That process
 loads the root key, holds the sessions, the account stores, and the password
 hashes, and seals and opens the auth parts of the log. The application
 process keeps the commit log, the catalog, and the content engine, and holds
@@ -1147,6 +1146,27 @@ process to recover. Split mode keeps auth keys and state out of the
 application's memory; it does not keep files from a process running as the
 same user, so a key file in the directory (`Keys::in_directory`) stays as
 readable as before.
+
+#### Auth messages
+
+The two processes exchange messages that carry no version of their own.
+Since 0.9.47 the hello and its reply carry a protocol number, the number of
+the message set, with the nex-db version beside it. Each side refuses the
+other when the numbers differ, before the auth process opens anything: the
+open fails with `Error::Storage`, and the text names both sides' numbers and
+versions. Builds with the same number work together whatever their versions,
+so one side can be restarted on a patch release without the other. The
+number is raised only when a message changes.
+
+A program from before 0.9.47 names no number. A 0.9.47 or later
+application reports one as a mismatch, and a 0.9.47 or later auth program
+refuses an application from before 0.9.47. Restart both sides from builds
+of 0.9.47 or later together. With `AuthMode::separate_process()` the auth
+process is the running program itself, so the two always match.
+
+| protocol | nex-db | messages |
+|---|---|---|
+| 1 | 0.9.47 | the messages as of 0.9.47, unchanged from 0.9.46 |
 
 ## The content engine
 

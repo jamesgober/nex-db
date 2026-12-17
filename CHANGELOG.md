@@ -6,6 +6,22 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.47] - 2026-12-16
+
+The application and its auth process refuse each other when they speak different auth messages. No format change.
+
+### Upgrading
+
+- With `AuthMode::separate_process()` nothing changes: the auth process is the running program itself. With `AuthMode::separate_process_program(path)`, restart the application and the auth program together on this release: a program from before 0.9.47 names no message protocol and is refused at the open with `Error::Storage`. After that, builds that speak the same protocol work together whatever their versions. Databases are read and written as 0.9.46 reads and writes them, and 0.9.46 opens a database 0.9.47 has used.
+
+### Changed
+
+- The split auth hello and its reply carry a protocol number, the number of the message set, with the nex-db version beside it. Each process refuses the other only when the numbers differ, before the auth process opens anything, with an error that names both sides' numbers and versions. The number is 1; `docs/API.md` (Auth messages) lists each raise.
+
+### Documentation
+
+- `docs/STABILITY-1.0.md`: the split auth messages are not covered by 1.x; the open checks their protocol number. The open item is closed.
+
 ## [0.9.46] - 2026-12-16
 
 A re-key no longer makes commits fail while it switches keys. No format change.
@@ -1160,7 +1176,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.46...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.47...HEAD
+[0.9.47]: https://github.com/jamesgober/nex-db/compare/v0.9.46...v0.9.47
 [0.9.46]: https://github.com/jamesgober/nex-db/compare/v0.9.45...v0.9.46
 [0.9.45]: https://github.com/jamesgober/nex-db/compare/v0.9.44...v0.9.45
 [0.9.44]: https://github.com/jamesgober/nex-db/compare/v0.9.43...v0.9.44

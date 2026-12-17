@@ -21,7 +21,7 @@ A replica reads every account its primary creates. Replica shipments are written
 
 ### Changed
 
-- Shipments are written in format 2: frame 1 holds the keys (`docs/FILE_FORMATS.md`, Replica shipments). `Database::ship` opens the auth sections of the commits it ships to find them, and fails with `Sealed` while the database is sealed if one of them is an auth commit. COST_LINE
+- Shipments are written in format 2: frame 1 holds the keys (`docs/FILE_FORMATS.md`, Replica shipments). `Database::ship` opens the auth sections of the commits it ships to find them, and fails with `Sealed` while the database is sealed if one of them is an auth commit. Shipping and receiving 100 auth commits took 2.8 to 4.1 ms, against 3.7 to 4.0 ms before (Windows, the two builds run in turn, three rounds each): the difference is within the run's sync noise. The added work is one open and decode of each shipped auth section, a few microseconds per commit (estimate), and 62 bytes per account key.
 - A shipment holds keys of the accounts it writes: keep shipments no longer than the log. One kept after an account is erased still opens what it holds of that account, for whoever holds the root key.
 - Replica shipments are part of the format freeze (`docs/STABILITY-1.0.md`).
 

@@ -14,14 +14,23 @@ static GLOBAL: ModAlloc = ModAlloc::new();
 
 const ROUNDS: u64 = 1_000;
 
-/// Allocations `f` makes over [`ROUNDS`] calls, after one call to warm up.
+/// Allocations `f` makes over [`ROUNDS`] calls, after one call to warm up:
+/// the fewest of three windows. The count is of the whole process, so a
+/// background thread that runs during one window (a scheduler, a busy
+/// machine's late wake-up) adds to it; an allocation per call shows in
+/// every window.
 fn allocations(mut f: impl FnMut()) -> u64 {
     f();
-    let profiler = Profiler::start();
-    for _ in 0..ROUNDS {
-        f();
-    }
-    profiler.stop().alloc_count
+    (0..3)
+        .map(|_| {
+            let profiler = Profiler::start();
+            for _ in 0..ROUNDS {
+                f();
+            }
+            profiler.stop().alloc_count
+        })
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -55,18 +64,12 @@ fn split() {
             .auth()
             .issue_session(account, SessionSpec::web())
             .unwrap();
-        // The count is of the whole process, and 1,000 round trips give the
-        // watchdog and the scheduler time to run: the fewest of three
-        // windows (an allocation per check shows in every one).
-        let validate = (0..3)
-            .map(|_| {
-                allocations(|| {
-                    let v = db.auth().validate(token.as_str()).unwrap();
-                    assert!(matches!(v, Validation::Valid(_)));
-                })
-            })
-            .min()
-            .unwrap_or(u64::MAX);
+        // 1,000 round trips give the watchdog and the scheduler time to
+        // run, which the fewest of three windows leaves out.
+        let validate = allocations(|| {
+            let v = db.auth().validate(token.as_str()).unwrap();
+            assert!(matches!(v, Validation::Valid(_)));
+        });
         println!("allocations per {ROUNDS} split reads: validate {validate}");
         assert_eq!(validate, 0, "a split validate allocates");
     }

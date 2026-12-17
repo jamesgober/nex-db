@@ -91,9 +91,11 @@ fn state(db: &Database, id: ReleaseId) -> ReleaseState {
     db.content().release(id).unwrap().unwrap().state().clone()
 }
 
-/// Wait up to 10 s for release `id` to leave its schedule.
+/// The state of release `id` once it is no longer scheduled, waiting up to
+/// a minute: a run of several MiB of drafts in a debug build on a busy
+/// machine can take most of ten seconds.
 fn settled(db: &Database, id: ReleaseId) -> ReleaseState {
-    for _ in 0..200 {
+    for _ in 0..1_200 {
         let now = state(db, id);
         if !matches!(now, ReleaseState::Scheduled { .. }) {
             return now;

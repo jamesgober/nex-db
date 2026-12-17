@@ -2959,6 +2959,24 @@ impl Op<'_> {
     }
 }
 
+/// Add to `out` each account `ops` write a private record of under its data
+/// key: the keys a replica needs for them. An account repeated in a row is
+/// added once; a shipment drops the other repeats.
+fn note_keyed(ops: &[Op<'_>], out: &mut Vec<[u8; 16]>) {
+    for op in ops {
+        let Some((account, value)) = op.private() else {
+            continue;
+        };
+        // Records from before 0.5, and plain ones, are under no data key.
+        if value.first() != Some(&VALUE_SEALED) || key_id(value).ok() != Some(DATA_KEY_ID) {
+            continue;
+        }
+        if out.last() != Some(account.as_bytes()) {
+            out.push(*account.as_bytes());
+        }
+    }
+}
+
 fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
     let mut r = Reader::new(body, "an auth section", seq);
     let mut ops = Vec::new();
@@ -3195,25 +3213,16 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
     Ok(ops)
 }
 
-impl Engine for AuthEngine {
-    fn id(&self) -> EngineId {
-        EngineId::AUTH
-    }
-
-    fn name(&self) -> &'static str {
-        "auth"
-    }
-
-    fn format(&self) -> u16 {
-        FORMAT
-    }
-
-    fn define(&self, definition: &[u8]) -> Result<()> {
-        // A realm's definition is its policy; empty for the defaults.
-        realm::RealmPolicy::decode(definition).map(|_| ())
-    }
-
-    fn apply(&self, seq: Seq, section: &Section<'_>, changes: &mut Vec<Change>) -> Result<()> {
+impl AuthEngine {
+    /// Apply `section`; with `accounts`, also note the accounts whose data
+    /// keys a replica needs for it ([`Engine::apply_noting`]).
+    fn apply_section(
+        &self,
+        seq: Seq,
+        section: &Section<'_>,
+        changes: &mut Vec<Change>,
+        accounts: Option<&mut Vec<[u8; 16]>>,
+    ) -> Result<()> {
         if section.collection != self.collection {
             return Err(Error::corrupt("an auth section header", seq));
         }
@@ -3243,6 +3252,9 @@ impl Engine for AuthEngine {
             _ => return Err(Error::corrupt("an auth section header", seq)),
         };
         let ops = decode_ops(seq, body)?;
+        if let Some(accounts) = accounts {
+            note_keyed(&ops, accounts);
+        }
 
         // Account changes: one batch with the applied mark, skipped when the
         // store already holds this seq.
@@ -3500,8 +3512,46 @@ impl Engine for AuthEngine {
         }
         Ok(())
     }
+}
 
-    fn ship_keys(&self, seq: Seq, section: &Section<'_>, out: &mut Vec<ShippedKey>) -> Result<()> {
+impl Engine for AuthEngine {
+    fn id(&self) -> EngineId {
+        EngineId::AUTH
+    }
+
+    fn name(&self) -> &'static str {
+        "auth"
+    }
+
+    fn format(&self) -> u16 {
+        FORMAT
+    }
+
+    fn define(&self, definition: &[u8]) -> Result<()> {
+        // A realm's definition is its policy; empty for the defaults.
+        realm::RealmPolicy::decode(definition).map(|_| ())
+    }
+
+    fn apply(&self, seq: Seq, section: &Section<'_>, changes: &mut Vec<Change>) -> Result<()> {
+        self.apply_section(seq, section, changes, None)
+    }
+
+    fn apply_noting(
+        &self,
+        seq: Seq,
+        section: &Section<'_>,
+        changes: &mut Vec<Change>,
+        accounts: &mut Vec<[u8; 16]>,
+    ) -> Result<()> {
+        self.apply_section(seq, section, changes, Some(accounts))
+    }
+
+    fn keyed_accounts(
+        &self,
+        seq: Seq,
+        section: &Section<'_>,
+        accounts: &mut Vec<[u8; 16]>,
+    ) -> Result<()> {
         if section.collection != self.collection {
             return Err(Error::corrupt("an auth section header", seq));
         }
@@ -3515,27 +3565,12 @@ impl Engine for AuthEngine {
             }
             _ => return Err(Error::corrupt("an auth section header", seq)),
         };
-        for op in decode_ops(seq, body)? {
-            let Some((account, value)) = op.private() else {
-                continue;
-            };
-            // Records from before 0.5, and plain ones, are under no data key.
-            if value.first() != Some(&VALUE_SEALED) || key_id(value).ok() != Some(DATA_KEY_ID) {
-                continue;
-            }
-            if out.iter().any(|k| k.account == *account.as_bytes()) {
-                continue;
-            }
-            // None when the account was erased since: the replica needs no
-            // key for it.
-            if let Some(key) = unsealed.keys.get(account)? {
-                out.push(ShippedKey {
-                    account: *account.as_bytes(),
-                    key,
-                });
-            }
-        }
+        note_keyed(&decode_ops(seq, body)?, accounts);
         Ok(())
+    }
+
+    fn account_key(&self, account: [u8; 16]) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        self.unsealed()?.keys.get(AccountId::from_bytes(account))
     }
 
     fn take_keys(&self, keys: &[ShippedKey]) -> Result<()> {

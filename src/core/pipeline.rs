@@ -45,11 +45,11 @@ use super::{
     fs::{self, DirLock},
     log::{CommitLog, MAX_RECORD},
     record::{self, Class, Kind, RecordView, RecordWriter, Seq},
-    ship::ShipBuffer,
+    ship::{Kept, ShipBuffer},
     turn::{Stop, Turnstile},
 };
 use crate::{
-    engine::{Engine, EngineId, Registry, Staged},
+    engine::{Engine, EngineId, Registry, ShipNote, Staged},
     error::{Error, Result},
     feed::{Change, FeedLog},
 };
@@ -718,11 +718,16 @@ impl Core {
         self.order
             .complete(seq, || {
                 let mut changes = Vec::new();
-                record::decode(bytes, 0)
-                    .and_then(|view| self.apply_record(engines, &view, &mut changes))?;
+                // Read once: a record the buffer keeps always has its notes.
+                let mut notes = self.ship.is_on().then(Vec::new);
+                record::decode(bytes, 0).and_then(|view| {
+                    self.apply_record(engines, &view, &mut changes, notes.as_mut())
+                })?;
                 // In commit order, before the commit is visible.
                 self.feed.push(seq, changes);
-                self.ship.push(seq, bytes);
+                if let Some(notes) = notes {
+                    self.ship.push(seq, bytes, notes);
+                }
                 Ok(())
             })
             .map_err(|stop| self.stopped(stop))?;
@@ -850,15 +855,17 @@ impl Core {
     /// ship buffer when it holds `from`, otherwise read from the log while
     /// writes wait. The first call starts the buffer. Stops once about
     /// `max_bytes` of records are taken (always at least one after `from`,
-    /// when there is one).
+    /// when there is one). True with them when they came from the buffer,
+    /// with the accounts each needs the keys of; records read from the log
+    /// carry no notes.
     ///
     /// # Errors
     ///
     /// [`Error::ReplicaBehind`] when the log no longer holds `from`.
-    pub(crate) fn shipment(&self, from: Seq, max_bytes: usize) -> Result<Vec<(Seq, Arc<[u8]>)>> {
+    pub(crate) fn shipment(&self, from: Seq, max_bytes: usize) -> Result<(Vec<Kept>, bool)> {
         self.ship.start();
-        let mut records = match self.ship.from(from) {
-            Some(records) => records,
+        let (mut records, noted) = match self.ship.from(from) {
+            Some(records) => (records, true),
             None => {
                 let frozen = self.freeze()?;
                 let mut records = Vec::new();
@@ -867,7 +874,7 @@ impl Core {
                     let seq = record::decode(bytes, at)?.seq;
                     let _ = oldest.get_or_insert(seq);
                     if seq >= from {
-                        records.push((seq, Arc::<[u8]>::from(bytes)));
+                        records.push((seq, Arc::<[u8]>::from(bytes), None));
                     }
                     Ok(())
                 })?;
@@ -876,12 +883,12 @@ impl Core {
                         oldest: oldest.unwrap_or(frozen.last()),
                     });
                 }
-                records
+                (records, false)
             }
         };
         let mut total = 0;
         let mut keep = 0;
-        for (i, (_, bytes)) in records.iter().enumerate() {
+        for (i, (_, bytes, _)) in records.iter().enumerate() {
             total += bytes.len();
             keep = i + 1;
             if i >= 1 && total >= max_bytes {
@@ -889,7 +896,7 @@ impl Core {
             }
         }
         records.truncate(keep);
-        Ok(records)
+        Ok((records, noted))
     }
 
     /// The last record in the log, with its sequence number: what a replica
@@ -989,7 +996,7 @@ impl Core {
             }
             // Changes replayed at open are not fed: a feed starts after
             // the last recovered commit.
-            self.apply_record(engines, &view, &mut Vec::new())
+            self.apply_record(engines, &view, &mut Vec::new(), None)
         })?;
         if !defined_later.is_empty() {
             return Err(Error::corrupt("the commit log (records missing)", first));
@@ -1003,13 +1010,17 @@ impl Core {
         Ok((last, last_ms))
     }
 
-    /// Hand each section of a decoded record to its engine.
+    /// Hand each section of a decoded record to its engine. With `notes`,
+    /// add the accounts whose keys a replica needs for it
+    /// ([`Engine::apply_noting`](crate::engine::Engine::apply_noting)).
     fn apply_record(
         &self,
         engines: &dyn Registry,
         view: &RecordView<'_>,
         changes: &mut Vec<Change>,
+        mut notes: Option<&mut Vec<ShipNote>>,
     ) -> Result<()> {
+        let mut accounts = Vec::new();
         for section in &view.sections {
             let catalog_section = section.engine == EngineId::CATALOG;
             if catalog_section != (view.kind == Kind::Catalog) {
@@ -1023,7 +1034,17 @@ impl Core {
             }
             let engine = self.engine(engines, section.engine, section.collection)?;
             debug_assert_eq!(engine.id(), section.engine);
-            engine.apply(view.seq, section, changes)?;
+            match notes.as_deref_mut() {
+                None => engine.apply(view.seq, section, changes)?,
+                Some(notes) => {
+                    engine.apply_noting(view.seq, section, changes, &mut accounts)?;
+                    notes.extend(accounts.drain(..).map(|account| ShipNote {
+                        engine: section.engine,
+                        collection: section.collection,
+                        account,
+                    }));
+                }
+            }
             // A collection the catalog just defined (or redefined) gets its
             // engine before any section of it arrives.
             if catalog_section {

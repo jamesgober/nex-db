@@ -47,8 +47,9 @@ use crate::{
         codec::{Reader, Writer},
         log::MAX_RECORD,
         record::{self, Seq},
+        ship::Kept,
     },
-    engine::{EngineId, ShippedKey},
+    engine::{EngineId, ShipNote, ShippedKey},
     error::{Error, Result},
     feed::{Feed, Position},
     observe::Health,
@@ -100,14 +101,14 @@ fn key_of(db: &Database) -> Result<&[u8; 32]> {
 /// nothing new).
 pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Result<Position> {
     let key = key_of(db)?;
-    let mut records = db.core().shipment(after.0, SHIPMENT_BYTES)?;
+    let (mut records, noted) = db.core().shipment(after.0, SHIPMENT_BYTES)?;
     let first = hash(
         &records
             .first()
             .ok_or(Error::ReplicaBehind { oldest: after.0 })?
             .1,
     );
-    let keys = keys_frame(db, &mut records)?;
+    let keys = keys_frame(db, &mut records, noted)?;
     let mut preamble = [0u8; PREAMBLE];
     preamble[..8].copy_from_slice(MAGIC);
     preamble[8..10].copy_from_slice(&VERSION.to_le_bytes());
@@ -138,7 +139,7 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
     frame(1, &keys)?;
     drop(keys);
     let mut last = after.0;
-    for (index, (seq, record)) in records.iter().enumerate().skip(1) {
+    for (index, (seq, record, _)) in records.iter().enumerate().skip(1) {
         frame(index as u64 + 1, record)?;
         last = *seq;
     }
@@ -147,26 +148,52 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
 }
 
 /// Frame 1 of a shipment of `records` (the first is the record the replica
-/// holds): the keys the others need on a replica. Records past the one
-/// whose keys would not fit the frame are left for the next shipment.
-fn keys_frame(db: &Database, records: &mut Vec<(Seq, Arc<[u8]>)>) -> Result<Zeroizing<Vec<u8>>> {
+/// holds): the keys the others need on a replica. With `noted`, the
+/// records came from the ship buffer with the accounts each needs;
+/// otherwise each section is opened to find them (the log holds no
+/// section under keys a finished re-key dropped, past the record the
+/// replica holds). Records past the one whose keys would not fit the
+/// frame are left for the next shipment.
+fn keys_frame(db: &Database, records: &mut Vec<Kept>, noted: bool) -> Result<Zeroizing<Vec<u8>>> {
     let registry = db.registry();
     let mut keys: Vec<(EngineId, u32, Seq, ShippedKey)> = Vec::new();
     let mut seen = HashSet::new();
     let mut found = Vec::new();
+    let mut accounts = Vec::new();
     let mut end = records.len();
-    for (index, (seq, bytes)) in records.iter().enumerate().skip(1) {
+    for (index, (seq, bytes, notes)) in records.iter().enumerate().skip(1) {
         let before = keys.len();
-        let view = record::decode(bytes, *seq)?;
-        for section in &view.sections {
-            let Some(engine) = registry.get(section.engine, section.collection) else {
+        if noted {
+            found.extend(notes.iter().flat_map(|n| n.iter().copied()));
+        } else {
+            let view = record::decode(bytes, *seq)?;
+            for section in &view.sections {
+                let Some(engine) = registry.get(section.engine, section.collection) else {
+                    continue;
+                };
+                engine.keyed_accounts(view.seq, section, &mut accounts)?;
+                found.extend(accounts.drain(..).map(|account| ShipNote {
+                    engine: section.engine,
+                    collection: section.collection,
+                    account,
+                }));
+            }
+        }
+        for note in found.drain(..) {
+            if !seen.insert((note.engine, note.collection, note.account)) {
                 continue;
-            };
-            engine.ship_keys(view.seq, section, &mut found)?;
-            for shipped in found.drain(..) {
-                if seen.insert((section.engine, section.collection, shipped.account)) {
-                    keys.push((section.engine, section.collection, view.seq, shipped));
-                }
+            }
+            let engine = registry
+                .get(note.engine, note.collection)
+                .ok_or_else(|| note.engine.missing())?;
+            // None when the account was erased since: the replica needs no
+            // key for it.
+            if let Some(key) = engine.account_key(note.account)? {
+                let shipped = ShippedKey {
+                    account: note.account,
+                    key,
+                };
+                keys.push((note.engine, note.collection, *seq, shipped));
             }
         }
         if 4 + keys.len() * KEY_ENTRY > MAX_RECORD {

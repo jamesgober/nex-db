@@ -8,7 +8,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Tests
 
-- Databases 0.9.48 wrote with every one-way step taken open in this version, one closed and one stopped without closing: commit keys and every feature but value files enabled, a re-key to a key the caller holds, a bound device and a device-bound session, a second factor of each kind, a released and a scheduled release, an asset and a variant, a keyed commit, a translation, a revision policy, draft references, and a value in a value file all read back, and writes after the upgrade survive a reopen. The backup `enable_value_files` took restores, and the signed audit export verifies (`tests/upgrade.rs`). `examples/write_fixture.rs` writes them; the release before 1.0 writes them again.
+- Databases 0.9.48 wrote with every one-way step taken open in this version, one closed and one stopped without closing: commit keys and every feature but value files enabled, a re-key to a key the caller holds, a bound device and a device-bound session, a second factor of each kind, a released and a scheduled release, an asset and a variant, a keyed commit, a translation, a revision policy, draft references, and a value in a value file all read back, and writes after the upgrade survive a reopen. The backup `enable_value_files` took restores, and the signed audit export verifies (`tests/upgrade.rs`). `examples/write_fixture.rs` writes all four with one command, given in `docs/STABILITY-1.0.md` with their size (222 KiB); the release before 1.0 writes them again. Releases from before each step, built from their tags, refuse the databases without changing a file (`docs/STABILITY-1.0.md`, The step fixtures).
 
 ## [0.9.48] - 2026-12-16
 

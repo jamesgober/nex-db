@@ -106,6 +106,11 @@ impl<B> Turnstile<B> {
     /// finds no writer at work becomes it: it takes every queued item and
     /// hands them to `write` (append in order, then sync once) outside the
     /// lock. A failed write is never retried and halts the pipeline.
+    ///
+    /// So the log is written from one thread at a time. A change that lets
+    /// several threads append at once must turn on wal-db's cut-unsynced
+    /// open policy in the same change (`dev/PLAN.md` D-203): with several
+    /// writers a power cut can tear a group the strict open refuses.
     pub(crate) fn make_durable<E>(
         &self,
         seq: u64,

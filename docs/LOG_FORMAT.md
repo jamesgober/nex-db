@@ -33,7 +33,7 @@ All integers are little endian. Lengths are in bytes.
 
 The log lives in `core/log/` as a series of segment files of at most 16 MiB,
 written by [wal-db](https://github.com/jamesgober/wal-db) (nex-db requires
-wal-db 1.8.2). wal-db frames
+wal-db 1.9.0, with its `CutUnsynced` open policy off). wal-db frames
 each record with its length and a CRC32C checksum. On open it cuts an
 unfinished record at the end of the log (a write the crash interrupted, which
 never returned `Ok`). nex-db opens the log under wal-db's strict policy, so

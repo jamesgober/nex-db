@@ -1,16 +1,29 @@
-//! Write the database `tests/upgrade.rs` opens as the fixture with every
-//! one-way step taken, and print what the test checks.
+//! Write the fixtures `tests/upgrade.rs` opens as databases with every
+//! one-way step taken, and print the values the test checks.
+//!
+//! From the repository root, with Rust 1.87 or later (feature `device`):
 //!
 //! ```text
-//! cargo run --release --all-features --example write_fixture -- <directory>
-//! cargo run --release --all-features --example write_fixture -- <directory> --stop
+//! cargo run --release --features totp,passkey,device,audit-export --example write_fixture -- tests/fixtures
 //! ```
 //!
-//! `<directory>` must not exist. It receives `db` (the database),
-//! `db.backup` (the backup `enable_value_files` takes), and `audit.bin` (a
-//! signed audit export of the default realm). With `--stop` the program
-//! exits without closing the database after a last few commits, so the log
-//! holds commits the stores have not taken.
+//! It writes, for the version `V` it is built from, and refuses to start
+//! if any of them exists:
+//!
+//! - `steps-V`: the database, closed.
+//! - `steps-V-stopped`: the same steps in another database, then a few
+//!   commits after the last checkpoint, and the process exits without
+//!   closing it, so its log holds commits the stores have not taken.
+//! - `steps-V-backup`: the backup `enable_value_files` took of `steps-V`.
+//! - `steps-V-audit.bin`: a signed export of `steps-V`'s default realm's
+//!   audit chain.
+//!
+//! Then it prints the two `Written` constants for `tests/upgrade.rs`;
+//! paste them over the ones there. Run the test a few minutes later: the
+//! fixture's TOTP code check takes a code for a later 30-second step than
+//! the one the generator confirmed. The
+//! content is made up for the test, and the root key the databases are
+//! re-keyed to is [`ROOT_KEY`], a test key that protects nothing else.
 //!
 //! The steps, in order: commit keys and every `Feature` but value files
 //! enabled; accounts in two realms (one with a listing budget), a session,
@@ -24,7 +37,7 @@
 
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -53,20 +66,27 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let stop = args.iter().any(|a| a == "--stop");
-    let Some(out) = args
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .map(PathBuf::from)
-    else {
-        eprintln!("usage: write_fixture <directory> [--stop]");
-        return ExitCode::FAILURE;
+    let outcome = match args.as_slice() {
+        [dir] => write_all(Path::new(dir)),
+        // The stopped fixture, run as a child process that exits without
+        // closing: `--stopped <database> <scratch>`.
+        [flag, db, scratch] if flag == "--stopped" => {
+            let scratch = Path::new(scratch);
+            std::fs::create_dir_all(scratch)
+                .map_err(Into::into)
+                .and_then(|()| {
+                    write(
+                        Path::new(db),
+                        &scratch.join("backup"),
+                        &scratch.join("audit.bin"),
+                        true,
+                    )
+                })
+                .map(|_| ())
+        }
+        _ => Err("usage: write_fixture <fixtures directory>".into()),
     };
-    if out.exists() {
-        eprintln!("{} exists", out.display());
-        return ExitCode::FAILURE;
-    }
-    match write(&out, stop) {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -75,14 +95,58 @@ fn main() -> ExitCode {
     }
 }
 
+/// Write the four fixtures into `dir` and print the two constants.
+fn write_all(dir: &Path) -> Res<()> {
+    let name = format!("steps-{}", env!("CARGO_PKG_VERSION"));
+    let closed = dir.join(&name);
+    let stopped = dir.join(format!("{name}-stopped"));
+    let backup = dir.join(format!("{name}-backup"));
+    let audit = dir.join(format!("{name}-audit.bin"));
+    let scratch = dir.join(format!(".{name}-scratch"));
+    for path in [&closed, &stopped, &backup, &audit, &scratch] {
+        if path.exists() {
+            return Err(format!("{} exists", path.display()).into());
+        }
+    }
+    let closed_values = write(&closed, &backup, &audit, false)?;
+    let child = std::process::Command::new(env::current_exe()?)
+        .arg("--stopped")
+        .arg(&stopped)
+        .arg(&scratch)
+        .output()?;
+    std::fs::remove_dir_all(&scratch)?;
+    if !child.status.success() {
+        return Err(String::from_utf8_lossy(&child.stderr).into_owned().into());
+    }
+    println!("    // Written by nex-db {}.", env!("CARGO_PKG_VERSION"));
+    print_written("CLOSED", &name, &closed_values);
+    print_written(
+        "STOPPED",
+        &format!("{name}-stopped"),
+        &String::from_utf8(child.stdout)?,
+    );
+    Ok(())
+}
+
+fn print_written(constant: &str, name: &str, values: &str) {
+    println!("    const {constant}: Written = Written {{");
+    println!("        name: \"{name}\",");
+    for line in values.lines() {
+        println!("        {line}");
+    }
+    println!("    }};");
+}
+
 fn days(n: u64) -> Duration {
     Duration::from_secs(n * 24 * 60 * 60)
 }
 
-fn write(out: &Path, stop: bool) -> Res<()> {
-    std::fs::create_dir_all(out)?;
-    let dir = out.join("db");
-    let db = Database::open(&dir)?;
+/// Take every step in a new database at `dir`, with the switch's backup
+/// at `backup` and the audit export at `audit`, and return the values the
+/// test checks, one field a line. With `stop`, write a few commits more and
+/// exit without closing the database.
+fn write(dir: &Path, backup: &Path, audit: &Path, stop: bool) -> Res<String> {
+    let db = Database::open(dir)?;
 
     // The explicit steps, before anything uses them.
     db.enable_commit_keys()?;
@@ -221,16 +285,16 @@ fn write(out: &Path, stop: bool) -> Res<()> {
 
     // A signed export of the default realm's audit chain.
     let export = db.auth().audit_export(..)?;
-    std::fs::write(out.join("audit.bin"), export.to_bytes())?;
+    std::fs::write(audit, export.to_bytes())?;
     let public = db.auth().audit_public_key()?;
     let _ = AuditExport::from_bytes(&export.to_bytes(), &public)?;
 
     // Value files, then a value large enough to go to them.
-    let _ = db.enable_value_files(out.join("db.backup"))?;
+    let _ = db.enable_value_files(backup)?;
     // Value files are used from the next open.
     drop(db);
     let mut root = ROOT_KEY;
-    let db = Database::builder(&dir)
+    let db = Database::builder(dir)
         .keys(Keys::secret(&mut root))
         .open()?;
     let content = db.content();
@@ -254,40 +318,46 @@ fn write(out: &Path, stop: bool) -> Res<()> {
         last = Some(tail);
     }
 
-    println!("// Written by nex-db {}.", env!("CARGO_PKG_VERSION"));
-    println!("ann: \"{ann}\",");
-    println!("bob: \"{bob}\",");
-    println!("dan: \"{dan}\",");
-    println!("carol: \"{carol}\",");
-    println!("token: \"{}\",", token.as_str());
-    println!("bound: \"{}\",", bound.as_str());
-    println!("key: \"{}\",", key.as_str());
-    println!("revoked: \"{}\",", revoked.as_str());
-    println!(
-        "recovery: \"{}\",",
-        codes.codes().next().ok_or("no recovery codes")?
-    );
-    println!("totp: \"{}\",", enrollment.secret().as_str());
-    println!("profile: \"{profile}\",");
-    println!("about: \"{about}\",");
-    println!("old: \"{old}\",");
-    println!("post: \"{post}\",");
-    println!("launch: \"{launch}\",");
-    println!("later: \"{later}\",");
-    println!("scheduled: \"{scheduled}\",");
-    println!("image: \"{image}\",");
-    println!("thumb: \"{thumb}\",");
-    println!("keyed: \"{keyed}\",");
-    println!("guide: \"{guide}\",");
-    println!("after: \"{after}\",");
-    println!("big: \"{big}\",");
-    println!("audit_key: {public:?},");
-    if let Some(tail) = last {
-        println!("tail: \"{tail}\",");
-        std::process::exit(0);
+    use std::fmt::Write as _;
+    let mut v = String::new();
+    let recovery = codes.codes().next().ok_or("no recovery codes")?.to_owned();
+    for (field, value) in [
+        ("ann", ann.to_string()),
+        ("bob", bob.to_string()),
+        ("dan", dan.to_string()),
+        ("carol", carol.to_string()),
+        ("token", token.as_str().to_owned()),
+        ("bound", bound.as_str().to_owned()),
+        ("key", key.as_str().to_owned()),
+        ("revoked", revoked.as_str().to_owned()),
+        ("recovery", recovery),
+        ("totp", enrollment.secret().as_str().to_owned()),
+        ("profile", profile.to_string()),
+        ("about", about.to_string()),
+        ("old", old.to_string()),
+        ("post", post.to_string()),
+        ("launch", launch.to_string()),
+        ("later", later.to_string()),
+        ("image", image.to_string()),
+        ("thumb", thumb.to_string()),
+        ("keyed", keyed.to_string()),
+        ("guide", guide.to_string()),
+        ("after", after.to_string()),
+        ("big", big.to_string()),
+    ] {
+        writeln!(v, "{field}: \"{value}\",")?;
+    }
+    writeln!(v, "audit_key: {public:?},")?;
+    match last {
+        Some(tail) => {
+            writeln!(v, "tail: Some(\"{tail}\"),")?;
+            print!("{v}");
+            std::process::exit(0);
+        }
+        None => writeln!(v, "tail: None,")?,
     }
     drop(db);
-    Ok(())
+    Ok(v)
 }
 
 /// `authenticatorData` and `clientDataJSON` of a passkey registration by a

@@ -6,6 +6,18 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.48] - 2026-12-16
+
+wal-db 1.9.0 is required, with its new open policy off. No format change.
+
+### Upgrading
+
+- Nothing to do but update. The commit log is opened and written exactly as 0.9.47 does it, byte for byte, and 0.9.47 opens a database 0.9.48 has used.
+
+### Changed
+
+- wal-db 1.9.0 is required (was 1.8.2). nex-db keeps opening its log under the strict policy; wal-db's `CutUnsynced` policy, which would let an open cut a group of commits a power cut tore, is off, and a CI step fails if it is named in the source. Turning it on is a separate decision (`dev/PLAN.md` D-197): it makes a commit take 1.3 to 1.5 times as long on Linux and 2.0 to 2.2 times on Windows.
+
 ## [0.9.47] - 2026-12-16
 
 The application and its auth process refuse each other when they speak different auth messages. No format change.
@@ -1176,7 +1188,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.47...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.48...HEAD
+[0.9.48]: https://github.com/jamesgober/nex-db/compare/v0.9.47...v0.9.48
 [0.9.47]: https://github.com/jamesgober/nex-db/compare/v0.9.46...v0.9.47
 [0.9.46]: https://github.com/jamesgober/nex-db/compare/v0.9.45...v0.9.46
 [0.9.45]: https://github.com/jamesgober/nex-db/compare/v0.9.44...v0.9.45

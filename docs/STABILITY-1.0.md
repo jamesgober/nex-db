@@ -17,7 +17,7 @@ hold, and this draft may change.
   its first open or through an explicit step. Each such step is listed in the
   changelog under "Upgrading". Every database written by 0.8.1 or later
   opens in the current version; `tests/upgrade.rs` checks it from 0.8.1
-  fixtures.
+  fixtures, and from 0.9.48 fixtures with every one-way step taken.
 
 ## What 1.x is to promise
 
@@ -122,13 +122,66 @@ backup directory holds, and every format older versions refuse.
   what an older version does when it meets one.
 - The torn group commit is decided (`dev/PLAN.md` D-186, D-197 and D-203):
   the open keeps refusing it with `LogDamaged`, and no format changes.
+- A fixture per format: databases 0.9.48 wrote with every one-way step
+  taken (`dev/PLAN.md` D-204), described below. The release before 1.0
+  writes them again, and every 1.x release is tested against those.
 
-Still open before a freeze:
+## The step fixtures
 
-- **A frozen fixture per format.** `tests/upgrade.rs` opens databases 0.8.1
-  wrote. A database written by the release before 1.0, with every one-way
-  step taken, should join it, so that every 1.x release is tested against
-  it.
+`tests/fixtures/steps-0.9.48` is a database written by 0.9.48 with every
+one-way step taken, and closed. `steps-0.9.48-stopped` took the same steps
+and a few commits more, and its process exited without closing it, so its
+log holds commits the stores have not taken. `steps-0.9.48-backup` is the
+backup `enable_value_files` took, and `steps-0.9.48-audit.bin` a signed
+audit export. The four take 222 KiB (closed 100 KiB, stopped 100 KiB,
+backup 21 KiB, export 1.9 KiB). The content is made up for the test, and
+the databases are re-keyed to a test key that protects nothing else.
+
+They were written from the repository root with this command (Rust 1.87
+or later, for the `device` feature), which prints the values
+`tests/upgrade.rs` checks:
+
+```text
+cargo run --release --features totp,passkey,device,audit-export --example write_fixture -- tests/fixtures
+```
+
+`tests/upgrade.rs` opens a copy of each database, checks that what every
+step wrote reads back, takes the one-time steps once, writes, and checks
+again after two reopens. It restores the backup, verifies the export, and
+reads from the files the format numbers the steps write: catalog 4 with
+every feature bit, key ring 2, account keys 2, sessions checkpoint 3, and
+lsm-db's version 2 manifest with a value file.
+
+| Step | Since | What it writes |
+|---|---|---|
+| `Keys::secret` after a re-key | 0.9.15, 0.9.17 | key ring 2, account keys 2 |
+| A bound device and a device-bound session | 0.9.25 | device rows, sessions checkpoint 3 |
+| `enable_commit_keys` | 0.9.29 | catalog 3, commit keys section |
+| `Feature::Releases` | 0.9.30 | catalog 4, release head and items |
+| `Feature::SealedAudit` | 0.9.31 | catalog bit 2, sealed audit records |
+| `Feature::DraftReferences` | 0.9.39 | entity head 7 |
+| `Feature::RevisionPolicy` with policies set | 0.9.40 | types 4, space settings 2 |
+| A realm listing budget other than the default | 0.9.14 | realm policy 2 |
+| `enable_value_files` | 0.9.44 | lsm-db's version 2 manifest, value files |
+
+CI builds only the current version, so a build from before each step was
+tried by hand (`dev/PLAN.md` D-204), each opening a copy of both
+databases. None changed a file but `LOCK`:
+
+| Build | Before | Refused with |
+|---|---|---|
+| 0.9.24 | device-bound sessions | `Corrupt` (NEX-1007), the catalog checkpoint |
+| 0.9.28 | commit keys | `Corrupt` (NEX-1007), the catalog checkpoint |
+| 0.9.29 | releases | `NewerFormat` (NEX-1015), the catalog checkpoint, format 4 |
+| 0.9.30 | sealed audit records | `NewerFormat` (NEX-1015), a catalog feature |
+| 0.9.38 | draft references | `NewerFormat` (NEX-1015), a catalog feature |
+| 0.9.39 | revision policies | `NewerFormat` (NEX-1015), a catalog feature |
+| 0.9.43 | value files | `NewerFormat` (NEX-1015), a catalog feature |
+| 0.9.47 | (none: 0.9.48 changed no format) | opens both |
+
+Builds before 0.9.29 report any newer format as damage
+(`docs/RECOVERY.md`, "After going back to an older version"). Each build
+refuses at the catalog, the first file it reads.
 
 ## Before 1.0
 

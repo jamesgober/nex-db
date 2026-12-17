@@ -66,9 +66,11 @@ jobs:
             fi
           done
       # wal-db's `OpenPolicy::CutUnsynced` (with its mark at every sync)
-      # stays off until it is decided on (dev/PLAN.md D-197): it costs a
-      # commit 1.3 to 2.2 times its time, and once on, no wal-db before 1.6
-      # may open the log.
+      # stays off while nex-db writes its log from one thread at a time
+      # (dev/PLAN.md D-203): it costs a commit 1.3 to 2.2 times its time,
+      # and once on, no wal-db before 1.6 may open the log. A change that
+      # appends from several threads at once turns it on and drops this
+      # step.
       - name: wal-db CutUnsynced off
         shell: bash
         run: |

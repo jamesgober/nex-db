@@ -120,12 +120,11 @@ backup directory holds, and every format older versions refuse.
   shipments and signed audit exports.
 - The one-way steps a version makes are now named at each format, with
   what an older version does when it meets one.
+- The torn group commit is decided (`dev/PLAN.md` D-186, D-197 and D-203):
+  the open keeps refusing it with `LogDamaged`, and no format changes.
 
 Still open before a freeze:
 
-- **The torn group commit** (`dev/PLAN.md` D-186 and D-197). The chosen
-  design changes none of nex-db's formats; it uses wal-db's `synced` file,
-  behind a wal-db setting that is off by default.
 - **A frozen fixture per format.** `tests/upgrade.rs` opens databases 0.8.1
   wrote. A database written by the release before 1.0, with every one-way
   step taken, should join it, so that every 1.x release is tested against

@@ -29,7 +29,7 @@ fails its checksum, and found whole records after it.
   be commits that were saved and acknowledged. **Cutting the log at the
   damage drops them.**
 
-The log alone does not yet say which of the two it is, so nex-db leaves the
+The log alone does not say which of the two it is, so nex-db leaves the
 choice to you. Do not delete or edit anything in the database directory
 before step 4.
 

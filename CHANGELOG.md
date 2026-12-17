@@ -16,7 +16,7 @@ wal-db 1.9.0 is required, with its new open policy off. No format change.
 
 ### Changed
 
-- wal-db 1.9.0 is required (was 1.8.2). nex-db keeps opening its log under the strict policy; wal-db's `CutUnsynced` policy, which would let an open cut a group of commits a power cut tore, is off, and a CI step fails if it is named in the source. Turning it on is a separate decision (`dev/PLAN.md` D-197): it makes a commit take 1.3 to 1.5 times as long on Linux and 2.0 to 2.2 times on Windows.
+- wal-db 1.9.0 is required (was 1.8.2). nex-db keeps opening its log under the strict policy; wal-db's `CutUnsynced` policy, which would let an open cut a group of commits a power cut tore, is off, and a CI step fails if it is named in the source. It stays off (`dev/PLAN.md` D-203): with one writer, as nex-db writes its log, real power cuts on ext4 and XFS leave such a group only in a rare combination of events, and nothing acknowledged is lost then, while the setting makes every commit take 1.3 to 1.5 times as long on Linux and 2.0 to 2.2 times on Windows.
 
 ## [0.9.47] - 2026-12-16
 

@@ -89,7 +89,9 @@ impl CommitLog {
 
     /// Append `record` to the log. It is in the operating system's cache
     /// when this returns, not yet on stable storage: call
-    /// [`sync`](Self::sync) before treating it as committed.
+    /// [`sync`](Self::sync) before treating it as committed. Called from one
+    /// thread at a time (`Turnstile::make_durable`); see `dev/PLAN.md` D-203
+    /// before calling it from several at once.
     pub(crate) fn append(&self, record: &[u8]) -> Result<()> {
         let _lsn = self.wal.append(record)?;
         Ok(())

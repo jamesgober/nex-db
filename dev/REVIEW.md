@@ -57,7 +57,7 @@ Each is documented where it applies and stays as it is; the readiness note lists
 | Copies in the operating system's pipe buffer are not wiped, nor replies over 4 KiB | D-130 | **why not**: outside the process |
 | Passkey attestation is not checked | D-095 | **why not**: most authenticators send none; documented |
 | Rate limits on sign-in and reset requests are left to the application; a revoked token reads `Unknown` after a day | D-131, D-181 | **why not**: documented |
-| `DIRECTIVES.md` says a read hit takes no lock; the entry cache and session checks take read locks | NFR-4, D-113, D-155 | **fix** the rule's wording to what is measured, or remove the locks if the tuning pass finds them on a hot path |
+| `DIRECTIVES.md` says a read hit takes no lock; the entry cache and session checks take read locks | NFR-4, D-113, D-155 | **done** (D-213): the rule and NFR-4 say shared, striped locks, with the measured figures; lock-free caches only if the tuning pass finds a shard lock on a hot path |
 
 ## 4. Performance
 
@@ -73,7 +73,7 @@ Each is documented where it applies and stays as it is; the readiness note lists
 
 Done (D-207): `README.md` named version 0.8; the roadmap's milestone line; the dependency table in `PLAN.md`; the defence ideas table stopped at 0.2 (it now points to the decisions); D-043 named a 0.9.x review; `docs/STABILITY-1.0.md` gave 0.9.45 for its format table; `docs/API.md` on audit export with split auth and on builder limits.
 
-Still **fix**: the open decisions in `PLAN.md` that have been acted on (OD-2 to OD-5, OD-10) get their status.
+Done (D-213): the open decisions in `PLAN.md` that have been acted on have their status: OD-2 and OD-5 done, OD-3 and OD-4 acted on, OD-10 held (James's files).
 
 ## 6. Held on James
 

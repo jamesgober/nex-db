@@ -236,6 +236,7 @@ pub(crate) fn compaction_failure(
     if let Some(error) = tests_fault::take(dir) {
         out(crate::observe::StorageEvent::CompactionFailed {
             store: dir.to_path_buf(),
+            failures: 0,
             error,
         });
         return;
@@ -243,6 +244,7 @@ pub(crate) fn compaction_failure(
     if let Some(err) = store.take_compaction_error() {
         out(crate::observe::StorageEvent::CompactionFailed {
             store: dir.to_path_buf(),
+            failures: 0,
             error: crate::Error::storage("compacting a store in the background", err),
         });
     }

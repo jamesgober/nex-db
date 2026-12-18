@@ -181,6 +181,7 @@ mod tests {
         assert_eq!(registry.timer(COMMIT_TIME).count(), 1);
         recorder.on_storage_event(&StorageEvent::CompactionFailed {
             store: std::path::PathBuf::from("content/store"),
+            failures: 1,
             error: Error::storage("compacting", std::io::Error::other("full")),
         });
         assert_eq!(registry.counter(COMPACTION_FAILURES).get(), 1);

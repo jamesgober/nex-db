@@ -435,6 +435,10 @@ pub enum StorageEvent {
     CompactionFailed {
         /// The store's directory.
         store: std::path::PathBuf,
+        /// The store's failed compactions since the database opened, this
+        /// one included: a count that keeps rising is a store that cannot
+        /// compact.
+        failures: u64,
         /// Why it failed: [`Error::Storage`] with the store's error as its
         /// source.
         error: Error,

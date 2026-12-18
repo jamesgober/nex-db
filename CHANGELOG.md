@@ -10,6 +10,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - `Observer::on_storage_event(&StorageEvent)` and `StorageEvent::CompactionFailed { store, error }`: a store's background compaction failed. lsm-db kept the error until someone asked, and nex-db never asked, so a compaction that kept failing (a full disk, a damaged run) went unseen while the number of runs grew. `Database::health()` and every checkpoint now look, once per store, and report each failure once. `health()` stays `Ready`: reads and writes go on, nothing is lost, and the next flush that reaches the trigger tries again. The metrics `Recorder` counts them as `nex_db_compaction_failures_total`. Stores in a split auth process are not covered (`dev/PLAN.md` D-208).
 
+### Changed
+
+- A checkpoint runs on a thread of the database's own (`nex-db-checkpoint`), so the commit that crosses `checkpoint_every` returns without waiting for it. A checkpoint writes the whole sealed session table and flushes every store: the new benchmark `core/checkpoint` puts it at 110 ms with 100,000 sessions and 0.8 s with a million, which that one commit's caller used to wait. With 100,000 sessions and a checkpoint every 256 KiB of log, the slowest 0.1% of 5,000 session issues took 19 to 36 ms instead of 56 to 203 ms, and the slowest one 22 to 73 ms instead of 64 ms to 1.6 s (Windows, three rounds each, the two builds run in turn, another build running alongside). A commit still checkpoints itself when the log is four marks past the last checkpoint, so the log stays bounded when writes outrun checkpoints (`dev/PLAN.md` D-211).
+
 ### Fixed
 
 - A first backup (and the backup `enable_value_files` takes) read each store whole into memory before writing its dump, since a store scan holds everything it returns: a store of several GiB needed as much memory while writes waited. The dump now reads a page at a time, about 8 MiB of keys and values (64 pairs first, then between 16 and 1,024 sized from the pairs read so far), so memory follows the page, not the store. The dump format is unchanged (`dev/PLAN.md` D-209).

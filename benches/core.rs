@@ -836,6 +836,49 @@ fn recovery(c: &mut Criterion) {
     group.finish();
 }
 
+/// `core/checkpoint`: a session issue that crosses the checkpoint mark, in
+/// a database holding 100,000 sessions (a million with `NEX_BENCH_LARGE`):
+/// the commit, then a checkpoint, which writes the whole sealed session
+/// table and flushes every store. Less `auth/issue_durable`, it is what a
+/// checkpoint costs at that size. With a mark of one byte every commit is
+/// far past it, so the commit checkpoints on its own thread instead of
+/// waking the checkpoint thread (D-211): the figure is the checkpoint's.
+fn checkpoint(c: &mut Criterion) {
+    let n: usize = if std::env::var_os("NEX_BENCH_LARGE").is_some() {
+        1_000_000
+    } else {
+        100_000
+    };
+    let mut t = TempDb::with("checkpoint", |b| b.max_sessions(2 * n));
+    let account = {
+        let db = t.db();
+        let _ = issue_many(db, "checkpoint", n);
+        let password = db.auth().hash_password("bench password").unwrap();
+        db.auth()
+            .create_account("checkpoint@example.com", &password)
+            .unwrap()
+    };
+    drop(t.db.take());
+    t.db = Some(
+        Database::builder(&t.dir)
+            .max_sessions(2 * n)
+            .checkpoint_every(1)
+            .open()
+            .unwrap(),
+    );
+    let db = t.db();
+    let mut group = c.benchmark_group("core/checkpoint");
+    let _ = group.sample_size(10);
+    let _ = group.bench_function(format!("{n}"), |b| {
+        b.iter(|| {
+            db.auth()
+                .issue_session(account, SessionSpec::web())
+                .unwrap()
+        });
+    });
+    group.finish();
+}
+
 /// `replica/*`: a read replica following its primary. `ship_receive_100`
 /// seals 100 commits of one page each on the primary, and opens and commits
 /// them on the replica (both on this machine, so each side's syncs count).
@@ -1007,7 +1050,7 @@ fn revision_policy(c: &mut Criterion) {
 }
 
 criterion_group!(
-    benches, auth, split, content, routes, indexes, core, recovery, replica
+    benches, auth, split, content, routes, indexes, core, recovery, checkpoint, replica
 );
 
 // The bench program is also the auth process of `auth/validate_split`.

@@ -822,8 +822,11 @@ impl Builder {
     /// How much log to write between checkpoints, in bytes (default 64
     /// MiB). A checkpoint writes every engine's own files and drops the log
     /// records they hold, so the log, and the time an open takes, stay
-    /// bounded. It runs on the thread of the commit that crosses the mark,
-    /// after that commit is visible, and at close.
+    /// bounded. Since 0.9.50 the commit that crosses the mark wakes the
+    /// database's checkpoint thread and returns; a commit checkpoints on its
+    /// own thread only when the log has run four marks past the last
+    /// checkpoint, so writes faster than checkpoints still keep it bounded.
+    /// A checkpoint also runs at close.
     pub fn checkpoint_every(mut self, bytes: u64) -> Self {
         self.checkpoint_every = bytes;
         self
@@ -947,6 +950,9 @@ pub struct Database {
     /// Fires scheduled publishing; stopped when the owner is dropped.
     #[cfg(feature = "content")]
     scheduler: Option<crate::content::schedule::Scheduler>,
+    /// Runs the checkpoints commits ask for; stopped when the owner is
+    /// dropped.
+    checkpointer: Option<std::thread::JoinHandle<()>>,
 }
 
 /// What every handle of one open database shares.
@@ -1186,6 +1192,7 @@ impl Database {
             owner: true,
             #[cfg(feature = "content")]
             scheduler: None,
+            checkpointer: None,
         };
         if builder.replica {
             // A replica changes only by following its primary: no
@@ -1207,6 +1214,7 @@ impl Database {
                 &db.inner,
             ))?);
         }
+        db.checkpointer = start_checkpointer(&db.inner);
         Ok(db)
     }
 
@@ -1218,6 +1226,7 @@ impl Database {
             inner,
             owner: false,
             scheduler: None,
+            checkpointer: None,
         }
     }
 
@@ -2720,10 +2729,30 @@ impl Drop for Database {
         if let Some(scheduler) = self.scheduler.take() {
             scheduler.stop();
         }
+        self.inner.core.stop_checkpoints();
+        if let Some(thread) = self.checkpointer.take() {
+            let _ = thread.join();
+        }
         // Best effort: the log holds every commit, so a failure here only
         // means a longer replay at the next open.
         let _ = self.inner.core.checkpoint(&self.inner.engines, false);
     }
+}
+
+/// Start the thread that runs the checkpoints commits ask for, so the
+/// commit that crosses the mark returns without waiting for one (D-211).
+/// Without the thread (one could not be started), commits checkpoint on
+/// their own thread, as before.
+fn start_checkpointer(inner: &Arc<Inner>) -> Option<std::thread::JoinHandle<()>> {
+    inner.core.start_checkpoints();
+    let thread_inner = Arc::clone(inner);
+    let spawned = std::thread::Builder::new()
+        .name("nex-db-checkpoint".to_owned())
+        .spawn(move || while thread_inner.core.checkpoint_when_due(&thread_inner.engines) {});
+    if spawned.is_err() {
+        inner.core.stop_checkpoints();
+    }
+    spawned.ok()
 }
 
 impl Inner {

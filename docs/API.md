@@ -209,7 +209,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `.keys(Keys::vault(name))`: the root key in the OS credential store (feature `vault`) | 0.9.34 | |
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
 | `.max_snapshot_age(Duration)` | fixed at the default through 1.0 (D-207) | 60 s |
-| `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes | 0.3 | 64 MiB |
+| `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes; since 0.9.50 a checkpoint runs on the database's own thread (`nex-db-checkpoint`), not on the commit that crosses the mark, unless the log is four marks past the last one | 0.3 | 64 MiB |
 | `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | fixed at the defaults through 1.0 (D-207) | 4,096; one per CPU |
 | `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |

@@ -133,6 +133,60 @@ pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     out.store_retired_runs += usage.retired_runs();
 }
 
+/// Report the store in `dir` through `out` when its background compaction
+/// failed since the last call. lsm-db keeps the last failure until it is
+/// taken, so a failure is reported once.
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) fn compaction_failure(
+    store: &lsm_db::Lsm,
+    dir: &std::path::Path,
+    out: &mut dyn FnMut(crate::observe::StorageEvent),
+) {
+    #[cfg(test)]
+    if let Some(error) = tests_fault::take(dir) {
+        out(crate::observe::StorageEvent::CompactionFailed {
+            store: dir.to_path_buf(),
+            error,
+        });
+        return;
+    }
+    if let Some(err) = store.take_compaction_error() {
+        out(crate::observe::StorageEvent::CompactionFailed {
+            store: dir.to_path_buf(),
+            error: crate::Error::storage("compacting a store in the background", err),
+        });
+    }
+}
+
+/// A compaction failure set by a test for one store directory, since
+/// lsm-db's own fault switches are not public.
+#[cfg(all(test, any(feature = "auth", feature = "content")))]
+pub(crate) mod tests_fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Report a failed compaction for the store in `dir` once.
+    #[cfg_attr(not(all(feature = "auth", feature = "content")), allow(dead_code))]
+    pub(crate) fn arm(dir: &Path) {
+        FAULTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(dir.to_path_buf());
+    }
+
+    pub(super) fn take(dir: &Path) -> Option<crate::Error> {
+        let mut faults = FAULTS.lock().unwrap_or_else(|p| p.into_inner());
+        let at = faults.iter().position(|d| d == dir)?;
+        faults.swap_remove(at);
+        Some(crate::Error::storage(
+            "compacting a store in the background",
+            std::io::Error::other("an injected failure"),
+        ))
+    }
+}
+
 /// An account whose data key a replica needs to apply a commit, noted when
 /// the commit applied on the primary and kept with it for shipping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +350,11 @@ pub(crate) trait Engine: Send + Sync {
     /// process add nothing.
     fn memory(&self, _out: &mut crate::observe::Memory) {}
 
+    /// Report, through `out`, each store of this engine whose background
+    /// compaction failed since the last call. Engines in another process
+    /// report nothing.
+    fn compaction_failures(&self, _out: &mut dyn FnMut(crate::observe::StorageEvent)) {}
+
     /// The stores this engine opens in this process, and how many of them
     /// are a space's, for dividing the memory budget.
     #[cfg(any(feature = "auth", feature = "content"))]
@@ -453,6 +512,10 @@ pub(crate) trait Registry {
     fn failed(&self) -> Option<Error> {
         None
     }
+
+    /// Called after every checkpoint whose flushes all succeeded: the
+    /// facade reports background compactions that failed.
+    fn after_checkpoint(&self) {}
 
     /// Called after a checkpoint that dropped the log below `floor`, the
     /// lowest engine mark: a re-key under way may retire its old keys.

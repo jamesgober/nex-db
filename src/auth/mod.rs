@@ -3664,6 +3664,10 @@ impl Engine for AuthEngine {
         crate::engine::add_store(out, &self.accounts);
     }
 
+    fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
+        crate::engine::compaction_failure(&self.accounts, &self.dir, out);
+    }
+
     fn budget_parts(&self) -> (usize, usize) {
         (1, 0)
     }

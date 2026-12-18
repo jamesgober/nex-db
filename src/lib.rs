@@ -218,7 +218,7 @@ pub use crate::{
     error::{Error, Result},
     feed::{Change, Feed, Position},
     ids::{AccountId, EntityId, ReleaseId},
-    observe::{CommitInfo, Health, Memory, Observer, ReleaseEvent, SecurityEvent},
+    observe::{CommitInfo, Health, Memory, Observer, ReleaseEvent, SecurityEvent, StorageEvent},
     replica::{Replica, open_replica},
 };
 

@@ -136,9 +136,18 @@ struct Engines {
     /// The key shipments to and from read replicas are sealed with;
     /// `None` with split auth, where this process holds no root key.
     ship_key: Option<crypt_io::Zeroizing<[u8; 32]>>,
+    /// Told of failed background compactions.
+    observers: Observers,
 }
 
 impl Engines {
+    /// Tell the observer of every store whose background compaction failed
+    /// since the last look: one lock per store this process opens.
+    fn report_compaction_failures(&self) {
+        let observers = &self.observers;
+        self.each(&mut |engine| engine.compaction_failures(&mut |event| observers.storage(&event)));
+    }
+
     /// The shares of the memory budget with one more store open (and one
     /// more space, for a space), for a store about to open.
     #[cfg(any(feature = "auth", feature = "content"))]
@@ -537,6 +546,10 @@ fn place<T>(slots: &[std::sync::OnceLock<T>; MAX_EXTRA], engine: T) -> Result<()
 }
 
 impl Registry for Engines {
+    fn after_checkpoint(&self) {
+        self.report_compaction_failures();
+    }
+
     fn get(&self, id: EngineId, collection: u32) -> Option<&dyn Engine> {
         let _ = collection;
         match id {
@@ -1141,6 +1154,7 @@ impl Database {
             idempotency_window_ms: u64::try_from(builder.idempotency_window.as_millis())
                 .unwrap_or(u64::MAX),
             ship_key,
+            observers: builder.observers.clone(),
         };
         #[cfg(any(feature = "auth", feature = "content"))]
         engines.rebalance()?;
@@ -1268,8 +1282,13 @@ impl Database {
 
     /// Whether the database serves writes: [`Health::ReadOnly`] after a
     /// failed write, until the process restarts.
+    ///
+    /// A background compaction that failed since the last look is not a
+    /// change of health, since reads and writes go on; it is reported to the
+    /// observer as [`StorageEvent::CompactionFailed`](crate::StorageEvent).
     #[must_use]
     pub fn health(&self) -> Health {
+        self.inner.engines.report_compaction_failures();
         if self.inner.core.halted() || self.inner.engines.failed().is_some() {
             Health::ReadOnly {
                 reason: "a write could not be made durable; copy the database directory before \
@@ -3040,5 +3059,55 @@ impl<'db> Transaction<'db> {
             staged.push(key);
         }
         staged
+    }
+}
+
+#[cfg(all(test, feature = "auth", feature = "content"))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::{Database, Health, Observer, StorageEvent};
+
+    /// Keeps the stores of each compaction failure reported.
+    #[derive(Default)]
+    struct Failures(Mutex<Vec<std::path::PathBuf>>);
+
+    impl Observer for Arc<Failures> {
+        fn on_storage_event(&self, event: &StorageEvent) {
+            match event {
+                StorageEvent::CompactionFailed { store, error } => {
+                    assert!(matches!(error, crate::Error::Storage { .. }), "{error:?}");
+                    self.0.lock().unwrap().push(store.clone());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_failed_compaction_reaches_the_observer_once_and_leaves_health_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-compaction-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let failures = Arc::new(Failures::default());
+        let db = Database::builder(&dir)
+            .observer(Arc::clone(&failures))
+            .open()
+            .unwrap();
+        let content = dir.join("content").join("store");
+        let accounts = dir.join("auth").join("accounts");
+        crate::engine::tests_fault::arm(&content);
+        assert_eq!(db.health(), Health::Ready);
+        assert_eq!(*failures.0.lock().unwrap(), vec![content.clone()]);
+        // Reported once: the next look finds nothing.
+        assert_eq!(db.health(), Health::Ready);
+        assert_eq!(failures.0.lock().unwrap().len(), 1);
+        // A checkpoint looks too.
+        crate::engine::tests_fault::arm(&accounts);
+        db.inner.core.checkpoint(&db.inner.engines, false).unwrap();
+        assert_eq!(*failures.0.lock().unwrap(), vec![content, accounts]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

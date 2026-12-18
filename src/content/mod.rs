@@ -2356,6 +2356,10 @@ impl Engine for ContentEngine {
         crate::engine::add_store(out, self.store.lsm());
     }
 
+    fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
+        crate::engine::compaction_failure(self.store.lsm(), &self.dir, out);
+    }
+
     fn budget_parts(&self) -> (usize, usize) {
         (1, 1)
     }

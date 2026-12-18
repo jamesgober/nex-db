@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Added
+
+- `Observer::on_storage_event(&StorageEvent)` and `StorageEvent::CompactionFailed { store, error }`: a store's background compaction failed. lsm-db kept the error until someone asked, and nex-db never asked, so a compaction that kept failing (a full disk, a damaged run) went unseen while the number of runs grew. `Database::health()` and every checkpoint now look, once per store, and report each failure once. `health()` stays `Ready`: reads and writes go on, nothing is lost, and the next flush that reaches the trigger tries again. The metrics `Recorder` counts them as `nex_db_compaction_failures_total`. Stores in a split auth process are not covered (`dev/PLAN.md` D-208).
+
 ### Removed
 
 - The names deprecated since 0.8: `Rid` (use `EntityId`), `Login` (use `PasswordCheck`), `Entry::rid` (use `Entry::id`), and `Hit::rid` (use `Hit::entity`); `Content::children`, deprecated since 0.9.9 (use `Content::try_children`); and the `Memory` getters that have returned 0 since 0.9.6 and 0.9.9: `listed`, `listing_rows`, `unique_values`, `children`, and `scheduled` (`dev/PLAN.md` D-207).

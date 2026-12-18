@@ -151,6 +151,13 @@ pub(crate) mod op {
     /// Seal the realm's audit records of commits after the one that
     /// follows (0.9.31).
     pub(crate) const SEAL_AUDIT: u16 = 37;
+    /// A signed export of the realm's audit records in the range that
+    /// follows (protocol 2).
+    #[cfg(feature = "audit-export")]
+    pub(crate) const AUDIT_EXPORT: u16 = 38;
+    /// The realm's public key for its audit exports (protocol 2).
+    #[cfg(feature = "audit-export")]
+    pub(crate) const AUDIT_KEY: u16 = 39;
     #[cfg(feature = "device")]
     pub(crate) const DEVICES: u16 = 33;
     #[cfg(feature = "device")]

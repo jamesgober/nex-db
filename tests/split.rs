@@ -931,6 +931,48 @@ fn test_the_auth_process_takes_its_part_of_the_budget() {
     let _ = token_of(sign_in(&db, "ann@example.com"));
 }
 
+/// With split auth the auth process makes and signs an audit export; the
+/// application checks it, and it is the export an embedded open makes.
+#[cfg(feature = "audit-export")]
+fn test_audit_export_while_split() {
+    let t = TempDir::new("audit-export");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = sign_up(&db, "bob@example.com");
+    db.define_realm("staff", RealmPolicy::new()).unwrap();
+    let hash = db.auth().hash_password(PASSWORD).unwrap();
+    let _ = db
+        .auth_realm("staff")
+        .unwrap()
+        .create_account("kim@example.com", &hash)
+        .unwrap();
+    let key = db.auth().audit_public_key().unwrap();
+    let all = db.auth().audit_export(..).unwrap();
+    assert_eq!(all.events().len(), 2);
+    assert!(all.events().iter().all(|e| e.action() == "account.created"));
+    let checked = nex_db::AuditExport::from_bytes(&all.to_bytes(), &key).unwrap();
+    assert_eq!(checked.events().len(), 2);
+    // Ranges as embedded: the second record alone, and nothing past the end.
+    let second = db.auth().audit_export(1..=1).unwrap();
+    assert_eq!(second.events().len(), 1);
+    assert_eq!(second.events()[0].id(), 1);
+    assert!(db.auth().audit_export(5..).unwrap().events().is_empty());
+    // A named realm signs under its own key.
+    let staff = db.auth_realm("staff").unwrap();
+    let staff_key = staff.audit_public_key().unwrap();
+    assert_ne!(staff_key, key);
+    let staff_bytes = staff.audit_export(..).unwrap().to_bytes();
+    assert!(nex_db::AuditExport::from_bytes(&staff_bytes, &staff_key).is_ok());
+    assert!(nex_db::AuditExport::from_bytes(&staff_bytes, &key).is_err());
+    drop(db);
+    // The same directory embedded: the same key and the same records.
+    let db = embedded(&dir);
+    assert_eq!(db.auth().audit_public_key().unwrap(), key);
+    let again = db.auth().audit_export(..).unwrap();
+    assert_eq!(again.to_bytes(), all.to_bytes());
+}
+
 fn test_threads_share_the_channel() {
     let t = TempDir::new("threads");
     let db = split(&t.at("db"));
@@ -1608,6 +1650,8 @@ const TESTS: &[Test] = &[
         test_a_killed_auth_process_fails_calls_and_stops_writes,
     ),
     ("threads_share_the_channel", test_threads_share_the_channel),
+    #[cfg(feature = "audit-export")]
+    ("audit_export_while_split", test_audit_export_while_split),
     (
         "the_auth_process_takes_its_part_of_the_budget",
         test_the_auth_process_takes_its_part_of_the_budget,

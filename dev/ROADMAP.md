@@ -215,7 +215,7 @@ Before any 1.0 release candidate (`PLAN.md` D-043):
 - A fresh performance tuning pass.
   - Open trade-off from 0.9.12 (D-153): with a budget smaller than the stores' block indexes, a read spread across a large store costs more (26.2 to 37.8 us at 10,000,000 entities and 64 MiB), since it often reads an index part from the file first. To try: keep the second index level in memory too when the budget has room for it, or a small cache of hot parts per run.
 - The security and edge-case review run again.
-- A kill child with a second writer, so the kill test reaches checkpoint races too, its catch rate for the planted `checkpoint_not_durable` bug measured over several CI runs. Its leg counts again once it catches the plant in at least 9 of 10 runs within its time budget (D-211).
+- [x] A kill child with a second writer, so the kill test reaches checkpoint races too, its catch rate for the planted `checkpoint_not_durable` bug measured over several CI runs. Its leg counts again once it catches the plant in at least 9 of 10 runs within its time budget (D-211): four writers caught it in 15 of 15 runs, each within its first 130 iterations, and the leg counts.
 - A power-cut test that reaches checkpoint races without thousands of acknowledged commits: an outage build with one hold point that pauses a checkpoint while a commit is numbered but not yet applied, and a `dm-log-writes` mark only there. The planted `checkpoint_not_durable` bug then runs under the power-cut test as well (D-211).
 - **Exit:** the 1.0 readiness note, for James, lists whatever is still open.
 

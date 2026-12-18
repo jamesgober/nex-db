@@ -78,6 +78,11 @@ struct Host {
     _lock: DirLock,
 }
 
+/// The largest audit export the auth process sends: one frame holds it.
+/// About 200,000 events of 80 bytes.
+#[cfg(feature = "audit-export")]
+const MAX_AUDIT_EXPORT: usize = 16 * 1024 * 1024;
+
 impl Host {
     /// Open the default realm as the hello asks.
     fn open(hello: &[u8]) -> Result<Host> {
@@ -438,6 +443,32 @@ impl<'h> State<'h> {
                 r.finish()?;
                 self.host.engine(collection)?.seal_audit_from(from);
                 return Ok(());
+            }
+            #[cfg(feature = "audit-export")]
+            op::AUDIT_KEY => {
+                let engine = self.host.engine(collection)?;
+                w.bytes(&crate::auth::export::public_key(
+                    &engine.unsealed()?.audit_sign,
+                )?);
+                return Ok(());
+            }
+            #[cfg(feature = "audit-export")]
+            op::AUDIT_EXPORT => {
+                use std::ops::Bound;
+                let (first, end) = (r.u64()?, r.u64()?);
+                let bytes = self
+                    .host
+                    .engine(collection)?
+                    .audit_export((Bound::Included(&first), Bound::Excluded(&end)))?
+                    .to_bytes();
+                // The reply must fit in one frame.
+                if bytes.len() > MAX_AUDIT_EXPORT {
+                    return Err(Error::invalid(
+                        "audit export",
+                        "over 16 MiB with split auth: export a smaller range",
+                    ));
+                }
+                return w.bytes32(&bytes);
             }
             op::SEALED => {
                 wire::put_bool(w, self.host.sealed.load(Ordering::Acquire));

@@ -1,0 +1,208 @@
+name: Long tests
+
+# Crash consistency at length: the kill test for thousands of iterations on
+# Linux and macOS, power cuts on a real file system with the checkpoint
+# thread racing commits, and two planted checkpoint bugs that those tests
+# must catch. Runs on pull requests that touch the commit path, weekly, and
+# by hand.
+on:
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - "src/core/**"
+      - "src/db.rs"
+      - "src/engine/**"
+      - "build.rs"
+      - "tests/kill.rs"
+      - "tests/crash.rs"
+      - "tests/power_cut.rs"
+      - ".github/workflows/long.yml"
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  # A child commits in a loop and is killed at a random point, half the
+  # time with checkpoints every few commits; the parent reopens and checks
+  # every acknowledged commit (tests/kill.rs). 10,000 iterations on Linux in
+  # four shards, 2,000 on macOS in two, each shard on its own seed.
+  kill:
+    name: Kill test (${{ matrix.os }}, shard ${{ matrix.shard }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, shard: 1, iterations: 2500 }
+          - { os: ubuntu-latest, shard: 2, iterations: 2500 }
+          - { os: ubuntu-latest, shard: 3, iterations: 2500 }
+          - { os: ubuntu-latest, shard: 4, iterations: 2500 }
+          - { os: macos-latest, shard: 1, iterations: 1000 }
+          - { os: macos-latest, shard: 2, iterations: 1000 }
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Kill test
+        shell: bash
+        run: |
+          set -euo pipefail
+          seed="${{ github.run_id }}${{ matrix.shard }}"
+          # Stops itself well before the job's timeout and says how far it got.
+          NEX_KILL_ITERATIONS=${{ matrix.iterations }} NEX_KILL_SEED="$seed" NEX_KILL_BUDGET_SECS=9000 \
+            cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/kill.log"
+          # Every iteration ran: the final line, not a time-budget stop.
+          if ! grep -qE "^kill test: ${{ matrix.iterations }} iterations, [0-9]+ commits" "$RUNNER_TEMP/kill.log"; then
+            echo "::error::the kill test did not run all ${{ matrix.iterations }} iterations"
+            grep -E "^kill test: (stopped|[0-9]+ iterations)" "$RUNNER_TEMP/kill.log" || true
+            exit 1
+          fi
+
+  # The database on ext4 and XFS over dm-log-writes: every state a power
+  # cut could leave while the checkpoint thread races commits
+  # (tests/power_cut.rs). The test sets the device up itself, through sudo.
+  power-cut:
+    name: Power cuts (dm-log-writes, ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the test
+        run: cargo test --release --test power_cut --no-run
+      - name: The dm-log-writes module
+        run: .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
+      - name: Power cuts on a real file system
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/nex-db-power
+          OUTAGE_KERNEL_WORK="$RUNNER_TEMP/power" \
+          OUTAGE_KERNEL_MNT=/mnt/nex-db-power \
+          OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
+            cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/power.log"
+          grep -q "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/power.log"
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/nex-db-power && { echo "::error::/mnt/nex-db-power is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+
+  # Each planted bug (`--cfg nex_plant`, see build.rs) must fail the test
+  # that is there to catch it: the log cut past what the checkpoint made
+  # durable, and a checkpoint that takes in a commit not yet durable. The
+  # job passes only when the test ran and failed. The crash-point tests
+  # hold checkpoints and commits open at outage failpoints, so they catch
+  # both every run; the kill and power-cut tests depend on timing, so their
+  # result is reported and does not fail the workflow.
+  planted:
+    name: Planted bug (${{ matrix.plant }}, ${{ matrix.test }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        plant: [trim_past_checkpoint, checkpoint_not_durable]
+        test: [crash-points, kill, power-cut]
+        exclude:
+          # This plant loses a commit only when a checkpoint starts while
+          # a commit is numbered but not yet applied. The power-cut test
+          # has no hold points to widen that window and acknowledges 24
+          # commits; the kill test needs over a thousand to hit it once.
+          # The racing crash-point test and the kill test catch it.
+          - plant: checkpoint_not_durable
+            test: power-cut
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plant-${{ matrix.plant }}-${{ matrix.test }}
+      - name: The dm-log-writes module
+        if: matrix.test == 'power-cut'
+        run: .github/scripts/dm-log-writes.sh ext4
+      - name: The test fails
+        shell: bash
+        run: |
+          # The test is meant to fail: no -e, and the result is read below.
+          set +e -uo pipefail
+          plant='--cfg nex_plant="${{ matrix.plant }}"'
+          case "${{ matrix.test }}" in
+            crash-points)
+              export RUSTFLAGS="--cfg outage $plant"
+              cargo test --test crash --no-run
+              cargo test --test crash -- --nocapture \
+                test_commits_racing_a_checkpoint test_every_crash_point_leaves_a_database_that_opens \
+                2>&1 | tee "$RUNNER_TEMP/test.log"
+              ;;
+            kill)
+              export RUSTFLAGS="$plant"
+              cargo test --release --test kill --no-run
+              NEX_KILL_ITERATIONS=1000 NEX_KILL_SEED="${{ github.run_id }}" NEX_KILL_BUDGET_SECS=3600 \
+                cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
+              ;;
+            power-cut)
+              export RUSTFLAGS="$plant"
+              cargo test --release --test power_cut --no-run
+              sudo mkdir -p /mnt/nex-db-power
+              OUTAGE_KERNEL_WORK="$RUNNER_TEMP/power" OUTAGE_KERNEL_MNT=/mnt/nex-db-power \
+                cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture \
+                2>&1 | tee "$RUNNER_TEMP/test.log"
+              ;;
+          esac
+          # Caught only when the test failed with this plant's own
+          # signature, never on a build or harness error.
+          case "${{ matrix.plant }}" in
+            trim_past_checkpoint)
+              # The log no longer reaches back to what every store made
+              # durable: recovery keeps the database closed.
+              expected='records missing|NEX-1007' ;;
+            checkpoint_not_durable)
+              # A commit acknowledged after the checkpoint took it in is
+              # gone after the reopen, whole, or in part when some stores
+              # checkpointed before it applied and others after.
+              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part' ;;
+          esac
+          log="$RUNNER_TEMP/test.log"
+          # Counted unless named here. The kill test is a random search and
+          # reaches the not-durable race in only some runs (dev/PLAN.md
+          # D-211): it reports, and the racing crash-point test is the catch
+          # that counts, until a kill child with a second writer catches it
+          # in at least 9 of 10 runs.
+          counted=yes
+          if [ "${{ matrix.plant }}/${{ matrix.test }}" = checkpoint_not_durable/kill ]; then
+            counted=no
+          fi
+          if grep -q "test result: FAILED" "$log" && grep -qE "$expected" "$log"; then
+            where=$(grep -oE "(iteration [0-9]+|cut [0-9]+|commit [0-9]+)" "$log" | head -2 | paste -sd ' ' -)
+            echo "caught: $(grep -oE "$expected" "$log" | head -1) ($where)"
+            exit 0
+          fi
+          if grep -q "test result: FAILED" "$log"; then
+            verdict="failed, but not with its signature ($expected)"
+            grep -E "panicked|FAILED|error" "$log" | head -20
+          elif [ "${{ matrix.test }}" = kill ]; then
+            verdict="missed after $(grep -oE "^kill test: ([0-9]+|stopped by its time budget after [0-9]+ of [0-9]+) iterations, [0-9]+ commits" "$log" | tail -1 | sed 's/^kill test: //')"
+          else
+            verdict="was not caught"
+          fi
+          if [ "$counted" = yes ]; then
+            echo "::error::${{ matrix.plant }} under ${{ matrix.test }}: $verdict"
+            exit 1
+          fi
+          echo "::notice::${{ matrix.plant }} under ${{ matrix.test }} (reported, not counted): $verdict"

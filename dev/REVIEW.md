@@ -18,7 +18,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | `allowed` reads and opens the account record on every call | D-067 | **why not** (D-210): `auth/allowed` measures 2.0 us against 0.24 us for a session check, small beside a request; a roles cache would have to follow commit visibility exactly, and a stale role is a security fault. The benchmark stays for the tuning pass |
 | The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **fix**: the budget's auth share is passed to the auth process |
 | Audit export is refused with split auth | D-127 | **fix** or why not, after sizing the message it needs |
-| Incremental session checkpoints were moved to 0.6 and never scheduled again; each checkpoint writes the whole sealed table | D-065 | measured at 1,000,000 sessions, then **fix** or why not |
+| Incremental session checkpoints were moved to 0.6 and never scheduled again; each checkpoint writes the whole sealed table | D-065 | **done** for latency (D-211): a checkpoint (0.8 s at 1,000,000 sessions) now runs on its own thread, not on the commit that crosses the mark; incremental checkpoints themselves **after 1.0** (a format change for disk bandwidth and replay only) |
 | The search index is in memory, built at open from every searchable body, and outside the budget | D-100, D-150 | measured (heap per searchable entity, open time at 1,000,000), then **fix** or after 1.0 with the numbers stated |
 | `drop_collection` | API.md | **after 1.0** |
 | Entry accessors `display_date`, `created_by`, `updated_by`, `published_by`, `body`, `alternates` | D-036 | **after 1.0**; the `*_by` fields need storage, which is additive |
@@ -40,7 +40,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | No crash points inside wal-db and lsm-db | D-138 | **why not**: their own tests cover their internals, and nex-db's simulated-disk tests (D-178, D-186, D-194) cover the files they leave; restated in the readiness note |
 | State lost at a restart: lock-outs since the last checkpoint, last use, the listing-budget count, and kept rotation tokens | D-059, D-129, D-156, D-177 | **why not**: each is soft state whose loss widens a limit for one checkpoint interval and never lets a revoked session or a wrong password through |
 | Builds before 0.9.40 ignore the stopped-write mark; builds before 0.9.13 ignore the sealed mark | D-189, D-155 | **why not**: a mark cannot bind a build written before it |
-| The 0.1 exit asked for 10,000 kill-test iterations; 1,000 (Linux) and 500 (Windows) are recorded | ROADMAP 0.1 | Windows **done**: 10,000 iterations passed on 0.9.49 plus D-208 to D-210 (61,460 commits, 2 h 14 min, seed 1797560075914896701); Linux and macOS run in CI from D-211 on |
+| The 0.1 exit asked for 10,000 kill-test iterations; 1,000 (Linux) and 500 (Windows) are recorded | ROADMAP 0.1 | **done**: 10,000 iterations passed on Windows on 0.9.49 plus D-208 to D-210 (61,460 commits, 2 h 14 min, seed 1797560075914896701) and again with D-211 (46,184 commits, 2 h 11 min, seed 1797573366230059501); 10,000 on Linux and 2,000 on macOS pass in CI, which runs them weekly and on each change to the core |
 | D-181 says a restore to a point before a revocation brings the session back, while FR-14 says a restore never undoes a revocation | D-181, D-103 | **done** (D-207): D-181 corrected; a restore applies every later revocation again from the archive (D-103, `tests/backup.rs`) |
 
 ## 3. Security limits

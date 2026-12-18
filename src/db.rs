@@ -854,8 +854,11 @@ impl Builder {
     /// How much log to write between checkpoints, in bytes (default 64
     /// MiB). A checkpoint writes every engine's own files and drops the log
     /// records they hold, so the log, and the time an open takes, stay
-    /// bounded. It runs on the thread of the commit that crosses the mark,
-    /// after that commit is visible, and at close.
+    /// bounded. Since 0.9.50 the commit that crosses the mark wakes the
+    /// database's checkpoint thread and returns; a commit checkpoints on its
+    /// own thread only when the log has run four marks past the last
+    /// checkpoint, so writes faster than checkpoints still keep it bounded.
+    /// A checkpoint also runs at close.
     pub fn checkpoint_every(mut self, bytes: u64) -> Self {
         self.checkpoint_every = bytes;
         self
@@ -979,6 +982,9 @@ pub struct Database {
     /// Fires scheduled publishing; stopped when the owner is dropped.
     #[cfg(feature = "content")]
     scheduler: Option<crate::content::schedule::Scheduler>,
+    /// Runs the checkpoints commits ask for; stopped when the owner is
+    /// dropped.
+    checkpointer: Option<std::thread::JoinHandle<()>>,
 }
 
 /// What every handle of one open database shares.
@@ -1219,6 +1225,7 @@ impl Database {
             owner: true,
             #[cfg(feature = "content")]
             scheduler: None,
+            checkpointer: None,
         };
         if builder.replica {
             // A replica changes only by following its primary: no
@@ -1240,6 +1247,7 @@ impl Database {
                 &db.inner,
             ))?);
         }
+        db.checkpointer = start_checkpointer(&db.inner);
         Ok(db)
     }
 
@@ -1251,6 +1259,7 @@ impl Database {
             inner,
             owner: false,
             scheduler: None,
+            checkpointer: None,
         }
     }
 
@@ -2766,10 +2775,30 @@ impl Drop for Database {
         if let Some(scheduler) = self.scheduler.take() {
             scheduler.stop();
         }
+        self.inner.core.stop_checkpoints();
+        if let Some(thread) = self.checkpointer.take() {
+            let _ = thread.join();
+        }
         // Best effort: the log holds every commit, so a failure here only
         // means a longer replay at the next open.
         let _ = self.inner.core.checkpoint(&self.inner.engines, false);
     }
+}
+
+/// Start the thread that runs the checkpoints commits ask for, so the
+/// commit that crosses the mark returns without waiting for one (D-211).
+/// Without the thread (one could not be started), commits checkpoint on
+/// their own thread, as before.
+fn start_checkpointer(inner: &Arc<Inner>) -> Option<std::thread::JoinHandle<()>> {
+    inner.core.start_checkpoints();
+    let thread_inner = Arc::clone(inner);
+    let spawned = std::thread::Builder::new()
+        .name(crate::core::pipeline::CHECKPOINT_THREAD.to_owned())
+        .spawn(move || while thread_inner.core.checkpoint_when_due(&thread_inner.engines) {});
+    if spawned.is_err() {
+        inner.core.stop_checkpoints();
+    }
+    spawned.ok()
 }
 
 impl Inner {
@@ -3166,6 +3195,76 @@ mod tests {
             *failures.0.lock().unwrap(),
             vec![(content.clone(), 1), (accounts, 1), (content, 2)]
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A close while the checkpoint thread is part-way through a
+    /// checkpoint waits for it to end, then runs the closing checkpoint and
+    /// releases the directory: a reopen in the same process succeeds at once
+    /// and finds every commit (D-211).
+    #[test]
+    fn test_a_close_waits_for_the_checkpoint_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::Entity;
+
+        const HELD: Duration = Duration::from_millis(400);
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-close-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let page = |db: &Database, n: usize| {
+            db.commit(|tx| {
+                let rid = tx
+                    .content()
+                    .create(Entity::new("page").path(format!("/close/{n}")))?;
+                tx.content().publish(rid)
+            })
+            .unwrap();
+        };
+        let db = Database::builder(&dir)
+            .checkpoint_every(1024)
+            .open()
+            .unwrap();
+        let (entered, on_entry) = std::sync::mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let entered = Mutex::new(entered);
+        db.inner.core.pause_checkpoints(move || {
+            let _ = entered.lock().unwrap().send(());
+            std::thread::sleep(HELD);
+            done.store(true, Ordering::Release);
+        });
+        let mut written = 0;
+        while on_entry.try_recv().is_err() {
+            assert!(written < 10_000, "the checkpoint thread never started");
+            page(&db, written);
+            written += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The thread holds a checkpoint now; commits go on meanwhile.
+        page(&db, written);
+        written += 1;
+        let closing = Instant::now();
+        drop(db);
+        assert!(
+            finished.load(Ordering::Acquire),
+            "the close returned before the checkpoint in flight ended"
+        );
+        assert!(closing.elapsed() < HELD + Duration::from_secs(5));
+        let db = Database::open(&dir).unwrap();
+        for n in 0..written {
+            assert!(
+                db.content()
+                    .resolve(crate::DEFAULT_SITE, &format!("/close/{n}"))
+                    .unwrap()
+                    .is_some(),
+                "page {n} of {written}"
+            );
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

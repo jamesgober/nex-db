@@ -817,6 +817,8 @@ fn recovery(c: &mut Criterion) {
 /// `replica/*`: a read replica following its primary. `ship_receive_100`
 /// seals 100 commits of one page each on the primary, and opens and commits
 /// them on the replica (both on this machine, so each side's syncs count).
+/// `ship_receive_100_auth` is the same with 100 auth commits that each
+/// write recovery codes, sealed under the account's data key.
 /// `commit_not_shipping` and `commit_while_shipping` are one `content().put`
 /// before and after the primary first ships: after it, each commit also
 /// keeps its record for the next shipment.
@@ -866,6 +868,28 @@ fn replica(c: &mut Criterion) {
                                 .path(format!("/r/{i}")),
                         )
                         .unwrap();
+                }
+            },
+            |()| {
+                shipment.clear();
+                let _ = primary.ship(replica.position(), &mut shipment).unwrap();
+                black_box(replica.receive(&mut shipment.as_slice()).unwrap())
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    // Auth commits that write a private record under the account's data
+    // key: the shipment carries that key, found by opening each record's
+    // auth section on the primary.
+    let account = primary
+        .auth()
+        .sign_up("bench@example.com", "a bench password")
+        .unwrap();
+    c.bench_function("replica/ship_receive_100_auth", |b| {
+        b.iter_batched(
+            || {
+                for _ in 0..100 {
+                    let _ = primary.auth().new_recovery_codes(account).unwrap();
                 }
             },
             |()| {

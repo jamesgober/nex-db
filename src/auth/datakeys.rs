@@ -443,6 +443,45 @@ impl DataKeys {
                 .map_err(|_| Error::invalid("data key", "not 32 bytes"))?,
         );
         let mut inner = self.lock();
+        // Made meanwhile by another commit of the same account.
+        if inner.slots.contains_key(&account) {
+            drop(inner);
+            return self
+                .get(account)?
+                .ok_or_else(|| Error::corrupt("a data key", 0));
+        }
+        self.write_slot(&mut inner, account, &key, now_ms)?;
+        let _ = inner.pending.insert(account, now_ms);
+        Ok(key)
+    }
+
+    /// Keep `key` as the key of `account`, written and synced, as a replica
+    /// does with a key its primary made. A key already held is kept as it
+    /// is. Not tracked as made by this process: an account whose records
+    /// have not arrived yet keeps its key, and the commit that erases it
+    /// destroys the key.
+    pub(crate) fn put(
+        &self,
+        account: AccountId,
+        key: &Zeroizing<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        if inner.slots.contains_key(&account) {
+            return Ok(());
+        }
+        self.write_slot(&mut inner, account, key, now_ms)
+    }
+
+    /// Seal `key` into a free slot (or a new one) for `account`, which has
+    /// none, and sync it.
+    fn write_slot(
+        &self,
+        inner: &mut Inner,
+        account: AccountId,
+        key: &Zeroizing<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<()> {
         let sealed = Crypt::xchacha20_poly1305()
             .encrypt_with_aad(
                 &self.keys().of(inner.generation)?[..],
@@ -457,13 +496,6 @@ impl DataKeys {
         slot[..16].copy_from_slice(account.as_bytes());
         slot[16..24].copy_from_slice(&now_ms.to_le_bytes());
         slot[24..24 + SEALED].copy_from_slice(&sealed);
-        // Made meanwhile by another commit of the same account.
-        if inner.slots.contains_key(&account) {
-            drop(inner);
-            return self
-                .get(account)?
-                .ok_or_else(|| Error::corrupt("a data key", 0));
-        }
         let (n, grows) = match inner.free.pop() {
             Some(n) => (n, false),
             None => (inner.count, true),
@@ -496,12 +528,11 @@ impl DataKeys {
             let _ = changed.insert(n);
         }
         let _ = inner.slots.insert(account, (n, now_ms));
-        let _ = inner.pending.insert(account, now_ms);
         if inner.cache.len() >= CACHE {
             inner.cache.clear();
         }
         let _ = inner.cache.insert(account, key.clone());
-        Ok(key)
+        Ok(())
     }
 
     /// Destroy the key of `account`: its slot is overwritten with zeros and
@@ -631,6 +662,27 @@ mod tests {
         drop(keys);
         let keys = DataKeys::open(&path, slot_keys(4)).unwrap();
         assert!(keys.get(b).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_shipped_key_is_kept_once_and_not_settled() {
+        let dir = reseal_dir("put");
+        let path = dir.join("account-keys");
+        let a = AccountId::from_bytes([1; 16]);
+        let key = Zeroizing::new([5u8; 32]);
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        keys.put(a, &key, 9).unwrap();
+        // A key already held is kept as it is.
+        keys.put(a, &Zeroizing::new([6u8; 32]), 10).unwrap();
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key);
+        // Not made by this process: a checkpoint never drops it.
+        assert!(keys.settle(u64::MAX).is_empty());
+        drop(keys);
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        assert_eq!(*keys.get(a).unwrap().unwrap(), *key);
+        keys.destroy(a).unwrap();
+        assert!(keys.get(a).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

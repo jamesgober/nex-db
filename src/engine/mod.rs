@@ -133,6 +133,26 @@ pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     out.store_retired_runs += usage.retired_runs();
 }
 
+/// An account whose data key a replica needs to apply a commit, noted when
+/// the commit applied on the primary and kept with it for shipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShipNote {
+    /// The engine of the section that needs the key.
+    pub(crate) engine: EngineId,
+    /// Its collection.
+    pub(crate) collection: u32,
+    /// The account.
+    pub(crate) account: [u8; 16],
+}
+
+/// A key a replica needs and the log does not carry: an account's data key.
+pub(crate) struct ShippedKey {
+    /// The account the key seals the records of.
+    pub(crate) account: [u8; 16],
+    /// The key.
+    pub(crate) key: crypt_io::Zeroizing<[u8; 32]>,
+}
+
 /// Implemented once per engine.
 pub(crate) trait Engine: Send + Sync {
     /// The engine's fixed id.
@@ -176,6 +196,65 @@ pub(crate) trait Engine: Send + Sync {
     /// [`Error::KeyUnavailable`] when the section is sealed under a key this
     /// engine does not hold (the primary was re-keyed).
     fn readable(&self, _seq: Seq, _section: &Section<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    /// [`apply`](Self::apply), and add to `accounts` each account whose
+    /// key a replica needs to apply `section` and the log never carries
+    /// (the auth engine's per-account data keys). Called instead of
+    /// `apply` once the database ships, so the keys of a commit in the
+    /// ship buffer are found without opening it again, also after a
+    /// finished re-key dropped the keys it is sealed under. The default
+    /// notes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`apply`](Self::apply).
+    fn apply_noting(
+        &self,
+        seq: Seq,
+        section: &Section<'_>,
+        changes: &mut Vec<Change>,
+        _accounts: &mut Vec<[u8; 16]>,
+    ) -> Result<()> {
+        self.apply(seq, section, changes)
+    }
+
+    /// The accounts [`apply_noting`](Self::apply_noting) would note for
+    /// `section`, found by opening it: for a commit shipped from the log.
+    /// The log holds no section under keys the engine has dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sealed`] when the engine cannot open the section now, and
+    /// [`Error::Corrupt`] when it does not decode.
+    fn keyed_accounts(
+        &self,
+        _seq: Seq,
+        _section: &Section<'_>,
+        _accounts: &mut Vec<[u8; 16]>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// The key of a noted `account`, to ship; `None` when the engine no
+    /// longer holds one (the account was erased since).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sealed`] while the engine's keys are not in memory, and
+    /// [`Error::Storage`] when reading the key fails.
+    fn account_key(&self, _account: [u8; 16]) -> Result<Option<crypt_io::Zeroizing<[u8; 32]>>> {
+        Ok(None)
+    }
+
+    /// Keep keys a shipment carried, before the records that need them
+    /// apply. Keys already held are kept as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when writing a key fails.
+    fn take_keys(&self, _keys: &[ShippedKey]) -> Result<()> {
         Ok(())
     }
 

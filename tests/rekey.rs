@@ -551,8 +551,13 @@ fn test_a_replica_refuses_new_keys_until_it_is_rekeyed() {
         .content()
         .create(Entity::new("page").path("/a"))
         .unwrap();
+    // Made after the replica's seed, under the keys the re-key drops: the
+    // shipment still carries its data key once the re-key has finished.
+    let bob = primary.auth().sign_up("bob@example.com", PASSWORD).unwrap();
     primary.rekey(t.key("b")).unwrap();
+    assert!(!primary.key_status().unwrap().finishing());
     let new = sign_in(&primary, "ann@example.com").unwrap();
+    let cy = primary.auth().sign_up("cy@example.com", PASSWORD).unwrap();
     // The commits before the re-key arrive; the first under the new keys
     // is refused before anything of it is written.
     assert!(matches!(
@@ -572,6 +577,8 @@ fn test_a_replica_refuses_new_keys_until_it_is_rekeyed() {
     assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
     assert!(valid_on(&replica, &old));
     assert!(valid_on(&replica, &new));
+    assert!(replica.auth().account(bob).unwrap().is_some());
+    assert!(replica.auth().account(cy).unwrap().is_some());
     let _ = primary.auth().revoke(&old).unwrap();
     let _ = ship(&primary, &replica).unwrap();
     assert!(!valid_on(&replica, &old));
@@ -588,6 +595,8 @@ fn test_a_replica_refuses_new_keys_until_it_is_rekeyed() {
         .unwrap();
     assert!(valid_on(&replica, &new));
     assert!(!valid_on(&replica, &old));
+    assert!(replica.auth().account(bob).unwrap().is_some());
+    assert!(replica.auth().account(cy).unwrap().is_some());
 }
 
 #[test]

@@ -208,10 +208,10 @@ From 0.3 the builder configures what `open` takes by default:
 | `.keys(Keys::secret(&mut [u8; 32]))`: key bytes the application holds; nex-db keeps its own copy and zeroes the buffer | 0.9.17 | |
 | `.keys(Keys::vault(name))`: the root key in the OS credential store (feature `vault`) | 0.9.34 | |
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
-| `.max_snapshot_age(Duration)` | planned (fixed at the default until then) | 60 s |
+| `.max_snapshot_age(Duration)` | fixed at the default through 1.0 (D-207) | 60 s |
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes | 0.3 | 64 MiB |
 | `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
-| `.commit_queue(n)`, `.hashing_slots(n)` | planned (fixed at the defaults until then) | 4,096; one per CPU |
+| `.commit_queue(n)`, `.hashing_slots(n)` | fixed at the defaults through 1.0 (D-207) | 4,096; one per CPU |
 | `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |
 | `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
 | `.observer(impl Observer)` | 0.4 | none |
@@ -722,7 +722,7 @@ A valid export proves that the chain verified when it was made and that
 these are its records with consecutive ids over the range, unchanged and
 none left out. Events carry ids, kinds, and times only. Each export carries
 the chain's link before and after its range, so exports of consecutive
-ranges join (`continues`). Not with split auth in 0.8.
+ranges join (`continues`). Not with split auth.
 
 ### Sealed mode (0.9.13)
 
@@ -1611,8 +1611,7 @@ An entity has an optional parent and an order among its parent's children,
 set with `Entity::parent(id)` and `Entity::order(i64)`, or later with
 `set_parent(id, Option<EntityId>)` and `set_order(id, i64)` (tx).
 `try_children(id)` lists the children in any status, lowest order first, ties
-by record id, with one store scan (`children(id)`, deprecated since 0.9.9,
-returns none on a read error);
+by record id, with one store scan;
 `ancestors(id)` gives the parent first and the root last. A parent is a
 reference that restricts: it cannot be deleted while it has children. A
 parent that would make a cycle, or a tree deeper than 64, is `Invalid`.
@@ -1747,7 +1746,7 @@ the application's.
 | `.by_author(a)` | 0.4 | P0 |
 | `.term(t)` | 0.4 | P0 |
 | `.sticky_first()`: sticky entities (`Entity::sticky()`, `set_sticky(id, bool)`, `Entry::sticky()`) first, then the others, each in the listing's order | 0.5 | P0 |
-| `try_children(id) -> Result<Vec<EntityId>>` (0.9.9; `children(id) -> Vec<EntityId>` deprecated), `ancestors(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
+| `try_children(id) -> Result<Vec<EntityId>>` (0.9.9), `ancestors(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
 | `referenced_by(id) -> Result<Vec<EntityId>>` | 0.4 | P1 |
 | `stream(Listing) -> Stream`, an iterator of `Result<Entry>` reading page by page, for sitemaps and feeds | 0.5 | P1 |
 | `search(locale, &Search) -> Result<Hits>` | 0.5 | P1 |
@@ -1846,7 +1845,7 @@ assert_eq!(changed, [(id, 0), (id, 1)]);
 | Call | Since | Grade |
 |---|---|---|
 | `db.health() -> Health` (`Ready`, `Recovering`, `ReadOnly { reason }`) | 0.4 | P1 |
-| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `listed` and `listing_rows` (0 and deprecated since 0.9.6: listings are in the store), `unique_values`, `children`, and `scheduled` (0 and deprecated since 0.9.9: they are in the store), `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; since 0.9.38 `session_bytes` (the heap the session tables hold: sessions and revocation entries, their index, timers, per-account index, device bindings, and rotation links; it follows the most entries held at once, as the heap does, since freed cells are kept for reuse); counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
+| `db.memory() -> Memory`: what the database holds in memory now, by structure, summed over the realms and spaces this process hosts: `routes_cached`, `entries_cached`, `search_documents`, `search_words`, `snapshot_keys`, `snapshot_bytes`, `sessions`, `stores`, `store_buffer_bytes` (a bound); since 0.9.7 what the stores hold now, from lsm-db: `store_held_bytes` (the sum of the next four), `store_write_buffer_bytes`, `store_cache_bytes`, `store_index_bytes`, `store_compaction_bytes`, with `store_runs` and `store_retired_runs`; and `ship_buffer_bytes`, `feed_commits`, `feed_bytes`; since 0.9.11 `budget_bytes`, `budget_held_bytes` (what the parts in the budget hold now), `entry_cache_bytes`, and `route_cache_bytes`; since 0.9.38 `session_bytes` (the heap the session tables hold: sessions and revocation entries, their index, timers, per-account index, device bindings, and rotation links; it follows the most entries held at once, as the heap does, since freed cells are kept for reuse); counts are exact, byte figures are heap estimates, bounded structures say their bound in their docs; for a metrics loop, not for each request | 0.9.5 | P2 |
 | `Observer` trait: `on_commit(&CommitInfo)` (position, attempts, time taken), `on_error(&Error)`, `on_security_event(&SecurityEvent)`, from 0.9.30 `on_release(&ReleaseEvent)` (a scheduled release ran or failed: `release`, `scheduled`, `fired`, `published`, `skipped`, `failed`, `item`, `late()`); every method has an empty default; set with `Builder::observer`; not called when none is set | 0.4 | P1 |
 | `nex_db::metrics::Recorder` (feature `metrics`): `Recorder::new(&metrics_lib::Registry)`, an `Observer` for `Builder::observer`; counters `nex_db_commits_total`, `nex_db_commit_retries_total`, `nex_db_errors_total { code }`, `nex_db_security_events_total { kind }`, and the timer `nex_db_commit_seconds`; labels carry codes and kinds only; from 0.9.13 every code is counted (NEX-1013 and NEX-1014 were not before) | 0.4 | P2 |
 
@@ -2044,7 +2043,10 @@ the operating-system error for `Storage`.
 | collection name | 64 bytes |
 | listing page | 1,000 entries |
 
-From 0.3 every limit that is not part of a format can be set in the builder.
+Of these, sessions per database is set in the builder (`max_sessions`). The
+others are fixed: most bound what a record's encoding holds, and the rest
+stay fixed through 1.0. A builder setting for one of them would be additive
+after 1.0 (`dev/PLAN.md` D-207).
 
 ## What the API never offers
 

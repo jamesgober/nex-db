@@ -75,7 +75,7 @@ hold, and this draft may change.
 
 ## Formats at the freeze
 
-The numbers each format has in 0.9.45. Where two are written, the higher one
+The numbers each format has in 0.9.49. Where two are written, the higher one
 is written only after the step named, so a database that never took it keeps
 the lower one. "Read" lists the older numbers the current version still opens.
 

@@ -5337,17 +5337,6 @@ impl Content<'_> {
         tree::children(&engine.store, engine.collection, rid)
     }
 
-    /// The children of `rid`, as [`try_children`](Self::try_children), or
-    /// none when the store cannot be read.
-    #[deprecated(
-        since = "0.9.9",
-        note = "the page tree is read from the store; use `try_children`"
-    )]
-    #[must_use]
-    pub fn children(&self, rid: EntityId) -> Vec<EntityId> {
-        self.try_children(rid).unwrap_or_default()
-    }
-
     /// The ancestors of `rid`, its parent first and the root last: for
     /// breadcrumbs. Empty for an entity at the root or one that does not
     /// exist.

@@ -75,7 +75,7 @@ cargo run --example site
 
 ## Status
 
-Version 0.8, before 1.0: file formats and the API may still change, each change recorded in [`CHANGELOG.md`](./CHANGELOG.md) with how to migrate. The API through 1.0 is in [`docs/API.md`](./docs/API.md). The plan is in [`dev/PLAN.md`](./dev/PLAN.md) and the schedule in [`dev/ROADMAP.md`](./dev/ROADMAP.md).
+Version 0.9, before 1.0: file formats and the API may still change, each change recorded in [`CHANGELOG.md`](./CHANGELOG.md) with how to migrate. The API through 1.0 is in [`docs/API.md`](./docs/API.md). The plan is in [`dev/PLAN.md`](./dev/PLAN.md) and the schedule in [`dev/ROADMAP.md`](./dev/ROADMAP.md).
 
 After `Database::enable_commit_keys()` (0.9.29), versions 0.9.28 and older report the database as corrupt ("NEX-1007: the catalog checkpoint failed a check"). It is not corrupt, and should not be restored from a backup: it needs 0.9.29 or later. A database where `enable_commit_keys()` has not run still opens in older versions.
 

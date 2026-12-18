@@ -287,10 +287,6 @@ fn test_memory_counts_what_each_structure_holds() {
     let memory = db.memory();
     assert_eq!(memory.routes_cached(), 3);
     assert_eq!(memory.entries_cached(), 3);
-    // Listings are read from the store.
-    #[allow(deprecated)]
-    let listed = (memory.listed(), memory.listing_rows());
-    assert_eq!(listed, (0, 0));
     assert_eq!(
         db.content()
             .list(&Listing::latest("page").limit(100))

@@ -6,6 +6,16 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Removed
+
+- The names deprecated since 0.8: `Rid` (use `EntityId`), `Login` (use `PasswordCheck`), `Entry::rid` (use `Entry::id`), and `Hit::rid` (use `Hit::entity`); `Content::children`, deprecated since 0.9.9 (use `Content::try_children`); and the `Memory` getters that have returned 0 since 0.9.6 and 0.9.9: `listed`, `listing_rows`, `unique_values`, `children`, and `scheduled` (`dev/PLAN.md` D-207).
+
+### Documentation
+
+- `dev/REVIEW.md`: the 0.10.x review's list of every accepted gap, deferred item, and known issue, with what happens to each before 1.0 (D-207).
+- `docs/API.md`: `max_snapshot_age`, `commit_queue`, and `hashing_slots` stay fixed at their defaults through 1.0, and the limits section says which limit the builder sets.
+- `dev/PLAN.md`: a restore applies again every revocation after its point, so it never needs the revocation's tombstone (D-181 corrected); the dependency table as of 0.9.49.
+
 ## [0.9.49] - 2026-12-17
 
 A replica reads every account its primary creates. Replica shipments are written in format 2.

@@ -101,10 +101,6 @@ ulid_id!(
     "release id"
 );
 
-/// The name of [`EntityId`] before 0.8.
-#[deprecated(since = "0.8.0", note = "renamed to `EntityId`")]
-pub type Rid = EntityId;
-
 #[cfg(test)]
 mod tests {
     use super::*;

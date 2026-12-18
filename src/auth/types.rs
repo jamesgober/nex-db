@@ -687,10 +687,6 @@ pub enum PasswordCheck {
     },
 }
 
-/// The name of [`PasswordCheck`] before 0.8.
-#[deprecated(since = "0.8.0", note = "renamed to `PasswordCheck`")]
-pub type Login = PasswordCheck;
-
 /// Whether an account may sign in.
 ///
 /// A lock-out or suspension whose `until` has passed reads as `Active`.

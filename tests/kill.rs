@@ -9,8 +9,8 @@
 //! followed by a revocation commit and `REVOKED <writer> <i>`. Several
 //! writers keep commits numbered but not yet applied while a checkpoint
 //! starts, which one writer rarely does: against a checkpoint planted to
-//! take in such a commit, four writers caught it in every CI run measured,
-//! two in four of six, one in five of nine (`dev/PLAN.md` D-211). The parent kills the child (`SIGKILL` /
+//! take in such a commit, four writers caught it in 15 of 15 CI runs
+//! measured, two in four of six, one in five of nine (`dev/PLAN.md` D-211). The parent kills the child (`SIGKILL` /
 //! `TerminateProcess`), sometimes while it is still opening the database,
 //! then reopens and checks, for each writer:
 //!

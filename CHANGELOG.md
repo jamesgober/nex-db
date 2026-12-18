@@ -14,6 +14,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - The split auth process takes a quarter of `memory_budget`: its realms share one block cache of half that part, and their write buffers divide a quarter of it. It kept lsm-db's defaults before (an 8 MiB block cache and a 4 MiB write buffer per realm), outside the budget, so sixteen realms took 192 MiB whatever the budget. The application process divides the other three quarters, so its block cache is 24 MiB instead of 32 MiB at the default 64 MiB; the auth process's sizes for one realm at the default are the same as before. `Memory::budget_bytes` reports the whole budget (`dev/PLAN.md` D-212).
 
+### Tests
+
+- The kill test's child commits on four writer threads (`NEX_KILL_WRITERS`, default 4), so a kill can land while several commits are numbered but not yet applied and a checkpoint starts. Against the planted bug where a checkpoint takes in such a commit, it caught the bug in 15 of 15 CI runs of 1,000 iterations, each within its first 130, and that CI leg now fails the workflow when it misses (`dev/PLAN.md` D-211).
+
 ## [0.9.50] - 2026-12-18
 
 Checkpoints run on a thread of their own, so no commit waits for one. A store whose background compaction keeps failing is reported, with a running count.

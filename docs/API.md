@@ -234,7 +234,14 @@ indexes are read through the block cache in parts of 64 entries, so the
 budget bounds them; only each run's top level stays in memory
 (`store_index_bytes`, about a 64th of the index, 2.4 MiB at 10,000,000
 entities). The search index (with searchable fields) grows with the data.
-An auth engine in a separate process keeps lsm-db's own defaults.
+With split auth (since 0.9.51) the auth process takes a quarter of the
+budget, divided there the same way: half its block cache, a quarter its
+realms' write buffers (it has no entry or route caches). The application
+process keeps the other three quarters, and `budget_bytes` still reports the
+whole budget. At the default 64 MiB the auth process has a block cache of
+8 MiB and a 4 MiB write buffer for one realm, the sizes it had before. Each
+process raises its part to the 4 MiB least on its own. `db.memory()` reports
+the application process only.
 
 Keys are named, or (0.9.17) given as bytes by the application, never
 written in configuration. A key the database needs and cannot get keeps it
@@ -1167,6 +1174,7 @@ process is the running program itself, so the two always match.
 | protocol | nex-db | messages |
 |---|---|---|
 | 1 | 0.9.47 | the messages as of 0.9.47, unchanged from 0.9.46 |
+| 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget |
 
 ## The content engine
 

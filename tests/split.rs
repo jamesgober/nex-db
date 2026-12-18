@@ -898,6 +898,39 @@ fn test_split_auth_refuses_a_key_from_the_environment() {
     assert!(matches!(opened, Err(Error::Invalid { field: "keys", .. })));
 }
 
+/// The auth process takes a quarter of the memory budget: the application
+/// keeps the rest, reports the whole figure, and the auth process divides
+/// its part again when a realm is hosted.
+fn test_the_auth_process_takes_its_part_of_the_budget() {
+    let t = TempDir::new("budget");
+    let budget = 64 << 20;
+    let db = Database::builder(t.at("split"))
+        .auth(AuthMode::separate_process())
+        .memory_budget(budget)
+        .open()
+        .unwrap();
+    let whole = Database::builder(t.at("embedded"))
+        .memory_budget(budget)
+        .open()
+        .unwrap();
+    assert_eq!(db.memory().budget_bytes(), budget);
+    // The application's shared block cache is three eighths of the budget
+    // instead of half, and it holds no auth store.
+    assert!(db.memory().store_buffer_bytes() + (8 << 20) <= whole.memory().store_buffer_bytes());
+    db.define_realm("staff", RealmPolicy::new()).unwrap();
+    let hash = db.auth().hash_password(PASSWORD).unwrap();
+    let staff = db.auth_realm("staff").unwrap();
+    let _ = staff.create_account("kim@example.com", &hash).unwrap();
+    assert!(matches!(
+        staff
+            .sign_in("kim@example.com", PASSWORD, SessionSpec::web())
+            .unwrap(),
+        SignIn::Success { .. }
+    ));
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = token_of(sign_in(&db, "ann@example.com"));
+}
+
 fn test_threads_share_the_channel() {
     let t = TempDir::new("threads");
     let db = split(&t.at("db"));
@@ -1575,6 +1608,10 @@ const TESTS: &[Test] = &[
         test_a_killed_auth_process_fails_calls_and_stops_writes,
     ),
     ("threads_share_the_channel", test_threads_share_the_channel),
+    (
+        "the_auth_process_takes_its_part_of_the_budget",
+        test_the_auth_process_takes_its_part_of_the_budget,
+    ),
     (
         "split_auth_refuses_a_key_from_the_environment",
         test_split_auth_refuses_a_key_from_the_environment,

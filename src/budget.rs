@@ -22,8 +22,13 @@
 //! change feed, sessions, the auth engine's data-key cache, and a
 //! compaction's transient buffers. Two parts grow with the data: the runs'
 //! top levels (about 0.25 bytes per entity) and the search index (with
-//! searchable fields). An auth engine in another process (`split-auth`)
-//! keeps lsm-db's defaults there.
+//! searchable fields).
+//!
+//! With the auth engine in another process (`split-auth`), that process
+//! takes a quarter of the budget, split there the same way (it has no
+//! entry or route caches, so it uses three quarters of its part), and the
+//! application keeps the rest. Auth stores hold accounts only: sessions
+//! are outside the budget, and a session check reads no store.
 
 use lsm_db::{BlockCache, LsmConfig};
 
@@ -33,6 +38,10 @@ pub(crate) const DEFAULT_BUDGET: usize = crate::db::DEFAULT_MEMORY_BUDGET;
 
 /// The smallest budget; a smaller one is raised to it.
 pub(crate) const MIN_BUDGET: usize = 4 * 1024 * 1024;
+
+/// The part of the budget an auth process takes: a quarter.
+#[cfg(feature = "split-auth")]
+const AUTH_PROCESS_PART: usize = 4;
 
 /// The most one store's write buffer holds.
 const MAX_WRITE_BUFFER: usize = lsm_db::DEFAULT_MEMTABLE_CAPACITY;
@@ -66,7 +75,10 @@ pub(crate) struct Shares {
 /// The budget and the block cache every store shares.
 #[derive(Debug)]
 pub(crate) struct Budget {
+    /// The budget the database was given, raised to [`MIN_BUDGET`].
     total: usize,
+    /// This process's part of it, which the shares divide.
+    part: usize,
     cache: BlockCache,
 }
 
@@ -76,11 +88,25 @@ impl Budget {
         let total = total.max(MIN_BUDGET);
         Budget {
             total,
+            part: total,
             cache: BlockCache::new(total / 2),
         }
     }
 
-    /// The budget, in bytes.
+    /// A budget of `total` bytes, raised to [`MIN_BUDGET`], with the auth
+    /// engine in another process: this process's part, and the bytes the
+    /// auth process takes (a quarter), which it raises to [`MIN_BUDGET`]
+    /// itself.
+    #[cfg(feature = "split-auth")]
+    pub(crate) fn without_auth(total: usize) -> (Self, usize) {
+        let whole = total.max(MIN_BUDGET);
+        let auth = whole / AUTH_PROCESS_PART;
+        let mut budget = Budget::new(whole - auth);
+        budget.total = whole;
+        (budget, auth)
+    }
+
+    /// The budget the database was given, in bytes.
     pub(crate) const fn total(&self) -> usize {
         self.total
     }
@@ -94,8 +120,8 @@ impl Budget {
     /// `spaces` of them spaces.
     pub(crate) fn shares(&self, stores: usize, spaces: usize) -> Shares {
         let write_buffer =
-            (self.total / 4 / stores.max(1)).clamp(MIN_WRITE_BUFFER, MAX_WRITE_BUFFER);
-        let cache = self.total / 8 / spaces.max(1);
+            (self.part / 4 / stores.max(1)).clamp(MIN_WRITE_BUFFER, MAX_WRITE_BUFFER);
+        let cache = self.part / 8 / spaces.max(1);
         #[cfg(all(test, not(nex_measure)))]
         let route_cache = cache.min(TEST_ROUTE_CACHE);
         #[cfg(not(all(test, not(nex_measure))))]
@@ -157,5 +183,28 @@ mod tests {
         let config = small.store_config(small.shares(2, 1));
         assert_eq!(config.shared_block_cache(), Some(small.block_cache()));
         assert_eq!(config.memtable_capacity_bytes(), 512 << 10);
+    }
+
+    #[cfg(feature = "split-auth")]
+    #[test]
+    fn test_an_auth_process_takes_a_quarter_of_the_budget() {
+        let (app, auth) = Budget::without_auth(DEFAULT_BUDGET);
+        assert_eq!(auth, 16 << 20);
+        assert_eq!(app.total(), DEFAULT_BUDGET);
+        assert_eq!(app.block_cache().capacity(), 24 << 20);
+        // The auth process at the default: lsm-db's own cache and write
+        // buffer sizes for one realm, as before it took a part.
+        let process = Budget::new(auth);
+        assert_eq!(process.block_cache().capacity(), 8 << 20);
+        assert_eq!(process.shares(1, 0).write_buffer, 4 << 20);
+        // The shares add up to the budget.
+        assert!(
+            app.block_cache().capacity()
+                + 2 * app.shares(1, 1).entry_cache
+                + app.shares(1, 1).write_buffer
+                + process.block_cache().capacity()
+                + process.shares(1, 0).write_buffer
+                <= DEFAULT_BUDGET
+        );
     }
 }

@@ -34,7 +34,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -109,57 +109,6 @@ impl From<Error> for Attempt {
     }
 }
 
-/// How far past the checkpoint mark the log may run, in marks, before a
-/// commit checkpoints itself although a checkpoint thread runs.
-const CHECKPOINT_BEHIND: u64 = 4;
-
-/// Wakes a checkpoint thread when a commit crosses the mark.
-#[derive(Debug, Default)]
-struct CheckpointSignal {
-    /// (a thread waits, a checkpoint is due, stopped)
-    state: Mutex<(bool, bool, bool)>,
-    cond: Condvar,
-}
-
-impl CheckpointSignal {
-    fn start(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *state = (true, false, false);
-    }
-
-    /// Mark a checkpoint due and wake the thread; false when there is no
-    /// thread, and the caller checkpoints itself.
-    fn wake(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.0 || state.2 {
-            return false;
-        }
-        state.1 = true;
-        self.cond.notify_one();
-        true
-    }
-
-    /// Wait until a checkpoint is due (true) or the signal is stopped
-    /// (false).
-    fn wait(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !state.1 && !state.2 {
-            state = self
-                .cond
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        state.1 = false;
-        !state.2
-    }
-
-    fn stop(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.2 = true;
-        self.cond.notify_all();
-    }
-}
-
 /// The core of one open database.
 #[derive(Debug)]
 pub(crate) struct Core {
@@ -190,8 +139,6 @@ pub(crate) struct Core {
     since_checkpoint: AtomicU64,
     /// Log bytes that start a checkpoint.
     checkpoint_every: AtomicU64,
-    /// Wakes the database's checkpoint thread, when it has one.
-    checkpoint_due: CheckpointSignal,
     catalog: Catalog,
     /// Recent changes for the change feed.
     feed: FeedLog,
@@ -235,7 +182,6 @@ impl Core {
             checkpointing: Mutex::new(()),
             since_checkpoint: AtomicU64::new(0),
             checkpoint_every: AtomicU64::new(CHECKPOINT_EVERY),
-            checkpoint_due: CheckpointSignal::default(),
             catalog,
             feed: FeedLog::default(),
             ship: ShipBuffer::default(),
@@ -619,52 +565,15 @@ impl Core {
     /// no other is running. Best effort: a failed checkpoint leaves the log
     /// as it is.
     fn maybe_checkpoint(&self, engines: &dyn Registry) {
-        let since = self.since_checkpoint.load(Ordering::Acquire);
-        let every = self.checkpoint_every.load(Ordering::Acquire);
-        if since < every {
-            return;
-        }
-        // With a checkpoint thread the commit only wakes it, unless the log
-        // has run past the mark by `CHECKPOINT_BEHIND` times: then the
-        // commit checkpoints too, so writes faster than checkpoints still
-        // keep the log bounded.
-        if self.checkpoint_due.wake() && since < every.saturating_mul(CHECKPOINT_BEHIND) {
+        let due = self.since_checkpoint.load(Ordering::Acquire)
+            >= self.checkpoint_every.load(Ordering::Acquire);
+        if !due {
             return;
         }
         // Another commit is already checkpointing: leave it to that one.
         if let Ok(one) = self.checkpointing.try_lock() {
             let _ = self.checkpoint_locked(engines, true, &one);
         }
-    }
-
-    /// For the checkpoint thread: wait until a commit crosses the mark, then
-    /// checkpoint as that commit would have. Returns false once
-    /// [`stop_checkpoints`](Self::stop_checkpoints) was called.
-    pub(crate) fn checkpoint_when_due(&self, engines: &dyn Registry) -> bool {
-        if !self.checkpoint_due.wait() {
-            return false;
-        }
-        let due = self.since_checkpoint.load(Ordering::Acquire)
-            >= self.checkpoint_every.load(Ordering::Acquire);
-        if due {
-            if let Ok(one) = self.checkpointing.try_lock() {
-                // A failure halts the core, which `health()` reports.
-                let _ = self.checkpoint_locked(engines, true, &one);
-            }
-        }
-        true
-    }
-
-    /// Commits checkpoint through a thread from now on: see
-    /// [`checkpoint_when_due`](Self::checkpoint_when_due).
-    pub(crate) fn start_checkpoints(&self) {
-        self.checkpoint_due.start();
-    }
-
-    /// End [`checkpoint_when_due`](Self::checkpoint_when_due)'s wait for
-    /// good; commits checkpoint on their own thread again.
-    pub(crate) fn stop_checkpoints(&self) {
-        self.checkpoint_due.stop();
     }
 
     fn write_or_fail(

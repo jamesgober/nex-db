@@ -148,7 +148,7 @@ jobs:
             kill)
               export RUSTFLAGS="$plant"
               cargo test --release --test kill --no-run
-              NEX_KILL_ITERATIONS=1000 NEX_KILL_SEED="${{ github.run_id }}" \
+              NEX_KILL_ITERATIONS=10000 NEX_KILL_SEED="${{ github.run_id }}" \
                 cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
               ;;
             power-cut)

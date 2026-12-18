@@ -656,6 +656,7 @@ impl Core {
             // the commits in flight meanwhile were acknowledged, and before
             // the next checkpoint.
             #[cfg(outage)]
+            #[allow(clippy::panic)]
             if outage::failpoint::hit("nex.checkpoint.cut").is_err() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 panic!("crash point `nex.crash` after the log cut");

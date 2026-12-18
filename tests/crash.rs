@@ -492,12 +492,15 @@ mod sweep {
         // often in flight while the other's wakes the checkpoint thread.
         let pages = std::sync::Arc::clone(&db);
         let _ = std::thread::spawn(move || {
-            for n in 0.. {
+            let mut n = 0u64;
+            loop {
                 page_in(&pages, "site", &format!("/race/{n}"));
+                n += 1;
             }
         });
         let password = db.auth().hash_password(super::PASSWORD).unwrap();
-        for n in 0.. {
+        let mut n = 0u64;
+        loop {
             let token = db
                 .commit(|tx| {
                     let mut auth = tx.auth_realm("users")?;
@@ -507,6 +510,7 @@ mod sweep {
                 })
                 .unwrap();
             super::say(&Ack::Session("users".to_owned(), token.as_str().to_owned()));
+            n += 1;
         }
     }
 

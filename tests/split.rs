@@ -1657,10 +1657,6 @@ const TESTS: &[Test] = &[
         test_the_auth_process_takes_its_part_of_the_budget,
     ),
     (
-        "the_auth_process_takes_its_part_of_the_budget",
-        test_the_auth_process_takes_its_part_of_the_budget,
-    ),
-    (
         "split_auth_refuses_a_key_from_the_environment",
         test_split_auth_refuses_a_key_from_the_environment,
     ),

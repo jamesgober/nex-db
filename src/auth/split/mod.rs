@@ -44,7 +44,7 @@ pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 /// Raised only when a message changes: its layout, a new message either
 /// side may send, or what one means. Each raise is listed in
 /// `docs/API.md` (Split auth).
-pub(crate) const PROTOCOL: u32 = 1;
+pub(crate) const PROTOCOL: u32 = 2;
 
 /// The nex-db version this program was built with: sent with the protocol
 /// so an error can name both sides' versions. Never compared.
@@ -355,6 +355,7 @@ pub(crate) fn start(
     keys: &crate::core::keys::Keys,
     new_database: bool,
     max_sessions: usize,
+    budget: usize,
 ) -> Result<std::sync::Arc<Channel>> {
     let dir = remote::utf8(dir)?;
     let (kind, name) = keys.wire()?;
@@ -367,7 +368,11 @@ pub(crate) fn start(
         wire::put_bool(w, new_database);
         w.u64(max_sessions as u64);
         w.u32(PROTOCOL);
-        wire::put_str(w, VERSION)
+        wire::put_str(w, VERSION)?;
+        // After the protocol, so a peer of another protocol reads that
+        // first and says so. Since protocol 2.
+        w.u64(budget as u64);
+        Ok(())
     })
 }
 

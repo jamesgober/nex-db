@@ -34,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -173,10 +173,14 @@ fn check(root: &Path, acked: &[Ack]) -> Result<(), String> {
             return Err(format!("commit {i}: the page and the session disagree"));
         }
     }
+    // A path of its own each time: a crash during this check's own writes
+    // may keep the page an earlier check of the same state committed.
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    let after = format!("/after/{}", CHECKS.fetch_add(1, Ordering::Relaxed));
     db.commit(|tx| {
         let rid = tx
             .content()
-            .create(Entity::new("note").site(SITE).path("/after"))?;
+            .create(Entity::new("note").site(SITE).path(after.as_str()))?;
         tx.content().publish(rid)
     })
     .map_err(|e| format!("a commit after the open: {e}"))?;

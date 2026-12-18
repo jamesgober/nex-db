@@ -126,7 +126,8 @@ jobs:
       - name: The test fails
         shell: bash
         run: |
-          set -uo pipefail
+          # The test is meant to fail: no -e, and the result is read below.
+          set +e -uo pipefail
           plant='--cfg nex_plant="${{ matrix.plant }}"'
           case "${{ matrix.test }}" in
             crash-points)

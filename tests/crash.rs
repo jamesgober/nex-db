@@ -163,9 +163,16 @@ fn next_key(dir: &Path) -> Keys {
 }
 
 /// Open `dir` with its key: the one in the directory, or after a re-key
-/// went through, the next one.
+/// went through, the next one. Without a next key the first open's error
+/// stands, so a damaged database is not reported as a missing key.
 fn open_db(dir: &Path) -> nex_db::Result<Database> {
-    Database::open(dir).or_else(|_| Database::builder(dir).keys(next_key(dir)).open())
+    match Database::open(dir) {
+        Ok(db) => Ok(db),
+        Err(_) if dir.join("next.key").exists() => {
+            Database::builder(dir).keys(next_key(dir)).open()
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// The work a child does, by name. Every step ends without closing the

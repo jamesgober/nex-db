@@ -731,6 +731,7 @@ impl Core {
     /// Run `hook` at the start of every checkpoint the checkpoint thread
     /// takes from now on, the checkpoint lock held.
     #[cfg(test)]
+    #[cfg_attr(not(all(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn pause_checkpoints(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self
             .checkpoint_pause

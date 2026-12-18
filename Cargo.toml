@@ -179,6 +179,10 @@ name = "kill"
 required-features = ["auth", "content"]
 
 [[test]]
+name = "power_cut"
+required-features = ["auth", "content"]
+
+[[test]]
 name = "split"
 harness = false
 required-features = ["split-auth", "content"]

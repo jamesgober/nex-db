@@ -23,6 +23,11 @@
 //! ```text
 //! NEX_KILL_ITERATIONS=10000 cargo test --release --test kill -- --nocapture
 //! ```
+//!
+//! The test prints its progress every 500 iterations. `NEX_KILL_BUDGET_SECS`
+//! stops it after that many seconds, at the end of an iteration: it then
+//! runs the last full check, says how many iterations it ran, and passes, so
+//! a run that must finish them all checks the final line.
 
 use std::{
     collections::HashMap,
@@ -133,28 +138,32 @@ fn identifier_taken(db: &Database, password: &HashedPassword, identifier: &str) 
     }
 }
 
-fn check_commit(db: &Database, i: u64, known: &Known) {
+/// Checks acknowledged commit `i`; `at` says when, for the failure message.
+fn check_commit(db: &Database, i: u64, known: &Known, at: &str) {
     let token = known.token.as_deref().unwrap();
     let check = db.auth().validate(token).unwrap();
     let session = match check {
         Validation::Valid(session) => {
-            assert!(!known.revoked, "commit {i}: revoked session validates");
+            assert!(
+                !known.revoked,
+                "{at}: commit {i}: revoked session validates"
+            );
             Some(session)
         }
         Validation::Revoked { .. } => None,
-        other => panic!("commit {i}: acknowledged session is {other:?}"),
+        other => panic!("{at}: commit {i}: acknowledged session is {other:?}"),
     };
     let route = db
         .content()
         .resolve(SITE, &profile_path(i))
         .unwrap()
-        .unwrap_or_else(|| panic!("commit {i}: acknowledged profile missing"));
+        .unwrap_or_else(|| panic!("{at}: commit {i}: acknowledged profile missing"));
     let entry = db.content().get(route.entity()).unwrap().unwrap();
     if let Some(session) = session {
         assert_eq!(
             entry.field("account").and_then(Value::as_account),
             Some(session.account()),
-            "commit {i}: profile and session disagree"
+            "{at}: commit {i}: profile and session disagree"
         );
     }
 }
@@ -221,6 +230,10 @@ fn kill_test() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(25);
+    let budget = env::var("NEX_KILL_BUDGET_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs);
     let seed = env::var("NEX_KILL_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -246,8 +259,17 @@ fn kill_test() {
     // Commits 0..next are in the database.
     let mut next: u64 = 0;
     let started = Instant::now();
+    let mut done: u64 = 0;
 
     for iteration in 0..iterations {
+        if budget.is_some_and(|b| started.elapsed() >= b) {
+            eprintln!(
+                "kill test: stopped by its time budget after {done} of {iterations} iterations, \
+                 {next} commits, {:.1?}",
+                started.elapsed()
+            );
+            break;
+        }
         let lines = run_child(&dir, next, &mut rng);
         let mut last_ack = None;
         for line in &lines {
@@ -280,10 +302,11 @@ fn kill_test() {
         // Every acknowledged commit of this child, and a sample of older
         // ones (all of them every 100 iterations).
         let full = iteration % 100 == 99;
+        let at = format!("iteration {iteration} (seed {seed})");
         for (&i, commit) in &known {
             let recent = last_ack.is_some_and(|last| i + 8 > last);
             if commit.token.is_some() && (full || recent) {
-                check_commit(&db, i, commit);
+                check_commit(&db, i, commit, &at);
             }
         }
         // The commit in flight is whole or absent.
@@ -317,18 +340,25 @@ fn kill_test() {
         );
         assert!(!identifier_taken(&db, &password, &identifier(next)));
         drop(db);
+        done = iteration + 1;
+        if done % 500 == 0 && done < iterations {
+            eprintln!(
+                "kill test: {done} of {iterations} iterations, {next} commits, {:.1?}",
+                started.elapsed()
+            );
+        }
     }
 
     // A last full check.
     let db = Database::open(&dir).unwrap();
     for (&i, commit) in &known {
         if commit.token.is_some() {
-            check_commit(&db, i, commit);
+            check_commit(&db, i, commit, &format!("the last check (seed {seed})"));
         }
     }
     drop(db);
     eprintln!(
-        "kill test: {iterations} iterations, {next} commits, {:.1?}",
+        "kill test: {done} iterations, {next} commits, {:.1?}",
         started.elapsed()
     );
     let _ = std::fs::remove_dir_all(&dir);

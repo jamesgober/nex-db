@@ -55,9 +55,15 @@ jobs:
         run: |
           set -euo pipefail
           seed="${{ github.run_id }}${{ matrix.shard }}"
-          NEX_KILL_ITERATIONS=${{ matrix.iterations }} NEX_KILL_SEED="$seed" \
+          # Stops itself well before the job's timeout and says how far it got.
+          NEX_KILL_ITERATIONS=${{ matrix.iterations }} NEX_KILL_SEED="$seed" NEX_KILL_BUDGET_SECS=9000 \
             cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/kill.log"
-          grep -q "${{ matrix.iterations }} iterations" "$RUNNER_TEMP/kill.log"
+          # Every iteration ran: the final line, not a time-budget stop.
+          if ! grep -qE "^kill test: ${{ matrix.iterations }} iterations, [0-9]+ commits" "$RUNNER_TEMP/kill.log"; then
+            echo "::error::the kill test did not run all ${{ matrix.iterations }} iterations"
+            grep -E "^kill test: (stopped|[0-9]+ iterations)" "$RUNNER_TEMP/kill.log" || true
+            exit 1
+          fi
 
   # The database on ext4 and XFS over dm-log-writes: every state a power
   # cut could leave while the checkpoint thread races commits
@@ -108,7 +114,6 @@ jobs:
     name: Planted bug (${{ matrix.plant }}, ${{ matrix.test }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    continue-on-error: ${{ matrix.test != 'crash-points' }}
     strategy:
       fail-fast: false
       matrix:
@@ -148,7 +153,7 @@ jobs:
             kill)
               export RUSTFLAGS="$plant"
               cargo test --release --test kill --no-run
-              NEX_KILL_ITERATIONS=10000 NEX_KILL_SEED="${{ github.run_id }}" \
+              NEX_KILL_ITERATIONS=1000 NEX_KILL_SEED="${{ github.run_id }}" NEX_KILL_BUDGET_SECS=3600 \
                 cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
               ;;
             power-cut)
@@ -173,13 +178,31 @@ jobs:
               # checkpointed before it applied and others after.
               expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part' ;;
           esac
-          if ! grep -q "test result: FAILED" "$RUNNER_TEMP/test.log"; then
-            echo "::error::the planted bug ${{ matrix.plant }} was not caught by ${{ matrix.test }}"
+          log="$RUNNER_TEMP/test.log"
+          # Counted unless named here. The kill test is a random search and
+          # reaches the not-durable race in only some runs (dev/PLAN.md
+          # D-211): it reports, and the racing crash-point test is the catch
+          # that counts, until a kill child with a second writer catches it
+          # in at least 9 of 10 runs.
+          counted=yes
+          if [ "${{ matrix.plant }}/${{ matrix.test }}" = checkpoint_not_durable/kill ]; then
+            counted=no
+          fi
+          if grep -q "test result: FAILED" "$log" && grep -qE "$expected" "$log"; then
+            where=$(grep -oE "(iteration [0-9]+|cut [0-9]+|commit [0-9]+)" "$log" | head -2 | paste -sd ' ' -)
+            echo "caught: $(grep -oE "$expected" "$log" | head -1) ($where)"
+            exit 0
+          fi
+          if grep -q "test result: FAILED" "$log"; then
+            verdict="failed, but not with its signature ($expected)"
+            grep -E "panicked|FAILED|error" "$log" | head -20
+          elif [ "${{ matrix.test }}" = kill ]; then
+            verdict="missed after $(grep -oE "^kill test: ([0-9]+|stopped by its time budget after [0-9]+ of [0-9]+) iterations, [0-9]+ commits" "$log" | tail -1 | sed 's/^kill test: //')"
+          else
+            verdict="was not caught"
+          fi
+          if [ "$counted" = yes ]; then
+            echo "::error::${{ matrix.plant }} under ${{ matrix.test }}: $verdict"
             exit 1
           fi
-          if ! grep -qE "$expected" "$RUNNER_TEMP/test.log"; then
-            echo "::error::${{ matrix.test }} failed with ${{ matrix.plant }}, but not with its signature ($expected)"
-            grep -E "panicked|FAILED|error" "$RUNNER_TEMP/test.log" | head -20
-            exit 1
-          fi
-          echo "caught: $(grep -oE "$expected" "$RUNNER_TEMP/test.log" | head -1)"
+          echo "::notice::${{ matrix.plant }} under ${{ matrix.test }} (reported, not counted): $verdict"

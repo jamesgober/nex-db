@@ -1064,6 +1064,21 @@ impl Database {
         let dir = core.dir().to_path_buf();
         let auth_dir = dir.join("auth");
         fs::create_dir(&auth_dir)?;
+        // The memory budget; an auth process takes its part of it.
+        #[cfg(feature = "split-auth")]
+        let (budget, auth_budget) = match &builder.auth.0 {
+            crate::auth::mode::Mode::Separate(_) => {
+                crate::budget::Budget::without_auth(builder.memory_budget)
+            }
+            crate::auth::mode::Mode::Embedded => {
+                (crate::budget::Budget::new(builder.memory_budget), 0)
+            }
+        };
+        #[cfg(all(
+            any(feature = "auth", feature = "content"),
+            not(feature = "split-auth")
+        ))]
+        let budget = crate::budget::Budget::new(builder.memory_budget);
         #[cfg(feature = "split-auth")]
         let channel = match &builder.auth.0 {
             crate::auth::mode::Mode::Separate(program) => Some(crate::auth::split::start(
@@ -1072,6 +1087,7 @@ impl Database {
                 &builder.keys,
                 new_database,
                 builder.max_sessions,
+                auth_budget,
             )?),
             crate::auth::mode::Mode::Embedded => None,
         };
@@ -1119,8 +1135,6 @@ impl Database {
         // The default realm and space open with their shares of the
         // budget; every share is set again once the catalog's collections
         // are hosted.
-        #[cfg(any(feature = "auth", feature = "content"))]
-        let budget = crate::budget::Budget::new(builder.memory_budget);
         #[cfg(any(feature = "auth", feature = "content"))]
         let shares = budget.shares(2, 1);
         // Value files take effect at the open after the catalog holds the

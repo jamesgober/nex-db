@@ -16,7 +16,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | A first backup reads each whole store into memory while writes wait | D-103 | **done** (D-209): the dump reads pages of about 8 MiB through `scan_limit`; a byte bound in lsm-db would tighten the worst page (**held**, recorded as an ask) |
 | The backup archive grows until the operator starts a new chain, and an open reads all of it | D-180 | **why not**: `docs/API.md` (Backup and restore) says when to start a new directory and that nex-db does not rotate them; rotation by nex-db would be additive after 1.0 |
 | `allowed` reads and opens the account record on every call | D-067 | **why not** (D-210): `auth/allowed` measures 2.0 us against 0.24 us for a session check, small beside a request; a roles cache would have to follow commit visibility exactly, and a stale role is a security fault. The benchmark stays for the tuning pass |
-| The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **fix**: the budget's auth share is passed to the auth process |
+| The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **done** (D-212): the auth process takes a quarter of the budget, carried in the hello (auth messages 2) |
 | Audit export is refused with split auth | D-127 | **fix** or why not, after sizing the message it needs |
 | Incremental session checkpoints were moved to 0.6 and never scheduled again; each checkpoint writes the whole sealed table | D-065 | **done** for latency (D-211): a checkpoint (0.8 s at 1,000,000 sessions) now runs on its own thread, not on the commit that crosses the mark; incremental checkpoints themselves **after 1.0** (a format change for disk bandwidth and replay only) |
 | The search index is in memory, built at open from every searchable body, and outside the budget | D-100, D-150 | **done** (D-215): measured, and the heap per searchable post is less than half (1,249 bytes at 1,000,000 posts, 1.2 GiB); open time at 1,000,000 is 132 s against 8 s without searchable fields, and a persisted index is after 1.0 with those numbers |
@@ -57,7 +57,7 @@ Each is documented where it applies and stays as it is; the readiness note lists
 | Copies in the operating system's pipe buffer are not wiped, nor replies over 4 KiB | D-130 | **why not**: outside the process |
 | Passkey attestation is not checked | D-095 | **why not**: most authenticators send none; documented |
 | Rate limits on sign-in and reset requests are left to the application; a revoked token reads `Unknown` after a day | D-131, D-181 | **why not**: documented |
-| `DIRECTIVES.md` says a read hit takes no lock; the entry cache and session checks take read locks | NFR-4, D-113, D-155 | **fix** the rule's wording to what is measured, or remove the locks if the tuning pass finds them on a hot path |
+| `DIRECTIVES.md` says a read hit takes no lock; the entry cache and session checks take read locks | NFR-4, D-113, D-155 | **done** (D-213): the rule and NFR-4 say shared, striped locks, with the measured figures; lock-free caches only if the tuning pass finds a shard lock on a hot path |
 
 ## 4. Performance
 
@@ -73,7 +73,7 @@ Each is documented where it applies and stays as it is; the readiness note lists
 
 Done (D-207): `README.md` named version 0.8; the roadmap's milestone line; the dependency table in `PLAN.md`; the defence ideas table stopped at 0.2 (it now points to the decisions); D-043 named a 0.9.x review; `docs/STABILITY-1.0.md` gave 0.9.45 for its format table; `docs/API.md` on audit export with split auth and on builder limits.
 
-Still **fix**: the open decisions in `PLAN.md` that have been acted on (OD-2 to OD-5, OD-10) get their status.
+Done (D-213): the open decisions in `PLAN.md` that have been acted on have their status: OD-2 and OD-5 done, OD-3 and OD-4 acted on, OD-10 held (James's files).
 
 ## 6. Held on James
 

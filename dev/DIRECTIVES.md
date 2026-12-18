@@ -24,7 +24,7 @@ An embedded database: engines side by side on one core (one commit log, one cata
 - **Zero third-party runtime dependencies.** Cryptography only through crypt-io. First-party crates by published version, never `path`. No async runtime.
 - **Fail closed.** A missing key, a corrupt record before the log tail, or a failed fsync stops writes (or keeps the database closed). A failed fsync is never retried.
 - **Bounded.** Every queue, cache, and table has a configured limit; overload returns an error.
-- **Fast reads.** Read hits allocate nothing and take no lock. Proved by counting-allocator tests and loom models.
+- **Fast reads.** Read hits allocate nothing and take no exclusive lock: at most a shared lock on a cache shard or a key stripe, spread so threads do not share one, which a writer holds only to insert, forget, or swap. Proved by counting-allocator tests and the threaded benchmarks (`auth/validate_threads_8`); the session table by loom models.
 - **Zero CPU when idle.** No polling; timers sleep until due.
 - **Unsafe.** `#![forbid(unsafe_code)]`.
 - **Secrets.** Never in `Debug`, `Display`, errors, logs, or the change feed. Wiped after use.

@@ -69,6 +69,9 @@ struct Host {
     #[cfg(feature = "content")]
     content: RwLock<crate::core::content_keys::ContentRoot>,
     max_sessions: usize,
+    /// This process's part of the database's memory budget: its realms'
+    /// block cache and write buffers.
+    budget: crate::budget::Budget,
     auth: AuthEngine,
     realms: [OnceLock<AuthEngine>; MAX_REALMS],
     hosting: Mutex<()>,
@@ -98,6 +101,7 @@ impl Host {
         let protocol = r.u32()?;
         let version = get_str(&mut r)?;
         super::check_peer(super::Peer::Application, protocol, version)?;
+        let budget = crate::budget::Budget::new(usize::try_from(r.u64()?).unwrap_or(usize::MAX));
         r.finish()?;
         let auth_dir = dir.join("auth");
         fs::create_dir(&auth_dir)?;
@@ -115,7 +119,7 @@ impl Host {
                 .as_ref(),
             DEFAULT_REALM.id,
             max_sessions,
-            lsm_db::LsmConfig::new().secure_delete(true),
+            budget.store_config(budget.shares(1, 0)),
         )?;
         Ok(Host {
             dir,
@@ -125,6 +129,7 @@ impl Host {
             #[cfg(feature = "content")]
             content: RwLock::new(content),
             max_sessions,
+            budget,
             auth,
             realms: [const { OnceLock::new() }; MAX_REALMS],
             hosting: Mutex::new(()),
@@ -164,14 +169,6 @@ impl Host {
                 collection,
             ))
         };
-        let engine = AuthEngine::open(
-            &dir.join("accounts"),
-            root.as_ref(),
-            collection,
-            self.max_sessions,
-            lsm_db::LsmConfig::new().secure_delete(true),
-        )?;
-        engine.adopt(definition)?;
         let slot = self
             .realms
             .iter()
@@ -180,8 +177,29 @@ impl Host {
                 "collections",
                 "at most 15 realms and 15 spaces besides the defaults",
             ))?;
+        // The write buffers are divided across every realm open here, this
+        // one too.
+        let stores = 2 + self.realms.iter().filter(|s| s.get().is_some()).count();
+        let shares = self.budget.shares(stores, 0);
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            root.as_ref(),
+            collection,
+            self.max_sessions,
+            self.budget.store_config(shares),
+        )?;
+        engine.adopt(definition)?;
         slot.set(engine)
-            .map_err(|_| Error::invalid("collections", "hosted twice"))
+            .map_err(|_| Error::invalid("collections", "hosted twice"))?;
+        let mut first = Ok(());
+        let _ = self.each(&mut |engine| {
+            let done = engine.set_shares(shares);
+            if first.is_ok() {
+                first = done;
+            }
+            Ok(())
+        });
+        first
     }
 }
 
@@ -1217,6 +1235,8 @@ mod tests {
         if let Some((protocol, version)) = version {
             w.u32(protocol);
             wire::put_str(&mut w, version).unwrap();
+            // The auth process's part of the memory budget (protocol 2).
+            w.u64(16 << 20);
         }
         body
     }

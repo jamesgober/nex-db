@@ -414,6 +414,35 @@ pub trait Observer: Send + Sync + 'static {
 
     /// A scheduled content release ran or failed (0.9.30).
     fn on_release(&self, _event: &ReleaseEvent) {}
+
+    /// Something happened to a store that no call returned (0.9.50): a
+    /// background compaction failed. Reported from the call that noticed
+    /// it, [`Database::health`](crate::Database::health) or a commit that
+    /// made a checkpoint.
+    fn on_storage_event(&self, _event: &StorageEvent) {}
+}
+
+/// Something that happened to a store outside any call (0.9.50).
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum StorageEvent {
+    /// A store's background compaction failed. Nothing is lost and reads
+    /// and writes go on: every run the compaction read stays, its files
+    /// are removed, and the next flush that reaches the trigger tries
+    /// again. A compaction that keeps failing lets the number of runs
+    /// ([`Memory::store_runs`]), and with it the cost of a read, grow; a
+    /// full disk or a damaged run file are the usual causes.
+    CompactionFailed {
+        /// The store's directory.
+        store: std::path::PathBuf,
+        /// The store's failed compactions since the database opened, this
+        /// one included: a count that keeps rising is a store that cannot
+        /// compact.
+        failures: u64,
+        /// Why it failed: [`Error::Storage`] with the store's error as its
+        /// source.
+        error: Error,
+    },
 }
 
 /// The observer, or none.
@@ -440,6 +469,13 @@ impl Observers {
     pub(crate) fn error(&self, error: &Error) {
         if let Some(o) = &self.0 {
             o.on_error(error);
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+    pub(crate) fn storage(&self, event: &StorageEvent) {
+        if let Some(o) = &self.0 {
+            o.on_storage_event(event);
         }
     }
 

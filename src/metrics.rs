@@ -1,7 +1,8 @@
 //! An observer that reports into metrics-lib (feature `metrics`).
 //!
 //! Every metric is registered when the [`Recorder`] is made, so recording a
-//! commit, an error, or a security event is a few atomic adds with no lookup.
+//! commit, an error, a security event, or a failed compaction is a few
+//! atomic adds with no lookup.
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use metrics_lib::{Counter, LabelSet, Registry, Timer};
 
 use crate::{
     error::Error,
-    observe::{CommitInfo, Observer, SecurityEvent},
+    observe::{CommitInfo, Observer, SecurityEvent, StorageEvent},
 };
 
 /// Commits that landed.
@@ -22,6 +23,8 @@ const COMMIT_TIME: &str = "nex_db_commit_seconds";
 const ERRORS: &str = "nex_db_errors_total";
 /// Security events, by kind.
 const SECURITY: &str = "nex_db_security_events_total";
+/// Background compactions that failed (0.9.50).
+const COMPACTION_FAILURES: &str = "nex_db_compaction_failures_total";
 
 /// Every error code, in the order of [`Error::code`]'s numbers.
 const CODES: [&str; 15] = [
@@ -57,6 +60,7 @@ const KINDS: [&str; 14] = [
 /// | `nex_db_commit_seconds` | timer | |
 /// | `nex_db_errors_total` | counter | `code` (`NEX-1001` and up) |
 /// | `nex_db_security_events_total` | counter | `kind` |
+/// | `nex_db_compaction_failures_total` (0.9.50) | counter | |
 ///
 /// Labels carry codes and kinds only, never an account or identifier.
 ///
@@ -78,6 +82,7 @@ pub struct Recorder {
     commit_time: Arc<Timer>,
     errors: Vec<Arc<Counter>>,
     security: Vec<Arc<Counter>>,
+    compaction_failures: Arc<Counter>,
 }
 
 impl Recorder {
@@ -96,6 +101,7 @@ impl Recorder {
                 .iter()
                 .map(|k| labelled(SECURITY, "kind", k))
                 .collect(),
+            compaction_failures: registry.counter(COMPACTION_FAILURES),
         }
     }
 }
@@ -140,6 +146,12 @@ impl Observer for Recorder {
             counter.inc();
         }
     }
+
+    fn on_storage_event(&self, event: &StorageEvent) {
+        match event {
+            StorageEvent::CompactionFailed { .. } => self.compaction_failures.inc(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +179,12 @@ mod tests {
         let locked = LabelSet::from([("kind", "locked_out")]);
         assert_eq!(registry.counter_with(SECURITY, &locked).get(), 1);
         assert_eq!(registry.timer(COMMIT_TIME).count(), 1);
+        recorder.on_storage_event(&StorageEvent::CompactionFailed {
+            store: std::path::PathBuf::from("content/store"),
+            failures: 1,
+            error: Error::storage("compacting", std::io::Error::other("full")),
+        });
+        assert_eq!(registry.counter(COMPACTION_FAILURES).get(), 1);
     }
 
     #[test]

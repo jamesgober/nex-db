@@ -537,6 +537,7 @@ impl Core {
             return Err(err);
         }
         self.since_checkpoint.store(0, Ordering::Release);
+        engines.after_checkpoint();
         if truncate {
             crash_point!();
             if let Err(err) = self.truncate_held(floor) {

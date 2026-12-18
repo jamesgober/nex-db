@@ -2262,8 +2262,7 @@ impl Engine for ContentEngine {
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
         // Values as stored: sealed ones stay sealed in the backup.
-        let mut pairs = self.store.lsm().scan(Vec::new()..)?;
-        out.store(&self.dir, &mut pairs)
+        crate::engine::dump_store(self.store.lsm(), &self.dir, out)
     }
 
     fn compact(&self) -> Result<()> {
@@ -2354,6 +2353,10 @@ impl Engine for ContentEngine {
         out.snapshot_keys += self.versions.len();
         out.snapshot_bytes += self.versions.bytes();
         crate::engine::add_store(out, self.store.lsm());
+    }
+
+    fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
+        crate::engine::compaction_failure(self.store.lsm(), &self.dir, out);
     }
 
     fn budget_parts(&self) -> (usize, usize) {

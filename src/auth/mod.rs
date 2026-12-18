@@ -3664,6 +3664,10 @@ impl Engine for AuthEngine {
         crate::engine::add_store(out, &self.accounts);
     }
 
+    fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
+        crate::engine::compaction_failure(&self.accounts, &self.dir, out);
+    }
+
     fn budget_parts(&self) -> (usize, usize) {
         (1, 0)
     }
@@ -3677,8 +3681,7 @@ impl Engine for AuthEngine {
         out.file(&self.sessions_file)?;
         out.file(&auth_dir.join(audit::AUDIT_FILE))?;
         out.keys(&auth_dir.join(KEYS_FILE))?;
-        let mut pairs = self.accounts.scan(Vec::new()..)?;
-        out.store(&self.dir, &mut pairs)
+        crate::engine::dump_store(&self.accounts, &self.dir, out)
     }
 }
 

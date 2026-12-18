@@ -133,6 +133,152 @@ pub(crate) fn add_store(out: &mut crate::observe::Memory, store: &lsm_db::Lsm) {
     out.store_retired_runs += usage.retired_runs();
 }
 
+/// Write every key and value of the store in `dir` to `out`, a page at a
+/// time, so a backup holds one page of a store in memory, not the whole
+/// store (a scan materialises what it returns). The first page is 64
+/// pairs; each later one is sized from the pairs read so far to hold about
+/// [`DUMP_PAGE_BYTES`], between 16 and 1,024 pairs. Called while writes are
+/// frozen, so every page reads the same state.
+///
+/// # Errors
+///
+/// [`Error::Storage`](crate::Error::Storage) when the store cannot be read
+/// or the dump cannot be written.
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) fn dump_store(
+    store: &lsm_db::Lsm,
+    dir: &std::path::Path,
+    out: &mut dyn BackupSink,
+) -> Result<()> {
+    let mut pages = Pages {
+        store,
+        page: Vec::new().into_iter(),
+        after: None,
+        limit: 64,
+        read: (0, 0),
+        done: false,
+        failed: None,
+    };
+    let written = out.store(dir, &mut pages);
+    match pages.failed {
+        Some(err) => Err(err),
+        None => written,
+    }
+}
+
+/// The bytes of keys and values a dump page aims at.
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) const DUMP_PAGE_BYTES: usize = 8 << 20;
+
+/// A store's pairs in key order, read a bounded page at a time.
+#[cfg(any(feature = "auth", feature = "content"))]
+struct Pages<'a> {
+    store: &'a lsm_db::Lsm,
+    page: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    /// The last key returned: the next page starts after it.
+    after: Option<Vec<u8>>,
+    limit: usize,
+    /// Pairs and their bytes read so far, to size the next page.
+    read: (usize, usize),
+    done: bool,
+    /// Why the dump stopped early, for [`dump_store`] to return.
+    failed: Option<crate::Error>,
+}
+
+#[cfg(any(feature = "auth", feature = "content"))]
+impl Iterator for Pages<'_> {
+    type Item = (Vec<u8>, Vec<u8>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(pair) = self.page.next() {
+                return Some(pair);
+            }
+            if self.done {
+                return None;
+            }
+            let from = match self.after.take() {
+                Some(key) => std::ops::Bound::Excluded(key),
+                None => std::ops::Bound::Unbounded,
+            };
+            let page: Vec<_> = match self
+                .store
+                .scan_limit((from, std::ops::Bound::Unbounded), self.limit)
+            {
+                Ok(scan) => scan.collect(),
+                Err(err) => {
+                    self.failed = Some(err.into());
+                    self.done = true;
+                    return None;
+                }
+            };
+            self.done = page.len() < self.limit;
+            self.after = page.last().map(|(key, _)| key.clone());
+            let bytes: usize = page.iter().map(|(k, v)| k.len() + v.len()).sum();
+            self.read = (self.read.0 + page.len(), self.read.1 + bytes);
+            let average = (self.read.1 / self.read.0.max(1)).max(1);
+            self.limit = (DUMP_PAGE_BYTES / average).clamp(16, 1024);
+            self.page = page.into_iter();
+        }
+    }
+}
+
+/// Report the store in `dir` through `out` when its background compaction
+/// failed since the last call. lsm-db keeps the last failure until it is
+/// taken, so a failure is reported once.
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) fn compaction_failure(
+    store: &lsm_db::Lsm,
+    dir: &std::path::Path,
+    out: &mut dyn FnMut(crate::observe::StorageEvent),
+) {
+    #[cfg(test)]
+    if let Some(error) = tests_fault::take(dir) {
+        out(crate::observe::StorageEvent::CompactionFailed {
+            store: dir.to_path_buf(),
+            failures: 0,
+            error,
+        });
+        return;
+    }
+    if let Some(err) = store.take_compaction_error() {
+        out(crate::observe::StorageEvent::CompactionFailed {
+            store: dir.to_path_buf(),
+            failures: 0,
+            error: crate::Error::storage("compacting a store in the background", err),
+        });
+    }
+}
+
+/// A compaction failure set by a test for one store directory, since
+/// lsm-db's own fault switches are not public.
+#[cfg(all(test, any(feature = "auth", feature = "content")))]
+pub(crate) mod tests_fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Report a failed compaction for the store in `dir` once.
+    #[cfg_attr(not(all(feature = "auth", feature = "content")), allow(dead_code))]
+    pub(crate) fn arm(dir: &Path) {
+        FAULTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(dir.to_path_buf());
+    }
+
+    pub(super) fn take(dir: &Path) -> Option<crate::Error> {
+        let mut faults = FAULTS.lock().unwrap_or_else(|p| p.into_inner());
+        let at = faults.iter().position(|d| d == dir)?;
+        faults.swap_remove(at);
+        Some(crate::Error::storage(
+            "compacting a store in the background",
+            std::io::Error::other("an injected failure"),
+        ))
+    }
+}
+
 /// An account whose data key a replica needs to apply a commit, noted when
 /// the commit applied on the primary and kept with it for shipping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +442,11 @@ pub(crate) trait Engine: Send + Sync {
     /// process add nothing.
     fn memory(&self, _out: &mut crate::observe::Memory) {}
 
+    /// Report, through `out`, each store of this engine whose background
+    /// compaction failed since the last call. Engines in another process
+    /// report nothing.
+    fn compaction_failures(&self, _out: &mut dyn FnMut(crate::observe::StorageEvent)) {}
+
     /// The stores this engine opens in this process, and how many of them
     /// are a space's, for dividing the memory budget.
     #[cfg(any(feature = "auth", feature = "content"))]
@@ -454,6 +605,10 @@ pub(crate) trait Registry {
         None
     }
 
+    /// Called after every checkpoint whose flushes all succeeded: the
+    /// facade reports background compactions that failed.
+    fn after_checkpoint(&self) {}
+
     /// Called after a checkpoint that dropped the log below `floor`, the
     /// lowest engine mark: a re-key under way may retire its old keys.
     /// `replica` is true on a read replica.
@@ -466,5 +621,111 @@ pub(crate) trait Registry {
     /// reads the key.
     fn copies_root_key(&self) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, any(feature = "auth", feature = "content")))]
+mod dump_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{BackupSink, DUMP_PAGE_BYTES, dump_store};
+    use crate::Result;
+
+    /// Keeps what a dump wrote.
+    #[derive(Default)]
+    struct Collect(Vec<(Vec<u8>, Vec<u8>)>);
+
+    impl BackupSink for Collect {
+        fn file(&mut self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn keys(&mut self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn store(
+            &mut self,
+            _dir: &Path,
+            pairs: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+        ) -> Result<()> {
+            self.0.extend(pairs);
+            Ok(())
+        }
+        fn target(&self) -> (&Path, &Path, bool) {
+            (Path::new(""), Path::new(""), false)
+        }
+        fn merge(&mut self, _items: Vec<(u8, String)>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "nex-db-dump-{name}-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ))
+    }
+
+    #[test]
+    fn test_a_paged_dump_writes_every_pair_once_in_key_order() {
+        let dir = temp_dir("pairs");
+        let store = lsm_db::Lsm::open(&dir).unwrap();
+        // Past several pages, with deleted keys and a flushed run among them.
+        for i in 0..10_000u32 {
+            store.put(i.to_be_bytes(), [b'v'; 3]).unwrap();
+            if i == 5_000 {
+                store.flush().unwrap();
+            }
+        }
+        for i in (0..10_000u32).step_by(7) {
+            store.delete(i.to_be_bytes()).unwrap();
+        }
+        let mut out = Collect::default();
+        dump_store(&store, &dir, &mut out).unwrap();
+        let all: Vec<_> = store.scan(..).unwrap().collect();
+        assert_eq!(out.0.len(), 10_000 - 10_000_usize.div_ceil(7));
+        assert_eq!(out.0, all);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_dump_of_large_values_keeps_its_pages_small() {
+        let dir = temp_dir("large");
+        let store = lsm_db::Lsm::open(&dir).unwrap();
+        let value = vec![7u8; 256 << 10];
+        for i in 0..200u32 {
+            store.put(i.to_be_bytes(), &value).unwrap();
+        }
+        // 50 MiB in all.
+        let mut sizes = Vec::new();
+        let mut pages = super::Pages {
+            store: &store,
+            page: Vec::new().into_iter(),
+            after: None,
+            limit: 64,
+            read: (0, 0),
+            done: false,
+            failed: None,
+        };
+        let mut count = 0;
+        while pages.next().is_some() {
+            count += 1;
+            sizes.push(pages.limit);
+        }
+        assert_eq!(count, 200);
+        assert!(pages.failed.is_none());
+        // The first page holds 64 pairs; every later one about the bound.
+        assert!(
+            sizes
+                .iter()
+                .all(|&l| l * value.len() <= DUMP_PAGE_BYTES + value.len()),
+            "{sizes:?}"
+        );
+        let mut out = Collect::default();
+        dump_store(&store, &dir, &mut out).unwrap();
+        assert_eq!(out.0.len(), 200);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

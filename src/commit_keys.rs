@@ -259,6 +259,10 @@ impl Engine for CommitKeys {
         crate::engine::add_store(out, &self.store);
     }
 
+    fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
+        crate::engine::compaction_failure(&self.store, &self.dir, out);
+    }
+
     fn budget_parts(&self) -> (usize, usize) {
         (1, 0)
     }
@@ -268,8 +272,7 @@ impl Engine for CommitKeys {
     }
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
-        let mut pairs = self.store.scan(Vec::new()..)?;
-        out.store(&self.dir, &mut pairs)
+        crate::engine::dump_store(&self.store, &self.dir, out)
     }
 }
 

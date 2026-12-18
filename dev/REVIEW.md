@@ -11,11 +11,11 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | Item | Source | Status |
 |---|---|---|
 | Deprecated aliases and the `Memory` getters that always return 0 are still there; D-124 said the aliases go in 0.9 | D-124 | **done** (D-207): removed, so 1.0 does not carry them to 2.0 |
-| Compaction errors never reach `health()` | D-132 | **fix**: a store whose background compaction failed shows in `health()` |
+| Failed background compactions were never reported | D-132 | **done** (D-208): `StorageEvent::CompactionFailed`, with the store's running count, to the observer from `health()` and every checkpoint, and `Database::compaction_failures()`; `health()` itself stays `Ready`, since reads and writes go on |
 | `docs/API.md` says every limit outside a format can be set in the builder; the builder has six settings | NFR-5, D-025 | **done** (D-207): the text says which limit the builder sets; `max_snapshot_age`, `commit_queue`, and `hashing_slots` stay fixed through 1.0, each additive after it |
-| A first backup reads each whole store into memory while writes wait | D-103 | **fix**: the dump pages through the store with bounded scans |
-| The backup archive grows until the operator starts a new chain, and an open reads all of it | D-180 | **fix**: documented in `docs/RECOVERY.md` with when to start a new chain; rotation by nex-db is after 1.0 |
-| `allowed` reads and opens the account record on every call | D-067 | **fix** if a benchmark shows it in a request's cost; else why not |
+| A first backup reads each whole store into memory while writes wait | D-103 | **done** (D-209): the dump reads pages of about 8 MiB through `scan_limit`; a byte bound in lsm-db would tighten the worst page (**held**, recorded as an ask) |
+| The backup archive grows until the operator starts a new chain, and an open reads all of it | D-180 | **why not**: `docs/API.md` (Backup and restore) says when to start a new directory and that nex-db does not rotate them; rotation by nex-db would be additive after 1.0 |
+| `allowed` reads and opens the account record on every call | D-067 | **why not** (D-210): `auth/allowed` measures 2.0 us against 0.24 us for a session check, small beside a request; a roles cache would have to follow commit visibility exactly, and a stale role is a security fault. The benchmark stays for the tuning pass |
 | The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **fix**: the budget's auth share is passed to the auth process |
 | Audit export is refused with split auth | D-127 | **fix** or why not, after sizing the message it needs |
 | Incremental session checkpoints were moved to 0.6 and never scheduled again; each checkpoint writes the whole sealed table | D-065 | measured at 1,000,000 sessions, then **fix** or why not |
@@ -40,7 +40,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | No crash points inside wal-db and lsm-db | D-138 | **why not**: their own tests cover their internals, and nex-db's simulated-disk tests (D-178, D-186, D-194) cover the files they leave; restated in the readiness note |
 | State lost at a restart: lock-outs since the last checkpoint, last use, the listing-budget count, and kept rotation tokens | D-059, D-129, D-156, D-177 | **why not**: each is soft state whose loss widens a limit for one checkpoint interval and never lets a revoked session or a wrong password through |
 | Builds before 0.9.40 ignore the stopped-write mark; builds before 0.9.13 ignore the sealed mark | D-189, D-155 | **why not**: a mark cannot bind a build written before it |
-| The 0.1 exit asked for 10,000 kill-test iterations; 1,000 (Linux) and 500 (Windows) are recorded | ROADMAP 0.1 | **fix**: run 10,000 once on each and record it |
+| The 0.1 exit asked for 10,000 kill-test iterations; 1,000 (Linux) and 500 (Windows) are recorded | ROADMAP 0.1 | Windows **done**: 10,000 iterations passed on 0.9.49 plus D-208 to D-210 (61,460 commits, 2 h 14 min, seed 1797560075914896701); Linux and macOS run in CI from D-211 on |
 | D-181 says a restore to a point before a revocation brings the session back, while FR-14 says a restore never undoes a revocation | D-181, D-103 | **done** (D-207): D-181 corrected; a restore applies every later revocation again from the archive (D-103, `tests/backup.rs`) |
 
 ## 3. Security limits

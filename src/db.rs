@@ -136,9 +136,50 @@ struct Engines {
     /// The key shipments to and from read replicas are sealed with;
     /// `None` with split auth, where this process holds no root key.
     ship_key: Option<crypt_io::Zeroizing<[u8; 32]>>,
+    /// Told of failed background compactions.
+    observers: Observers,
+    /// Background compactions that failed since the open, by store
+    /// directory: one entry per store that has failed.
+    compaction_failures: Mutex<Vec<(PathBuf, u64)>>,
 }
 
 impl Engines {
+    /// Tell the observer of every store whose background compaction failed
+    /// since the last look, with the store's count of failures since the
+    /// open: one lock per store this process opens. Returns the count of
+    /// failures since the open, over every store.
+    fn report_compaction_failures(&self) -> u64 {
+        let mut events = Vec::new();
+        self.each(&mut |engine| engine.compaction_failures(&mut |event| events.push(event)));
+        let total = {
+            let mut counts = self
+                .compaction_failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for event in &mut events {
+                let crate::observe::StorageEvent::CompactionFailed {
+                    store, failures, ..
+                } = event;
+                *failures = match counts.iter_mut().find(|(dir, _)| dir == store) {
+                    Some((_, n)) => {
+                        *n += 1;
+                        *n
+                    }
+                    None => {
+                        counts.push((store.clone(), 1));
+                        1
+                    }
+                };
+            }
+            counts.iter().map(|(_, n)| n).sum()
+        };
+        // Outside the lock: an observer may ask for the count.
+        for event in &events {
+            self.observers.storage(event);
+        }
+        total
+    }
+
     /// The shares of the memory budget with one more store open (and one
     /// more space, for a space), for a store about to open.
     #[cfg(any(feature = "auth", feature = "content"))]
@@ -537,6 +578,10 @@ fn place<T>(slots: &[std::sync::OnceLock<T>; MAX_EXTRA], engine: T) -> Result<()
 }
 
 impl Registry for Engines {
+    fn after_checkpoint(&self) {
+        self.report_compaction_failures();
+    }
+
     fn get(&self, id: EngineId, collection: u32) -> Option<&dyn Engine> {
         let _ = collection;
         match id {
@@ -1141,6 +1186,8 @@ impl Database {
             idempotency_window_ms: u64::try_from(builder.idempotency_window.as_millis())
                 .unwrap_or(u64::MAX),
             ship_key,
+            observers: builder.observers.clone(),
+            compaction_failures: Mutex::new(Vec::new()),
         };
         #[cfg(any(feature = "auth", feature = "content"))]
         engines.rebalance()?;
@@ -1268,8 +1315,13 @@ impl Database {
 
     /// Whether the database serves writes: [`Health::ReadOnly`] after a
     /// failed write, until the process restarts.
+    ///
+    /// A background compaction that failed since the last look is not a
+    /// change of health, since reads and writes go on; it is reported to the
+    /// observer as [`StorageEvent::CompactionFailed`](crate::StorageEvent).
     #[must_use]
     pub fn health(&self) -> Health {
+        let _ = self.inner.engines.report_compaction_failures();
         if self.inner.core.halted() || self.inner.engines.failed().is_some() {
             Health::ReadOnly {
                 reason: "a write could not be made durable; copy the database directory before \
@@ -1278,6 +1330,19 @@ impl Database {
         } else {
             Health::Ready
         }
+    }
+
+    /// Background compactions that failed since the database opened, over
+    /// every store this process opens (0.9.50). Each failure not reported
+    /// yet is reported to the observer first, as
+    /// [`health`](Self::health) does. Nothing is lost by a failed
+    /// compaction, but a count that keeps rising means one store cannot
+    /// compact (a full disk, a damaged run) and its runs, and the cost of a
+    /// read, grow: alert on any count above 0. Stores in a split auth
+    /// process are not counted.
+    #[must_use]
+    pub fn compaction_failures(&self) -> u64 {
+        self.inner.engines.report_compaction_failures()
     }
 
     /// What the database holds in memory now, by structure: see
@@ -3040,5 +3105,68 @@ impl<'db> Transaction<'db> {
             staged.push(key);
         }
         staged
+    }
+}
+
+#[cfg(all(test, feature = "auth", feature = "content"))]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use crate::{Database, Health, Observer, StorageEvent};
+
+    /// Keeps the store and count of each compaction failure reported.
+    #[derive(Default)]
+    struct Failures(Mutex<Vec<(PathBuf, u64)>>);
+
+    impl Observer for Arc<Failures> {
+        fn on_storage_event(&self, event: &StorageEvent) {
+            match event {
+                StorageEvent::CompactionFailed {
+                    store,
+                    failures,
+                    error,
+                } => {
+                    assert!(matches!(error, crate::Error::Storage { .. }), "{error:?}");
+                    self.0.lock().unwrap().push((store.clone(), *failures));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_failed_compaction_reaches_the_observer_once_with_its_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-compaction-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let failures = Arc::new(Failures::default());
+        let db = Database::builder(&dir)
+            .observer(Arc::clone(&failures))
+            .open()
+            .unwrap();
+        let content = dir.join("content").join("store");
+        let accounts = dir.join("auth").join("accounts");
+        assert_eq!(db.compaction_failures(), 0);
+        crate::engine::tests_fault::arm(&content);
+        assert_eq!(db.health(), Health::Ready);
+        assert_eq!(*failures.0.lock().unwrap(), vec![(content.clone(), 1)]);
+        // Reported once: the next look finds nothing new, and the count
+        // stays.
+        assert_eq!(db.health(), Health::Ready);
+        assert_eq!(failures.0.lock().unwrap().len(), 1);
+        assert_eq!(db.compaction_failures(), 1);
+        // A checkpoint looks too; each store counts its own.
+        crate::engine::tests_fault::arm(&accounts);
+        db.inner.core.checkpoint(&db.inner.engines, false).unwrap();
+        crate::engine::tests_fault::arm(&content);
+        assert_eq!(db.compaction_failures(), 3);
+        assert_eq!(
+            *failures.0.lock().unwrap(),
+            vec![(content.clone(), 1), (accounts, 1), (content, 2)]
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

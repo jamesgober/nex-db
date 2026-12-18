@@ -116,6 +116,28 @@ fn auth(c: &mut Criterion) {
         b.iter(|| db.auth().validate(black_box(token.as_str())).unwrap());
     });
     group.finish();
+    // A permission check after the session check: the account's roles
+    // (one read and open of its record), then the policy.
+    let member = db
+        .auth()
+        .define_role(nex_db::Role::new("member").permission("post.read"))
+        .unwrap();
+    let editor = db
+        .auth()
+        .define_role(
+            nex_db::Role::new("editor")
+                .permission("post.publish")
+                .inherits(member),
+        )
+        .unwrap();
+    db.auth().assign_roles(account, &[editor]).unwrap();
+    c.bench_function("auth/allowed", |b| {
+        b.iter(|| {
+            db.auth()
+                .allowed(black_box(account), black_box("post.read"))
+                .unwrap()
+        });
+    });
     #[cfg(feature = "device")]
     device(c, db, account);
     validate_threads(c, db, account);

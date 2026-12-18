@@ -3,12 +3,14 @@
 //! child acknowledged.
 //!
 //! Each iteration the child opens the database, hashes one password, then
-//! runs two writers on two threads. Each writer repeats one commit (an
+//! runs four writers on four threads. Each writer repeats one commit (an
 //! account, a profile page, and a session) on its own numbers and prints
 //! `ACK <writer> <i> <token>` after `commit` returns. Every fourth commit is
-//! followed by a revocation commit and `REVOKED <writer> <i>`. Two writers
-//! keep commits numbered but not yet applied while a checkpoint starts,
-//! which one writer rarely does. The parent kills the child (`SIGKILL` /
+//! followed by a revocation commit and `REVOKED <writer> <i>`. Several
+//! writers keep commits numbered but not yet applied while a checkpoint
+//! starts, which one writer rarely does: against a checkpoint planted to
+//! take in such a commit, four writers caught it in every CI run measured,
+//! two in four of six, one in five of nine (`dev/PLAN.md` D-211). The parent kills the child (`SIGKILL` /
 //! `TerminateProcess`), sometimes while it is still opening the database,
 //! then reopens and checks, for each writer:
 //!
@@ -21,7 +23,7 @@
 //! - nothing past it exists.
 //!
 //! The iteration count comes from `NEX_KILL_ITERATIONS` (default 25), the
-//! number of writers from `NEX_KILL_WRITERS` (default 2). The 0.1.0 exit
+//! number of writers from `NEX_KILL_WRITERS` (default 4). The 0.1.0 exit
 //! criterion is 10,000 iterations:
 //!
 //! ```text
@@ -267,7 +269,7 @@ fn kill_test() {
     let writers: usize = env::var("NEX_KILL_WRITERS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2)
+        .unwrap_or(4)
         .max(1);
     let budget = env::var("NEX_KILL_BUDGET_SECS")
         .ok()

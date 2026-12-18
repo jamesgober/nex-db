@@ -67,7 +67,7 @@ Each is documented where it applies and stays as it is; the readiness note lists
 | A hot listing-page cache was to be revisited with the memory budget | D-146 | **fix**: the decision recorded with today's listing figures |
 | A regression over 5% blocks a change, but no CI step checks it | NFR-7 | **why not** for CI (shared runners vary more than 5%); the rule stays a local A/B run, stated in `DIRECTIVES.md` |
 | Benchmarks for prefix routes, cold entity reads, recovery at 10,000,000 entities, and memory per route are missing | D-119 | **fix**: added in the tuning pass |
-| The session table loses to a standard map under a lock in a read-only benchmark | D-119 | **fix**: a mixed read and write benchmark added, and the result recorded either way |
+| The session table loses to a standard map under a lock in a read-only benchmark | D-119 | **done** (D-216): with writers on eight threads the table does 2.0 to 4.4 times the map's operations; one thread reading alone is still faster through the map (257 to 308 ns against 414 to 502 ns) |
 
 ## 5. Documents out of date
 

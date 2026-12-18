@@ -14,6 +14,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - The split auth process takes a quarter of `memory_budget`: its realms share one block cache of half that part, and their write buffers divide a quarter of it. It kept lsm-db's defaults before (an 8 MiB block cache and a 4 MiB write buffer per realm), outside the budget, so sixteen realms took 192 MiB whatever the budget. The application process divides the other three quarters, so its block cache is 24 MiB instead of 32 MiB at the default 64 MiB; the auth process's sizes for one realm at the default are the same as before. `Memory::budget_bytes` reports the whole budget (`dev/PLAN.md` D-212).
 
+### Tests
+
+- Benchmarks `table/mixed_8_threads` and `table/std_hashmap_rwlock_mixed_8_threads`: the session table and the standard map behind a lock, with readers and writers at once (`dev/PLAN.md` D-216).
+
 ## [0.9.50] - 2026-12-18
 
 Checkpoints run on a thread of their own, so no commit waits for one. A store whose background compaction keeps failing is reported, with a running count.

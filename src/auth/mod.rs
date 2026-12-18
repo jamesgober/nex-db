@@ -7080,8 +7080,10 @@ impl Auth<'_> {
     /// # Errors
     ///
     /// - [`Error::Corrupt`] when the chain does not verify.
-    /// - [`Error::Invalid`] with split auth (the export is made in this
-    ///   process, which then holds no key).
+    /// - [`Error::Invalid`] with split auth when the export would be over
+    ///   16 MiB (about 200,000 events): export the range in parts. With
+    ///   split auth the auth process makes and signs the export, and this
+    ///   process checks the signature (since 0.9.51).
     /// - [`Error::Storage`] when the chain file cannot be read.
     #[cfg(feature = "audit-export")]
     #[cfg_attr(docsrs, doc(cfg(feature = "audit-export")))]
@@ -7089,10 +7091,20 @@ impl Auth<'_> {
         match self.engine() {
             AuthRef::Local(engine) => engine.audit_export((ids.start_bound(), ids.end_bound())),
             #[cfg(feature = "split-auth")]
-            AuthRef::Remote(_) => Err(Error::invalid(
-                "audit export",
-                "not with the auth engine in its own process",
-            )),
+            AuthRef::Remote(remote) => {
+                use std::ops::Bound;
+                let first = match ids.start_bound() {
+                    Bound::Included(&id) => id,
+                    Bound::Excluded(&id) => id.saturating_add(1),
+                    Bound::Unbounded => 0,
+                };
+                let end = match ids.end_bound() {
+                    Bound::Included(&id) => id.saturating_add(1),
+                    Bound::Excluded(&id) => id,
+                    Bound::Unbounded => u64::MAX,
+                };
+                remote.audit_export(first, end)
+            }
         }
     }
 
@@ -7109,10 +7121,7 @@ impl Auth<'_> {
         match self.engine() {
             AuthRef::Local(engine) => export::public_key(&engine.unsealed()?.audit_sign),
             #[cfg(feature = "split-auth")]
-            AuthRef::Remote(_) => Err(Error::invalid(
-                "audit export",
-                "not with the auth engine in its own process",
-            )),
+            AuthRef::Remote(remote) => remote.audit_public_key(),
         }
     }
 

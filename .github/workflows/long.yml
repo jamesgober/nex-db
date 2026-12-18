@@ -114,6 +114,14 @@ jobs:
       matrix:
         plant: [trim_past_checkpoint, checkpoint_not_durable]
         test: [crash-points, kill, power-cut]
+        exclude:
+          # This plant loses a commit only when a checkpoint starts while
+          # a commit is numbered but not yet applied. The power-cut test
+          # has no hold points to widen that window and acknowledges 24
+          # commits; the kill test needs over a thousand to hit it once.
+          # The racing crash-point test and the kill test catch it.
+          - plant: checkpoint_not_durable
+            test: power-cut
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

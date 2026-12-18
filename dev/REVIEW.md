@@ -11,7 +11,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | Item | Source | Status |
 |---|---|---|
 | Deprecated aliases and the `Memory` getters that always return 0 are still there; D-124 said the aliases go in 0.9 | D-124 | **done** (D-207): removed, so 1.0 does not carry them to 2.0 |
-| Failed background compactions were never reported | D-132 | **done** (D-208): `StorageEvent::CompactionFailed` to the observer from `health()` and every checkpoint; `health()` itself stays `Ready`, since reads and writes go on |
+| Failed background compactions were never reported | D-132 | **done** (D-208): `StorageEvent::CompactionFailed`, with the store's running count, to the observer from `health()` and every checkpoint, and `Database::compaction_failures()`; `health()` itself stays `Ready`, since reads and writes go on |
 | `docs/API.md` says every limit outside a format can be set in the builder; the builder has six settings | NFR-5, D-025 | **done** (D-207): the text says which limit the builder sets; `max_snapshot_age`, `commit_queue`, and `hashing_slots` stay fixed through 1.0, each additive after it |
 | A first backup reads each whole store into memory while writes wait | D-103 | **done** (D-209): the dump reads pages of about 8 MiB through `scan_limit`; a byte bound in lsm-db would tighten the worst page (**held**, recorded as an ask) |
 | The backup archive grows until the operator starts a new chain, and an open reads all of it | D-180 | **why not**: `docs/API.md` (Backup and restore) says when to start a new directory and that nex-db does not rotate them; rotation by nex-db would be additive after 1.0 |

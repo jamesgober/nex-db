@@ -8,7 +8,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Added
 
-- `Observer::on_storage_event(&StorageEvent)` and `StorageEvent::CompactionFailed { store, error }`: a store's background compaction failed. lsm-db kept the error until someone asked, and nex-db never asked, so a compaction that kept failing (a full disk, a damaged run) went unseen while the number of runs grew. `Database::health()` and every checkpoint now look, once per store, and report each failure once. `health()` stays `Ready`: reads and writes go on, nothing is lost, and the next flush that reaches the trigger tries again. The metrics `Recorder` counts them as `nex_db_compaction_failures_total`. Stores in a split auth process are not covered (`dev/PLAN.md` D-208).
+- `Observer::on_storage_event(&StorageEvent)` and `StorageEvent::CompactionFailed { store, failures, error }`: a store's background compaction failed, and `failures` is that store's count since the open, so one that keeps failing shows as a rising count. `Database::compaction_failures()` gives the count over every store, for a health check that polls. lsm-db kept the error until someone asked, and nex-db never asked, so a compaction that kept failing (a full disk, a damaged run) went unseen while the number of runs grew. `Database::health()` and every checkpoint now look, once per store, and report each failure once. `health()` stays `Ready`: reads and writes go on, nothing is lost, and the next flush that reaches the trigger tries again. The metrics `Recorder` counts them as `nex_db_compaction_failures_total`. Stores in a split auth process are not covered (`dev/PLAN.md` D-208).
 
 ### Changed
 

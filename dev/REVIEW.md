@@ -40,7 +40,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | No crash points inside wal-db and lsm-db | D-138 | **why not**: their own tests cover their internals, and nex-db's simulated-disk tests (D-178, D-186, D-194) cover the files they leave; restated in the readiness note |
 | State lost at a restart: lock-outs since the last checkpoint, last use, the listing-budget count, and kept rotation tokens | D-059, D-129, D-156, D-177 | **why not**: each is soft state whose loss widens a limit for one checkpoint interval and never lets a revoked session or a wrong password through |
 | Builds before 0.9.40 ignore the stopped-write mark; builds before 0.9.13 ignore the sealed mark | D-189, D-155 | **why not**: a mark cannot bind a build written before it |
-| The 0.1 exit asked for 10,000 kill-test iterations; 1,000 (Linux) and 500 (Windows) are recorded | ROADMAP 0.1 | **fix**: run 10,000 once on each and record it |
+| The 0.1 exit asked for 10,000 kill-test iterations; 1,000 (Linux) and 500 (Windows) are recorded | ROADMAP 0.1 | Windows **done**: 10,000 iterations passed on 0.9.49 plus D-208 to D-210 (61,460 commits, 2 h 14 min, seed 1797560075914896701); Linux and macOS run in CI from D-211 on |
 | D-181 says a restore to a point before a revocation brings the session back, while FR-14 says a restore never undoes a revocation | D-181, D-103 | **done** (D-207): D-181 corrected; a restore applies every later revocation again from the archive (D-103, `tests/backup.rs`) |
 
 ## 3. Security limits

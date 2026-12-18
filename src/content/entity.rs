@@ -288,7 +288,7 @@ impl Entity {
     }
 
     /// The entity's parent, for page trees and menus
-    /// ([`Content::children`](crate::Content::children)). The parent is a
+    /// ([`Content::try_children`](crate::Content::try_children)). The parent is a
     /// reference: it cannot be deleted while it has children.
     #[must_use]
     pub fn parent(mut self, parent: EntityId) -> Self {
@@ -1572,13 +1572,6 @@ impl Entry {
     /// The entity's id.
     #[must_use]
     pub const fn id(&self) -> EntityId {
-        self.rid
-    }
-
-    /// The entity's id: the name of [`id`](Self::id) before 0.8.
-    #[deprecated(since = "0.8.0", note = "renamed to `id`")]
-    #[must_use]
-    pub const fn rid(&self) -> EntityId {
         self.rid
     }
 

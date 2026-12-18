@@ -222,14 +222,6 @@ pub use crate::{
     replica::{Replica, open_replica},
 };
 
-#[cfg(feature = "auth")]
-#[allow(deprecated)]
-#[doc(hidden)]
-pub use crate::auth::types::Login;
-#[allow(deprecated)]
-#[doc(hidden)]
-pub use crate::ids::Rid;
-
 // Every Rust example in docs/API.md runs as a doctest.
 #[cfg(all(doctest, feature = "auth", feature = "content"))]
 #[doc = include_str!("../docs/API.md")]

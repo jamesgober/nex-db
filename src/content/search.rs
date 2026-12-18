@@ -114,13 +114,6 @@ impl Hit {
         self.rid
     }
 
-    /// The entity: the name of [`entity`](Self::entity) before 0.8.
-    #[deprecated(since = "0.8.0", note = "renamed to `entity`")]
-    #[must_use]
-    pub const fn rid(&self) -> EntityId {
-        self.rid
-    }
-
     /// Its BM25 score: higher is a better match. Scores compare within one
     /// search only.
     #[must_use]

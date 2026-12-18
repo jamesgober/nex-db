@@ -21,6 +21,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 ### Tests
 
 - Benchmark `auth/allowed`: a permission check through an inherited role (`dev/PLAN.md` D-210).
+- Long tests in CI (`.github/workflows/long.yml`), weekly and on each change to the core: the kill test for 10,000 iterations on Linux and 2,000 on macOS; power cuts on ext4 and XFS over `dm-log-writes` with the checkpoint thread racing commits (`tests/power_cut.rs`); and two planted checkpoint bugs the tests must catch. `tests/crash.rs` races commits against checkpoints held open and stops the process just after the log cut (`dev/PLAN.md` D-211).
 
 ### Removed
 

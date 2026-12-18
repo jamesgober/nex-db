@@ -152,9 +152,25 @@ jobs:
                 2>&1 | tee "$RUNNER_TEMP/test.log"
               ;;
           esac
-          if grep -q "test result: FAILED" "$RUNNER_TEMP/test.log"; then
-            echo "caught: the planted bug failed the test"
-          else
+          # Caught only when the test failed with this plant's own
+          # signature, never on a build or harness error.
+          case "${{ matrix.plant }}" in
+            trim_past_checkpoint)
+              # The log no longer reaches back to what every store made
+              # durable: recovery keeps the database closed.
+              expected='records missing|NEX-1007' ;;
+            checkpoint_not_durable)
+              # A commit acknowledged after the checkpoint took it in is
+              # gone after the reopen.
+              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone' ;;
+          esac
+          if ! grep -q "test result: FAILED" "$RUNNER_TEMP/test.log"; then
             echo "::error::the planted bug ${{ matrix.plant }} was not caught by ${{ matrix.test }}"
             exit 1
           fi
+          if ! grep -qE "$expected" "$RUNNER_TEMP/test.log"; then
+            echo "::error::${{ matrix.test }} failed with ${{ matrix.plant }}, but not with its signature ($expected)"
+            grep -E "panicked|FAILED|error" "$RUNNER_TEMP/test.log" | head -20
+            exit 1
+          fi
+          echo "caught: $(grep -oE "$expected" "$RUNNER_TEMP/test.log" | head -1)"

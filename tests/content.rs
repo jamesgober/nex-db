@@ -1784,6 +1784,117 @@ fn test_search_ranks_published_bodies_per_locale() {
     );
 }
 
+/// The search index numbers words and documents and reuses the numbers a
+/// removal frees: random publishes, edits, unpublishes, and deletes, with
+/// every query checked against the bodies themselves, before and after a
+/// reopen.
+#[test]
+fn test_search_follows_random_edits() {
+    use std::collections::{BTreeSet, HashMap};
+
+    use nex_db::{FieldType, Locale, Search};
+    const WORDS: [&str; 12] = [
+        "kiwi", "plum", "fig", "pear", "yam", "oat", "rye", "nut", "bean", "corn", "kale", "leek",
+    ];
+    let dir = TempDir::new("search-random");
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let words_of = |body: &str| -> BTreeSet<&'static str> {
+        body.split(' ')
+            .map(|w| *WORDS.iter().find(|x| **x == w).unwrap())
+            .collect()
+    };
+    // What each published post holds, by entity.
+    let mut model: HashMap<nex_db::EntityId, BTreeSet<&'static str>> = HashMap::new();
+    let check = |db: &Database, model: &HashMap<nex_db::EntityId, BTreeSet<&'static str>>| {
+        for a in WORDS {
+            for b in WORDS {
+                let hits: BTreeSet<_> = db
+                    .content()
+                    .search(Locale::EN, &Search::new(format!("{a} {b}")).limit(1_000))
+                    .unwrap()
+                    .items()
+                    .iter()
+                    .map(nex_db::Hit::entity)
+                    .collect();
+                let want: BTreeSet<_> = model
+                    .iter()
+                    .filter(|(_, words)| words.contains(a) && words.contains(b))
+                    .map(|(rid, _)| *rid)
+                    .collect();
+                assert_eq!(hits, want, "{a} {b}");
+            }
+        }
+    };
+    {
+        let db = Database::open(&dir.0).unwrap();
+        db.content()
+            .define(
+                Type::new("post")
+                    .field("body", FieldType::Text)
+                    .searchable(1),
+            )
+            .unwrap();
+        let mut all: Vec<nex_db::EntityId> = Vec::new();
+        for step in 0..600 {
+            let text = |next: &mut dyn FnMut(u64) -> u64| -> String {
+                (0..1 + next(5))
+                    .map(|_| WORDS[next(WORDS.len() as u64) as usize])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            match next(5) {
+                // A new post, published.
+                0 | 1 => {
+                    let body = text(&mut next);
+                    let rid = db
+                        .content()
+                        .create(Entity::new("post").field("body", body.as_str()))
+                        .unwrap();
+                    let _ = db.content().publish(rid).unwrap();
+                    let _ = model.insert(rid, words_of(&body));
+                    all.push(rid);
+                }
+                // An edit, published.
+                2 if !all.is_empty() => {
+                    let rid = all[next(all.len() as u64) as usize];
+                    let body = text(&mut next);
+                    db.commit(|tx| {
+                        tx.content()
+                            .save_draft(rid, Patch::new().set("body", body.as_str()))?;
+                        tx.content().publish(rid)
+                    })
+                    .unwrap();
+                    let _ = model.insert(rid, words_of(&body));
+                }
+                3 if !all.is_empty() => {
+                    let rid = all[next(all.len() as u64) as usize];
+                    if model.remove(&rid).is_some() {
+                        let _ = db.content().unpublish(rid).unwrap();
+                    }
+                }
+                4 if !all.is_empty() => {
+                    let rid = all.swap_remove(next(all.len() as u64) as usize);
+                    let _ = model.remove(&rid);
+                    db.content().delete(rid).unwrap();
+                }
+                _ => {}
+            }
+            if step % 50 == 49 {
+                check(&db, &model);
+            }
+        }
+        check(&db, &model);
+    }
+    let db = Database::open(&dir.0).unwrap();
+    check(&db, &model);
+}
+
 #[test]
 fn test_a_canary_resolves_to_nothing_and_raises_an_event() {
     use std::sync::{

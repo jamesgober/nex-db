@@ -2262,8 +2262,7 @@ impl Engine for ContentEngine {
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
         // Values as stored: sealed ones stay sealed in the backup.
-        let mut pairs = self.store.lsm().scan(Vec::new()..)?;
-        out.store(&self.dir, &mut pairs)
+        crate::engine::dump_store(self.store.lsm(), &self.dir, out)
     }
 
     fn compact(&self) -> Result<()> {

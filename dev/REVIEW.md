@@ -13,7 +13,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | Deprecated aliases and the `Memory` getters that always return 0 are still there; D-124 said the aliases go in 0.9 | D-124 | **done** (D-207): removed, so 1.0 does not carry them to 2.0 |
 | Failed background compactions were never reported | D-132 | **done** (D-208): `StorageEvent::CompactionFailed` to the observer from `health()` and every checkpoint; `health()` itself stays `Ready`, since reads and writes go on |
 | `docs/API.md` says every limit outside a format can be set in the builder; the builder has six settings | NFR-5, D-025 | **done** (D-207): the text says which limit the builder sets; `max_snapshot_age`, `commit_queue`, and `hashing_slots` stay fixed through 1.0, each additive after it |
-| A first backup reads each whole store into memory while writes wait | D-103 | **fix**: the dump pages through the store with bounded scans |
+| A first backup reads each whole store into memory while writes wait | D-103 | **done** (D-209): the dump reads pages of about 8 MiB through `scan_limit`; a byte bound in lsm-db would tighten the worst page (**held**, recorded as an ask) |
 | The backup archive grows until the operator starts a new chain, and an open reads all of it | D-180 | **fix**: documented in `docs/RECOVERY.md` with when to start a new chain; rotation by nex-db is after 1.0 |
 | `allowed` reads and opens the account record on every call | D-067 | **fix** if a benchmark shows it in a request's cost; else why not |
 | The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **fix**: the budget's auth share is passed to the auth process |

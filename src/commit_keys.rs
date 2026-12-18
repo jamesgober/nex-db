@@ -272,8 +272,7 @@ impl Engine for CommitKeys {
     }
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
-        let mut pairs = self.store.scan(Vec::new()..)?;
-        out.store(&self.dir, &mut pairs)
+        crate::engine::dump_store(&self.store, &self.dir, out)
     }
 }
 

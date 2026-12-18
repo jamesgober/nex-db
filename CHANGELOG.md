@@ -14,6 +14,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - A first backup (and the backup `enable_value_files` takes) read each store whole into memory before writing its dump, since a store scan holds everything it returns: a store of several GiB needed as much memory while writes waited. The dump now reads a page at a time, about 8 MiB of keys and values (64 pairs first, then between 16 and 1,024 sized from the pairs read so far), so memory follows the page, not the store. The dump format is unchanged (`dev/PLAN.md` D-209).
 
+### Tests
+
+- Benchmark `auth/allowed`: a permission check through an inherited role (`dev/PLAN.md` D-210).
+
 ### Removed
 
 - The names deprecated since 0.8: `Rid` (use `EntityId`), `Login` (use `PasswordCheck`), `Entry::rid` (use `Entry::id`), and `Hit::rid` (use `Hit::entity`); `Content::children`, deprecated since 0.9.9 (use `Content::try_children`); and the `Memory` getters that have returned 0 since 0.9.6 and 0.9.9: `listed`, `listing_rows`, `unique_values`, `children`, and `scheduled` (`dev/PLAN.md` D-207).

@@ -81,6 +81,15 @@ pub(crate) const CHECKPOINT_EVERY: u64 = 64 * 1024 * 1024;
 /// encoded records waiting for their turn.
 const MAX_IN_FLIGHT: usize = 4096;
 
+/// Crash tests only (`tests/crash.rs`): hold a checkpoint for 100 ms where
+/// `nex.checkpoint.slow` is armed, so commits racing it land meanwhile.
+#[cfg(outage)]
+fn slow_point() {
+    if outage::failpoint::hit("nex.checkpoint.slow").is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// The name of the database's checkpoint thread.
 pub(crate) const CHECKPOINT_THREAD: &str = "nex-db-checkpoint";
 
@@ -594,6 +603,10 @@ impl Core {
         }
         #[cfg(test)]
         self.pause_checkpoint();
+        // Crash tests only: a checkpoint that starts late, as on a loaded
+        // machine, so commits are in flight when it reads what is visible.
+        #[cfg(outage)]
+        slow_point();
         // A planted bug (`--cfg nex_plant`, CI only): the checkpoint takes
         // in the last commit numbered, which may not be durable yet.
         #[cfg(nex_plant = "checkpoint_not_durable")]
@@ -625,6 +638,9 @@ impl Core {
         engines.after_checkpoint();
         if truncate {
             crash_point!();
+            // Crash tests only: its stores flushed and the log not cut yet.
+            #[cfg(outage)]
+            slow_point();
             // A planted bug (`--cfg nex_plant`, CI only): the log is cut at
             // what is visible now, past the commits that landed while the
             // stores flushed.
@@ -636,6 +652,14 @@ impl Core {
                 return Err(err);
             }
             crash_point!();
+            // Crash tests only: stop the process 50 ms after the cut, once
+            // the commits in flight meanwhile were acknowledged, and before
+            // the next checkpoint.
+            #[cfg(outage)]
+            if outage::failpoint::hit("nex.checkpoint.cut").is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                panic!("crash point `nex.crash` after the log cut");
+            }
             if floor != Seq::MAX {
                 engines.checkpointed(floor, self.is_replica())?;
             }
@@ -861,6 +885,12 @@ impl Core {
     /// when no other commit is), then wait for the commit before this one,
     /// apply from the encoded bytes (the path recovery takes), and publish.
     fn complete(&self, engines: &dyn Registry, seq: Seq, bytes: &Arc<[u8]>) -> Result<()> {
+        // Crash tests only: a commit numbered and not yet durable, as on a
+        // slow disk.
+        #[cfg(outage)]
+        if outage::failpoint::hit("nex.commit.slow").is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
         self.order
             .make_durable(seq, |batch| {
                 batch

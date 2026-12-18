@@ -219,6 +219,8 @@ fn child_work(dir: &Path, step: &str) {
         #[cfg(outage)]
         "sweep" => sweep::child(dir),
         #[cfg(outage)]
+        "race" => sweep::race_child(dir),
+        #[cfg(outage)]
         "convert" => sweep::convert_child(dir),
         #[cfg(outage)]
         "release" => sweep::release_child(dir),
@@ -452,6 +454,94 @@ mod sweep {
         let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
         workload(dir);
         std::process::exit(0);
+    }
+
+    /// The racing child: checkpoints every few commits on the checkpoint
+    /// thread, each held for 100 ms as it starts and again between its
+    /// stores' flush and the log cut, while two more threads commit pages
+    /// and sessions, each commit held for 150 ms between its numbering and
+    /// the log write; the process stops 50 ms after cut `NEX_CRASH_AT`.
+    /// Commits land in each held checkpoint, and some are numbered and not
+    /// yet durable when it starts.
+    pub(super) fn race_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope
+            .arm(
+                "nex.checkpoint.slow",
+                When::Always,
+                Action::Error(ErrorKind::Other),
+            )
+            .arm(
+                "nex.commit.slow",
+                When::Always,
+                Action::Error(ErrorKind::Other),
+            )
+            .arm(
+                "nex.checkpoint.cut",
+                When::Nth(at),
+                Action::Error(ErrorKind::Other),
+            );
+        let db = std::sync::Arc::new(
+            Database::builder(dir)
+                .checkpoint_every(2048)
+                .open()
+                .unwrap(),
+        );
+        // Two writers, pages and sessions, so a commit to each engine is
+        // often in flight while the other's wakes the checkpoint thread.
+        let pages = std::sync::Arc::clone(&db);
+        let _ = std::thread::spawn(move || {
+            for n in 0.. {
+                page_in(&pages, "site", &format!("/race/{n}"));
+            }
+        });
+        let password = db.auth().hash_password(super::PASSWORD).unwrap();
+        for n in 0.. {
+            let token = db
+                .commit(|tx| {
+                    let mut auth = tx.auth_realm("users")?;
+                    let account =
+                        auth.create_account(&format!("race{n}@example.com"), &password)?;
+                    auth.issue_session(account, nex_db::SessionSpec::web())
+                })
+                .unwrap();
+            super::say(&Ack::Session("users".to_owned(), token.as_str().to_owned()));
+        }
+    }
+
+    /// Commits that race a checkpoint on the checkpoint thread survive a
+    /// kill just after its log cut: what landed between the stores' flush
+    /// and the cut, and what was in flight when the checkpoint started.
+    /// Each run stops after a later cut; the database must then open, hold
+    /// every acknowledged commit, and do the same after a commit and
+    /// another kill.
+    #[test]
+    fn test_commits_racing_a_checkpoint_survive_a_kill_after_the_cut() {
+        let _serial = super::serial();
+        let mut acknowledged = 0;
+        for at in 1..=6u64 {
+            let dir = TempDir::new(&format!("race-{at}"));
+            let run = run_child(&dir.0, "race", &[("NEX_CRASH_AT", at.to_string())]);
+            assert_eq!(
+                run.code,
+                Some(CRASHED),
+                "cut {at}: the child did not stop at the cut: {:?}",
+                run.failure
+            );
+            let mut acks = run.acks;
+            acknowledged += acks.len();
+            let touch = run_child(&dir.0, "touch", &[]);
+            assert_eq!(
+                touch.code,
+                Some(0),
+                "cut {at}: the database did not reopen: {:?}",
+                touch.failure
+            );
+            acks.extend(touch.acks);
+            check(&dir.0, &acks).unwrap_or_else(|e| panic!("cut {at}: {e}"));
+        }
+        println!("{acknowledged} racing commits checked over 6 cuts");
     }
 
     /// Copy the database 0.9.17 wrote (`tests/fixtures/content-0.9.17`),

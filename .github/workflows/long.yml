@@ -97,14 +97,18 @@ jobs:
           sudo dmsetup ls
           sudo losetup -a
 
-  # Each planted bug (`--cfg nex_plant`, see build.rs) must fail each test
+  # Each planted bug (`--cfg nex_plant`, see build.rs) must fail the test
   # that is there to catch it: the log cut past what the checkpoint made
   # durable, and a checkpoint that takes in a commit not yet durable. The
-  # job passes only when the test ran and failed.
+  # job passes only when the test ran and failed. The crash-point tests
+  # hold checkpoints and commits open at outage failpoints, so they catch
+  # both every run; the kill and power-cut tests depend on timing, so their
+  # result is reported and does not fail the workflow.
   planted:
     name: Planted bug (${{ matrix.plant }}, ${{ matrix.test }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    continue-on-error: ${{ matrix.test != 'crash-points' }}
     strategy:
       fail-fast: false
       matrix:
@@ -128,7 +132,8 @@ jobs:
             crash-points)
               export RUSTFLAGS="--cfg outage $plant"
               cargo test --test crash --no-run
-              cargo test --test crash -- --nocapture test_every_crash_point_leaves_a_database_that_opens \
+              cargo test --test crash -- --nocapture \
+                test_commits_racing_a_checkpoint test_every_crash_point_leaves_a_database_that_opens \
                 2>&1 | tee "$RUNNER_TEMP/test.log"
               ;;
             kill)

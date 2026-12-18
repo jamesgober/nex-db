@@ -64,7 +64,7 @@ Each is documented where it applies and stays as it is; the readiness note lists
 | Item | Source | Status |
 |---|---|---|
 | Spread reads with a budget smaller than the block indexes | D-153 | the tuning pass; the change it needs is in lsm-db (**held** for that part) |
-| A hot listing-page cache was to be revisited with the memory budget | D-146 | **fix**: the decision recorded with today's listing figures |
+| A hot listing-page cache was to be revisited with the memory budget | D-146 | **done** (D-217): not added; a warm page of 10 takes 7.6 us at 100,000 posts and 25 us at 1,000,000, nearly all the row scan, and a cache that stays right must follow every head change of the type and commit visibility; after 1.0 if a profile shows it |
 | A regression over 5% blocks a change, but no CI step checks it | NFR-7 | **why not** for CI (shared runners vary more than 5%); the rule stays a local A/B run, stated in `DIRECTIVES.md` |
 | Benchmarks for prefix routes, cold entity reads, recovery at 10,000,000 entities, and memory per route are missing | D-119 | **fix**: added in the tuning pass |
 | The session table loses to a standard map under a lock in a read-only benchmark | D-119 | **fix**: a mixed read and write benchmark added, and the result recorded either way |

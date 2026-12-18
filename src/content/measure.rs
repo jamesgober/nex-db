@@ -305,3 +305,89 @@ fn measure_memory_stays_within_the_budget() {
     drop(db);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Listing pages at `MEASURE_N` published posts with the default budget:
+/// what a page costs, cold and warm, and what a cache of pages would
+/// cost on a hit (cloning the page), for the listing-page cache decision
+/// (`dev/PLAN.md` D-217). Times include this module's counting allocator.
+#[test]
+fn measure_listing_pages() {
+    use std::time::Instant;
+
+    let n = n();
+    let dir = std::env::temp_dir().join(format!("nex-db-measure-list-{}", std::process::id()));
+    {
+        let db = crate::Database::open(&dir).unwrap();
+        let body = "word ".repeat(60);
+        let mut done = 0;
+        while done < n {
+            let batch = (n - done).min(1_000);
+            db.commit(|tx| {
+                for i in done..done + batch {
+                    let rid = tx.content().create(
+                        Entity::new("post")
+                            .field("title", format!("post {i}"))
+                            .field("body", body.as_str()),
+                    )?;
+                    let _ = tx.content().publish(rid)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    }
+    let db = crate::Database::open(&dir).unwrap();
+    let ten = crate::Listing::latest("post").limit(10);
+    let hundred = crate::Listing::latest("post").limit(100);
+    let began = Instant::now();
+    let page = db.content().list(&ten).unwrap();
+    println!("listing: first page of 10, cold: {:.2?}", began.elapsed());
+    assert_eq!(page.items().len(), 10);
+    let time = |label: &str, reps: u32, f: &mut dyn FnMut()| {
+        f();
+        let began = Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        println!("listing: {label}: {:.2?} each", began.elapsed() / reps);
+    };
+    time("first page of 10, warm", 2_000, &mut || {
+        let _ = db.content().list(&ten).unwrap();
+    });
+    time("first page of 100, warm", 200, &mut || {
+        let _ = db.content().list(&hundred).unwrap();
+    });
+    // Pages 1 to 100 of 10 in turn, as a reader paging back.
+    let mut cursors = Vec::new();
+    let mut page = db.content().list(&ten).unwrap();
+    while cursors.len() < 100 {
+        let Some(next) = page.next().cloned() else {
+            break;
+        };
+        page = db.content().next_page(&next).unwrap();
+        cursors.push(next);
+    }
+    time("pages 2 to 101 of 10, each", 20, &mut || {
+        for c in &cursors {
+            let _ = db.content().next_page(c).unwrap();
+        }
+    });
+    println!("listing: (the line above is per 100 pages)");
+    let first = db.content().list(&ten).unwrap();
+    let ids: Vec<crate::EntityId> = first.items().iter().map(Entry::id).collect();
+    time(
+        "the first page's 10 entries by get, warm",
+        2_000,
+        &mut || {
+            for &id in &ids {
+                let _ = db.content().get(id).unwrap();
+            }
+        },
+    );
+    time("a cache hit: cloning a page of 10", 20_000, &mut || {
+        std::hint::black_box(first.clone());
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

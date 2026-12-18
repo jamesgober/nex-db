@@ -3,11 +3,14 @@
 //! child acknowledged.
 //!
 //! Each iteration the child opens the database, hashes one password, then
-//! repeats one commit (an account, a profile page, and a session) and prints
-//! `ACK <i> <token>` after `commit` returns. Every fourth commit is followed
-//! by a revocation commit and `REVOKED <i>`. The parent kills the child
-//! (`SIGKILL` / `TerminateProcess`), sometimes while it is still opening the
-//! database, then reopens and checks:
+//! runs two writers on two threads. Each writer repeats one commit (an
+//! account, a profile page, and a session) on its own numbers and prints
+//! `ACK <writer> <i> <token>` after `commit` returns. Every fourth commit is
+//! followed by a revocation commit and `REVOKED <writer> <i>`. Two writers
+//! keep commits numbered but not yet applied while a checkpoint starts,
+//! which one writer rarely does. The parent kills the child (`SIGKILL` /
+//! `TerminateProcess`), sometimes while it is still opening the database,
+//! then reopens and checks, for each writer:
 //!
 //! - the database opens;
 //! - every acknowledged commit is there, whole: the session validates (or is
@@ -17,8 +20,9 @@
 //!   exactly when its identifier is taken;
 //! - nothing past it exists.
 //!
-//! The iteration count comes from `NEX_KILL_ITERATIONS` (default 25). The
-//! 0.1.0 exit criterion is 10,000:
+//! The iteration count comes from `NEX_KILL_ITERATIONS` (default 25), the
+//! number of writers from `NEX_KILL_WRITERS` (default 2). The 0.1.0 exit
+//! criterion is 10,000 iterations:
 //!
 //! ```text
 //! NEX_KILL_ITERATIONS=10000 cargo test --release --test kill -- --nocapture
@@ -43,21 +47,58 @@ use nex_db::{Database, Entity, Error, HashedPassword, SessionSpec, Validation, V
 
 const SITE: &str = "kill.example";
 
-fn identifier(i: u64) -> String {
-    format!("k{i}@example.com")
+fn identifier(writer: usize, i: u64) -> String {
+    format!("k{writer}-{i}@example.com")
 }
 
-fn profile_path(i: u64) -> String {
-    format!("/k/{i}")
+fn profile_path(writer: usize, i: u64) -> String {
+    format!("/k/{writer}/{i}")
 }
 
-/// The child: commit until killed.
+/// One line to the parent, written whole and flushed.
+fn say(line: &str) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}").unwrap();
+    out.flush().unwrap();
+}
+
+/// One writer of the child: commit until killed.
+fn write_until_killed(db: &Database, password: &HashedPassword, writer: usize, start: u64) {
+    for i in start..start + 10_000 {
+        let token = loop {
+            let result = db.commit(|tx| {
+                let account = tx.auth().create_account(&identifier(writer, i), password)?;
+                let rid = tx.content().create(
+                    Entity::new("profile")
+                        .field("account", account)
+                        .site(SITE)
+                        .path(profile_path(writer, i)),
+                )?;
+                let _ = tx.content().publish(rid)?;
+                tx.auth().issue_session(account, SessionSpec::web())
+            });
+            match result {
+                // The writers touch different keys, but a conflict is not
+                // a commit: try again.
+                Err(Error::Conflict) => continue,
+                other => break other.unwrap(),
+            }
+        };
+        say(&format!("ACK {writer} {i} {}", token.as_str()));
+        if i % 4 == 3 {
+            assert!(db.auth().revoke(&token).unwrap());
+            say(&format!("REVOKED {writer} {i}"));
+        }
+    }
+}
+
+/// The child: commit until killed, one thread per writer.
 #[test]
 fn kill_child() {
-    let (Ok(dir), Ok(start)) = (env::var("NEX_KILL_CHILD"), env::var("NEX_KILL_START")) else {
+    let (Ok(dir), Ok(starts)) = (env::var("NEX_KILL_CHILD"), env::var("NEX_KILL_START")) else {
         return;
     };
-    let start: u64 = start.parse().unwrap();
+    let starts: Vec<u64> = starts.split(',').map(|s| s.parse().unwrap()).collect();
     // Half the children checkpoint (and truncate the log) every few
     // commits, so kills land inside checkpoints too.
     let mut builder = Database::builder(&dir);
@@ -69,31 +110,14 @@ fn kill_child() {
     }
     let db = builder.open().unwrap();
     let password = db.auth().hash_password("kill test password").unwrap();
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "READY").unwrap();
-    out.flush().unwrap();
-    for i in start..start + 10_000 {
-        let token = db
-            .commit(|tx| {
-                let account = tx.auth().create_account(&identifier(i), &password)?;
-                let rid = tx.content().create(
-                    Entity::new("profile")
-                        .field("account", account)
-                        .site(SITE)
-                        .path(profile_path(i)),
-                )?;
-                let _ = tx.content().publish(rid)?;
-                tx.auth().issue_session(account, SessionSpec::web())
-            })
-            .unwrap();
-        writeln!(out, "ACK {i} {}", token.as_str()).unwrap();
-        out.flush().unwrap();
-        if i % 4 == 3 {
-            assert!(db.auth().revoke(&token).unwrap());
-            writeln!(out, "REVOKED {i}").unwrap();
-            out.flush().unwrap();
+    say("READY");
+    thread::scope(|scope| {
+        for (writer, &start) in starts.iter().enumerate().skip(1) {
+            let (db, password) = (&db, &password);
+            let _ = scope.spawn(move || write_until_killed(db, password, writer, start));
         }
-    }
+        write_until_killed(&db, &password, 0, starts[0]);
+    });
 }
 
 /// A small xorshift generator; the seed is printed so a failure can be
@@ -138,37 +162,40 @@ fn identifier_taken(db: &Database, password: &HashedPassword, identifier: &str) 
     }
 }
 
-/// Checks acknowledged commit `i`; `at` says when, for the failure message.
-fn check_commit(db: &Database, i: u64, known: &Known, at: &str) {
+/// Checks acknowledged commit `i` of `writer`; `at` says when, for the
+/// failure message.
+fn check_commit(db: &Database, writer: usize, i: u64, known: &Known, at: &str) {
     let token = known.token.as_deref().unwrap();
     let check = db.auth().validate(token).unwrap();
     let session = match check {
         Validation::Valid(session) => {
             assert!(
                 !known.revoked,
-                "{at}: commit {i}: revoked session validates"
+                "{at}: writer {writer} commit {i}: revoked session validates"
             );
             Some(session)
         }
         Validation::Revoked { .. } => None,
-        other => panic!("{at}: commit {i}: acknowledged session is {other:?}"),
+        other => panic!("{at}: writer {writer} commit {i}: acknowledged session is {other:?}"),
     };
     let route = db
         .content()
-        .resolve(SITE, &profile_path(i))
+        .resolve(SITE, &profile_path(writer, i))
         .unwrap()
-        .unwrap_or_else(|| panic!("{at}: commit {i}: acknowledged profile missing"));
+        .unwrap_or_else(|| {
+            panic!("{at}: writer {writer} commit {i}: acknowledged profile missing")
+        });
     let entry = db.content().get(route.entity()).unwrap().unwrap();
     if let Some(session) = session {
         assert_eq!(
             entry.field("account").and_then(Value::as_account),
             Some(session.account()),
-            "{at}: commit {i}: profile and session disagree"
+            "{at}: writer {writer} commit {i}: profile and session disagree"
         );
     }
 }
 
-fn run_child(dir: &Path, start: u64, rng: &mut Rng) -> Vec<String> {
+fn run_child(dir: &Path, starts: &[u64], rng: &mut Rng) -> Vec<String> {
     let mut command = Command::new(env::current_exe().unwrap());
     if rng.below(2) == 0 {
         let _ = command.env("NEX_KILL_CHECKPOINT", (1 + rng.below(4096)).to_string());
@@ -176,7 +203,14 @@ fn run_child(dir: &Path, start: u64, rng: &mut Rng) -> Vec<String> {
     let mut child = command
         .args(["kill_child", "--exact", "--nocapture", "--test-threads=1"])
         .env("NEX_KILL_CHILD", dir)
-        .env("NEX_KILL_START", start.to_string())
+        .env(
+            "NEX_KILL_START",
+            starts
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -230,6 +264,11 @@ fn kill_test() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(25);
+    let writers: usize = env::var("NEX_KILL_WRITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+        .max(1);
     let budget = env::var("NEX_KILL_BUDGET_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -246,7 +285,7 @@ fn kill_test() {
         });
     let dir: PathBuf = env::temp_dir().join(format!("nex-db-kill-{}-{seed}", std::process::id()));
     eprintln!(
-        "kill test: {iterations} iterations, seed {seed}, dir {}",
+        "kill test: {iterations} iterations, {writers} writers, seed {seed}, dir {}",
         dir.display()
     );
 
@@ -255,40 +294,43 @@ fn kill_test() {
         db.auth().hash_password("kill test password").unwrap()
     };
     let mut rng = Rng(seed);
-    let mut known: HashMap<u64, Known> = HashMap::new();
-    // Commits 0..next are in the database.
-    let mut next: u64 = 0;
+    // Keyed by writer and commit number.
+    let mut known: HashMap<(usize, u64), Known> = HashMap::new();
+    // Commits 0..next[writer] of each writer are in the database.
+    let mut next: Vec<u64> = vec![0; writers];
     let started = Instant::now();
     let mut done: u64 = 0;
+    let commits = |next: &[u64]| -> u64 { next.iter().sum() };
 
     for iteration in 0..iterations {
         if budget.is_some_and(|b| started.elapsed() >= b) {
             eprintln!(
                 "kill test: stopped by its time budget after {done} of {iterations} iterations, \
-                 {next} commits, {:.1?}",
+                 {} commits, {:.1?}",
+                commits(&next),
                 started.elapsed()
             );
             break;
         }
-        let lines = run_child(&dir, next, &mut rng);
-        let mut last_ack = None;
+        let lines = run_child(&dir, &next, &mut rng);
+        let mut last_ack: Vec<Option<u64>> = vec![None; writers];
         for line in &lines {
             let mut parts = line.split(' ');
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some("ACK"), Some(i), Some(token)) => {
-                    let i: u64 = i.parse().unwrap();
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("ACK"), Some(writer), Some(i), Some(token)) => {
+                    let (writer, i): (usize, u64) = (writer.parse().unwrap(), i.parse().unwrap());
                     let _ = known.insert(
-                        i,
+                        (writer, i),
                         Known {
                             token: Some(token.to_owned()),
                             revoked: false,
                         },
                     );
-                    last_ack = Some(i);
+                    last_ack[writer] = Some(i);
                 }
-                (Some("REVOKED"), Some(i), None) => {
-                    let i: u64 = i.parse().unwrap();
-                    known.get_mut(&i).unwrap().revoked = true;
+                (Some("REVOKED"), Some(writer), Some(i), None) => {
+                    let (writer, i): (usize, u64) = (writer.parse().unwrap(), i.parse().unwrap());
+                    known.get_mut(&(writer, i)).unwrap().revoked = true;
                 }
                 _ => {}
             }
@@ -296,54 +338,64 @@ fn kill_test() {
 
         let db = Database::open(&dir)
             .unwrap_or_else(|e| panic!("iteration {iteration} (seed {seed}): reopen failed: {e}"));
-        if let Some(last) = last_ack {
-            next = last + 1;
+        for (writer, last) in last_ack.iter().enumerate() {
+            if let Some(last) = last {
+                next[writer] = last + 1;
+            }
         }
         // Every acknowledged commit of this child, and a sample of older
         // ones (all of them every 100 iterations).
         let full = iteration % 100 == 99;
         let at = format!("iteration {iteration} (seed {seed})");
-        for (&i, commit) in &known {
-            let recent = last_ack.is_some_and(|last| i + 8 > last);
+        for (&(writer, i), commit) in &known {
+            let recent = last_ack[writer].is_some_and(|last| i + 8 > last);
             if commit.token.is_some() && (full || recent) {
-                check_commit(&db, i, commit, &at);
+                check_commit(&db, writer, i, commit, &at);
             }
         }
-        // The commit in flight is whole or absent.
-        let in_flight_profile = db
-            .content()
-            .resolve(SITE, &profile_path(next))
-            .unwrap()
-            .is_some();
-        let in_flight_account = identifier_taken(&db, &password, &identifier(next));
-        assert_eq!(
-            in_flight_profile, in_flight_account,
-            "iteration {iteration} (seed {seed}): commit {next} is in part"
-        );
-        if in_flight_profile {
-            let _ = known.insert(
-                next,
-                Known {
-                    token: None,
-                    revoked: false,
-                },
-            );
-            next += 1;
-        }
-        // Nothing past it.
-        assert!(
-            db.content()
-                .resolve(SITE, &profile_path(next))
+        for (writer, next) in next.iter_mut().enumerate() {
+            // The commit in flight is whole or absent.
+            let n = *next;
+            let in_flight_profile = db
+                .content()
+                .resolve(SITE, &profile_path(writer, n))
                 .unwrap()
-                .is_none(),
-            "iteration {iteration} (seed {seed}): commit {next} appeared"
-        );
-        assert!(!identifier_taken(&db, &password, &identifier(next)));
+                .is_some();
+            let in_flight_account = identifier_taken(&db, &password, &identifier(writer, n));
+            assert_eq!(
+                in_flight_profile, in_flight_account,
+                "iteration {iteration} (seed {seed}): writer {writer} commit {n} is in part"
+            );
+            if in_flight_profile {
+                let _ = known.insert(
+                    (writer, n),
+                    Known {
+                        token: None,
+                        revoked: false,
+                    },
+                );
+                *next += 1;
+            }
+            // Nothing past it.
+            let n = *next;
+            assert!(
+                db.content()
+                    .resolve(SITE, &profile_path(writer, n))
+                    .unwrap()
+                    .is_none(),
+                "iteration {iteration} (seed {seed}): writer {writer} commit {n} appeared"
+            );
+            assert!(
+                !identifier_taken(&db, &password, &identifier(writer, n)),
+                "iteration {iteration} (seed {seed}): writer {writer} commit {n} appeared"
+            );
+        }
         drop(db);
         done = iteration + 1;
         if done % 500 == 0 && done < iterations {
             eprintln!(
-                "kill test: {done} of {iterations} iterations, {next} commits, {:.1?}",
+                "kill test: {done} of {iterations} iterations, {} commits, {:.1?}",
+                commits(&next),
                 started.elapsed()
             );
         }
@@ -351,14 +403,26 @@ fn kill_test() {
 
     // A last full check.
     let db = Database::open(&dir).unwrap();
-    for (&i, commit) in &known {
+    for (&(writer, i), commit) in &known {
         if commit.token.is_some() {
-            check_commit(&db, i, commit, &format!("the last check (seed {seed})"));
+            check_commit(
+                &db,
+                writer,
+                i,
+                commit,
+                &format!("the last check (seed {seed})"),
+            );
         }
     }
     drop(db);
     eprintln!(
-        "kill test: {done} iterations, {next} commits, {:.1?}",
+        "kill test: {done} iterations, {} commits ({}), {:.1?}",
+        commits(&next),
+        next.iter()
+            .enumerate()
+            .map(|(writer, n)| format!("writer {writer}: {n}"))
+            .collect::<Vec<_>>()
+            .join(", "),
         started.elapsed()
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -26,9 +26,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  # A child commits in a loop and is killed at a random point, half the
-  # time with checkpoints every few commits; the parent reopens and checks
-  # every acknowledged commit (tests/kill.rs). 10,000 iterations on Linux in
+  # A child commits in a loop on two writer threads and is killed at a
+  # random point, half the time with checkpoints every few commits; the
+  # parent reopens and checks every acknowledged commit (tests/kill.rs). 10,000 iterations on Linux in
   # four shards, 2,000 on macOS in two, each shard on its own seed.
   kill:
     name: Kill test (${{ matrix.os }}, shard ${{ matrix.shard }})
@@ -206,3 +206,36 @@ jobs:
             exit 1
           fi
           echo "::notice::${{ matrix.plant }} under ${{ matrix.test }} (reported, not counted): $verdict"
+
+  # Temporary, removed before merge: the planted not-durable bug under the
+  # kill test, repeated, to measure how often the kill test catches it.
+  measure-kill:
+    name: Measure kill catch (${{ matrix.writers }} writers, run ${{ matrix.run }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        writers: [2, 4]
+        run: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plant-checkpoint_not_durable-kill
+      - name: Kill test against the planted bug
+        shell: bash
+        run: |
+          set +e -uo pipefail
+          export RUSTFLAGS='--cfg nex_plant="checkpoint_not_durable"'
+          cargo test --release --test kill --no-run
+          NEX_KILL_WRITERS=${{ matrix.writers }} NEX_KILL_ITERATIONS=1000 \
+            NEX_KILL_SEED="${{ github.run_id }}${{ matrix.writers }}${{ matrix.run }}" NEX_KILL_BUDGET_SECS=3600 \
+            cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
+          expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part'
+          if grep -q "test result: FAILED" "$RUNNER_TEMP/test.log" && grep -qE "$expected" "$RUNNER_TEMP/test.log"; then
+            echo "::notice::caught: $(grep -oE "iteration [0-9]+ \(seed [0-9]+\): writer [0-9]+ commit [0-9]+[^\"]*" "$RUNNER_TEMP/test.log" | head -1)"
+          else
+            echo "::notice::missed: $(grep -E "^kill test: .*commits" "$RUNNER_TEMP/test.log" | tail -1)"
+          fi

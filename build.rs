@@ -14,6 +14,11 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nex_latency)");
     // Set by the crash tests: builds the crash points (`outage` failpoints).
     println!("cargo::rustc-check-cfg=cfg(outage)");
+    // Set by the planted-bug CI jobs only: builds one known checkpoint bug,
+    // which the crash tests must catch. Never set for a build anyone uses.
+    println!(
+        "cargo::rustc-check-cfg=cfg(nex_plant, values(\"trim_past_checkpoint\", \"checkpoint_not_durable\"))"
+    );
     // Set by a test run that writes every content head with draft marks, as
     // `Feature::DraftReferences` does: `src/db.rs`.
     println!("cargo::rustc-check-cfg=cfg(nex_draft_marks)");

@@ -81,6 +81,21 @@ pub(crate) const CHECKPOINT_EVERY: u64 = 64 * 1024 * 1024;
 /// encoded records waiting for their turn.
 const MAX_IN_FLIGHT: usize = 4096;
 
+/// The name of the database's checkpoint thread.
+pub(crate) const CHECKPOINT_THREAD: &str = "nex-db-checkpoint";
+
+/// A test's hook into the checkpoint thread.
+#[cfg(test)]
+#[derive(Default)]
+struct CheckpointPause(Mutex<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for CheckpointPause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CheckpointPause")
+    }
+}
+
 /// The sequencer's state, behind the sequencer lock.
 #[derive(Debug, Default)]
 struct CommitState {
@@ -192,6 +207,9 @@ pub(crate) struct Core {
     checkpoint_every: AtomicU64,
     /// Wakes the database's checkpoint thread, when it has one.
     checkpoint_due: CheckpointSignal,
+    /// Run at the start of each checkpoint the checkpoint thread takes.
+    #[cfg(test)]
+    checkpoint_pause: CheckpointPause,
     catalog: Catalog,
     /// Recent changes for the change feed.
     feed: FeedLog,
@@ -236,6 +254,8 @@ impl Core {
             since_checkpoint: AtomicU64::new(0),
             checkpoint_every: AtomicU64::new(CHECKPOINT_EVERY),
             checkpoint_due: CheckpointSignal::default(),
+            #[cfg(test)]
+            checkpoint_pause: CheckpointPause::default(),
             catalog,
             feed: FeedLog::default(),
             ship: ShipBuffer::default(),
@@ -572,6 +592,17 @@ impl Core {
         if self.halted() {
             return Err(halted_error());
         }
+        #[cfg(test)]
+        self.pause_checkpoint();
+        // A planted bug (`--cfg nex_plant`, CI only): the checkpoint takes
+        // in the last commit numbered, which may not be durable yet.
+        #[cfg(nex_plant = "checkpoint_not_durable")]
+        let upto = self
+            .commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last;
+        #[cfg(not(nex_plant = "checkpoint_not_durable"))]
         let upto = self.visible();
         let mut floor = Seq::MAX;
         let mut failed = None;
@@ -594,6 +625,11 @@ impl Core {
         engines.after_checkpoint();
         if truncate {
             crash_point!();
+            // A planted bug (`--cfg nex_plant`, CI only): the log is cut at
+            // what is visible now, past the commits that landed while the
+            // stores flushed.
+            #[cfg(nex_plant = "trim_past_checkpoint")]
+            let floor = self.visible();
             if let Err(err) = self.truncate_held(floor) {
                 self.order.halt();
                 self.mark_if_disk(&err);
@@ -665,6 +701,33 @@ impl Core {
     /// good; commits checkpoint on their own thread again.
     pub(crate) fn stop_checkpoints(&self) {
         self.checkpoint_due.stop();
+    }
+
+    /// Run `hook` at the start of every checkpoint the checkpoint thread
+    /// takes from now on, the checkpoint lock held.
+    #[cfg(test)]
+    pub(crate) fn pause_checkpoints(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self
+            .checkpoint_pause
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
+    #[cfg(test)]
+    fn pause_checkpoint(&self) {
+        if std::thread::current().name() != Some(CHECKPOINT_THREAD) {
+            return;
+        }
+        let hook = self
+            .checkpoint_pause
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn write_or_fail(

@@ -2747,7 +2747,7 @@ fn start_checkpointer(inner: &Arc<Inner>) -> Option<std::thread::JoinHandle<()>>
     inner.core.start_checkpoints();
     let thread_inner = Arc::clone(inner);
     let spawned = std::thread::Builder::new()
-        .name("nex-db-checkpoint".to_owned())
+        .name(crate::core::pipeline::CHECKPOINT_THREAD.to_owned())
         .spawn(move || while thread_inner.core.checkpoint_when_due(&thread_inner.engines) {});
     if spawned.is_err() {
         inner.core.stop_checkpoints();
@@ -3136,6 +3136,76 @@ mod tests {
         crate::engine::tests_fault::arm(&accounts);
         db.inner.core.checkpoint(&db.inner.engines, false).unwrap();
         assert_eq!(*failures.0.lock().unwrap(), vec![content, accounts]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A close while the checkpoint thread is part-way through a
+    /// checkpoint waits for it to end, then runs the closing checkpoint and
+    /// releases the directory: a reopen in the same process succeeds at once
+    /// and finds every commit (D-211).
+    #[test]
+    fn test_a_close_waits_for_the_checkpoint_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::Entity;
+
+        const HELD: Duration = Duration::from_millis(400);
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-close-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let page = |db: &Database, n: usize| {
+            db.commit(|tx| {
+                let rid = tx
+                    .content()
+                    .create(Entity::new("page").path(format!("/close/{n}")))?;
+                tx.content().publish(rid)
+            })
+            .unwrap();
+        };
+        let db = Database::builder(&dir)
+            .checkpoint_every(1024)
+            .open()
+            .unwrap();
+        let (entered, on_entry) = std::sync::mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let entered = Mutex::new(entered);
+        db.inner.core.pause_checkpoints(move || {
+            let _ = entered.lock().unwrap().send(());
+            std::thread::sleep(HELD);
+            done.store(true, Ordering::Release);
+        });
+        let mut written = 0;
+        while on_entry.try_recv().is_err() {
+            assert!(written < 10_000, "the checkpoint thread never started");
+            page(&db, written);
+            written += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The thread holds a checkpoint now; commits go on meanwhile.
+        page(&db, written);
+        written += 1;
+        let closing = Instant::now();
+        drop(db);
+        assert!(
+            finished.load(Ordering::Acquire),
+            "the close returned before the checkpoint in flight ended"
+        );
+        assert!(closing.elapsed() < HELD + Duration::from_secs(5));
+        let db = Database::open(&dir).unwrap();
+        for n in 0..written {
+            assert!(
+                db.content()
+                    .resolve(crate::DEFAULT_SITE, &format!("/close/{n}"))
+                    .unwrap()
+                    .is_some(),
+                "page {n} of {written}"
+            );
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,6 +6,15 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.50] - 2026-12-18
+
+Checkpoints run on a thread of their own, so no commit waits for one. A store whose background compaction keeps failing is reported, with a running count.
+
+### Upgrading
+
+- Nothing changes on disk, and replicas and their primary can be upgraded in either order.
+- The names deprecated since 0.8 and 0.9.9 are removed (see Removed below).
+
 ### Added
 
 - `Observer::on_storage_event(&StorageEvent)` and `StorageEvent::CompactionFailed { store, failures, error }`: a store's background compaction failed, and `failures` is that store's count since the open, so one that keeps failing shows as a rising count. `Database::compaction_failures()` gives the count over every store, for a health check that polls. lsm-db kept the error until someone asked, and nex-db never asked, so a compaction that kept failing (a full disk, a damaged run) went unseen while the number of runs grew. `Database::health()` and every checkpoint now look, once per store, and report each failure once. `health()` stays `Ready`: reads and writes go on, nothing is lost, and the next flush that reaches the trigger tries again. The metrics `Recorder` counts them as `nex_db_compaction_failures_total`. Stores in a split auth process are not covered (`dev/PLAN.md` D-208).
@@ -1241,7 +1250,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.49...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.50...HEAD
+[0.9.50]: https://github.com/jamesgober/nex-db/compare/v0.9.49...v0.9.50
 [0.9.49]: https://github.com/jamesgober/nex-db/compare/v0.9.48...v0.9.49
 [0.9.48]: https://github.com/jamesgober/nex-db/compare/v0.9.47...v0.9.48
 [0.9.47]: https://github.com/jamesgober/nex-db/compare/v0.9.46...v0.9.47

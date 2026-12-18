@@ -19,7 +19,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **fix**: the budget's auth share is passed to the auth process |
 | Audit export is refused with split auth | D-127 | **fix** or why not, after sizing the message it needs |
 | Incremental session checkpoints were moved to 0.6 and never scheduled again; each checkpoint writes the whole sealed table | D-065 | **done** for latency (D-211): a checkpoint (0.8 s at 1,000,000 sessions) now runs on its own thread, not on the commit that crosses the mark; incremental checkpoints themselves **after 1.0** (a format change for disk bandwidth and replay only) |
-| The search index is in memory, built at open from every searchable body, and outside the budget | D-100, D-150 | measured (heap per searchable entity, open time at 1,000,000), then **fix** or after 1.0 with the numbers stated |
+| The search index is in memory, built at open from every searchable body, and outside the budget | D-100, D-150 | **done** (D-215): measured, and the heap per searchable post is less than half (1,249 bytes at 1,000,000 posts, 1.2 GiB); open time at 1,000,000 is 132 s against 8 s without searchable fields, and a persisted index is after 1.0 with those numbers |
 | `drop_collection` | API.md | **after 1.0** |
 | Entry accessors `display_date`, `created_by`, `updated_by`, `published_by`, `body`, `alternates` | D-036 | **after 1.0**; the `*_by` fields need storage, which is additive |
 | `Float`, `Time`, and `Blob` values; `indexed`, `translatable`, `copied_from` on fields | API.md | **after 1.0** |

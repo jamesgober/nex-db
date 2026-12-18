@@ -11,7 +11,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use super::{
@@ -152,47 +152,108 @@ impl Hits {
 /// One indexed published body.
 #[derive(Debug)]
 struct Doc {
+    rid: EntityId,
     revision: u32,
     kind: String,
     site: String,
     refs: Vec<EntityId>,
     /// Its weighted length.
     len: f64,
-    /// Its words, each once.
-    words: Vec<Box<str>>,
+    /// Its words, each once, by word number.
+    words: Box<[u32]>,
 }
 
-/// The index of one locale.
+/// The index of one locale. Words and documents are numbered, so a posting
+/// is two 4-byte numbers and a document keeps its words as numbers: a
+/// document of 66 words takes less than half the heap it took with each
+/// posting keyed by entity and each document holding its words as strings
+/// (`dev/PLAN.md` D-215).
 #[derive(Debug, Default)]
 struct Shelf {
-    /// Each word's entities and weighted counts.
-    words: HashMap<Box<str>, HashMap<EntityId, f32>>,
-    docs: HashMap<EntityId, Doc>,
+    /// Each word's number.
+    numbers: HashMap<Arc<str>, u32>,
+    /// By word number: the word, and its documents (by slot) and weighted
+    /// counts. No word is a free number.
+    postings: Vec<Postings>,
+    free_words: Vec<u32>,
+    /// Each entity's document slot.
+    slots: HashMap<EntityId, u32>,
+    /// By slot; `None` is a free slot.
+    docs: Vec<Option<Doc>>,
+    free_docs: Vec<u32>,
     total_len: f64,
 }
 
+/// One word's postings.
+#[derive(Debug, Default)]
+struct Postings {
+    /// The word, shared with the number map; `None` while the number is
+    /// free.
+    word: Option<Arc<str>>,
+    docs: HashMap<u32, f32>,
+}
+
 impl Shelf {
+    fn doc(&self, rid: EntityId) -> Option<&Doc> {
+        let slot = *self.slots.get(&rid)?;
+        self.docs.get(slot as usize)?.as_ref()
+    }
+
     fn remove(&mut self, rid: EntityId) {
-        let Some(doc) = self.docs.remove(&rid) else {
+        let Some(slot) = self.slots.remove(&rid) else {
             return;
         };
+        let Some(doc) = self.docs.get_mut(slot as usize).and_then(Option::take) else {
+            return;
+        };
+        self.free_docs.push(slot);
         self.total_len -= doc.len;
-        for word in &doc.words {
-            if let Some(postings) = self.words.get_mut(word) {
-                let _ = postings.remove(&rid);
-                if postings.is_empty() {
-                    let _ = self.words.remove(word);
+        for &number in doc.words.iter() {
+            let Some(postings) = self.postings.get_mut(number as usize) else {
+                continue;
+            };
+            let _ = postings.docs.remove(&slot);
+            if postings.docs.is_empty() {
+                // Give the map's memory back and the number for reuse.
+                postings.docs = HashMap::new();
+                if let Some(word) = postings.word.take() {
+                    let _ = self.numbers.remove(&word);
                 }
+                self.free_words.push(number);
             }
         }
     }
 
-    fn insert(&mut self, rid: EntityId, doc: Doc, counts: HashMap<Box<str>, f32>) {
-        self.total_len += doc.len;
-        for (word, count) in counts {
-            let _ = self.words.entry(word).or_default().insert(rid, count);
+    /// The number of `word`, given one when it is new.
+    fn number(&mut self, word: Box<str>) -> u32 {
+        if let Some(&number) = self.numbers.get(&*word) {
+            return number;
         }
-        let _ = self.docs.insert(rid, doc);
+        let number = self.free_words.pop().unwrap_or_else(|| {
+            self.postings.push(Postings::default());
+            (self.postings.len() - 1) as u32
+        });
+        let word: Arc<str> = word.into();
+        self.postings[number as usize].word = Some(Arc::clone(&word));
+        let _ = self.numbers.insert(word, number);
+        number
+    }
+
+    fn insert(&mut self, mut doc: Doc, counts: HashMap<Box<str>, f32>) {
+        let slot = self.free_docs.pop().unwrap_or_else(|| {
+            self.docs.push(None);
+            (self.docs.len() - 1) as u32
+        });
+        let mut words = Vec::with_capacity(counts.len());
+        for (word, count) in counts {
+            let number = self.number(word);
+            let _ = self.postings[number as usize].docs.insert(slot, count);
+            words.push(number);
+        }
+        doc.words = words.into_boxed_slice();
+        self.total_len += doc.len;
+        let _ = self.slots.insert(doc.rid, slot);
+        self.docs[slot as usize] = Some(doc);
     }
 }
 
@@ -215,7 +276,7 @@ impl SearchIndex {
     pub(crate) fn size(&self) -> (usize, usize) {
         let shelves = self.shelves.read().unwrap_or_else(PoisonError::into_inner);
         shelves.values().fold((0, 0), |(docs, words), shelf| {
-            (docs + shelf.docs.len(), words + shelf.words.len())
+            (docs + shelf.slots.len(), words + shelf.numbers.len())
         })
     }
 
@@ -235,7 +296,7 @@ impl SearchIndex {
             let shelves = self.shelves.read().unwrap_or_else(PoisonError::into_inner);
             shelves
                 .iter()
-                .filter_map(|(l, s)| s.docs.get(&head.rid).map(|d| (*l, d.revision)))
+                .filter_map(|(l, s)| s.doc(head.rid).map(|d| (*l, d.revision)))
                 .collect()
         };
         let mut next: Vec<Indexed> = Vec::new();
@@ -266,12 +327,13 @@ impl SearchIndex {
                     }
                 }
                 let doc = Doc {
+                    rid: head.rid,
                     revision: p.revision,
                     kind: head.kind.clone(),
                     site: head.site.clone(),
                     refs: p.refs.clone(),
                     len,
-                    words: counts.keys().cloned().collect(),
+                    words: Box::default(),
                 };
                 next.push((variant.locale, doc, counts));
             }
@@ -283,12 +345,9 @@ impl SearchIndex {
             }
         }
         for (locale, doc, counts) in next {
-            shelves
-                .entry(locale)
-                .or_default()
-                .insert(head.rid, doc, counts);
+            shelves.entry(locale).or_default().insert(doc, counts);
         }
-        shelves.retain(|_, s| !s.docs.is_empty());
+        shelves.retain(|_, s| !s.slots.is_empty());
         Ok(())
     }
 
@@ -298,7 +357,7 @@ impl SearchIndex {
         for shelf in shelves.values_mut() {
             shelf.remove(rid);
         }
-        shelves.retain(|_, s| !s.docs.is_empty());
+        shelves.retain(|_, s| !s.slots.is_empty());
     }
 
     /// The entities of `locale` matching `query`, best first.
@@ -328,14 +387,14 @@ impl SearchIndex {
         };
         let mut postings = Vec::with_capacity(wanted.len());
         for word in &wanted {
-            match shelf.words.get(word.as_str()) {
-                Some(p) => postings.push(p),
+            match shelf.numbers.get(word.as_str()) {
+                Some(&number) => postings.push(&shelf.postings[number as usize].docs),
                 None => return Ok(empty),
             }
         }
         // The rarest word first: its entities are the candidates.
         postings.sort_by_key(|p| p.len());
-        let n = shelf.docs.len() as f64;
+        let n = shelf.slots.len() as f64;
         let avg = (shelf.total_len / n).max(f64::MIN_POSITIVE);
         let idf: Vec<f64> = postings
             .iter()
@@ -345,8 +404,8 @@ impl SearchIndex {
             })
             .collect();
         let mut hits: Vec<Hit> = Vec::new();
-        for rid in postings[0].keys() {
-            let Some(doc) = shelf.docs.get(rid) else {
+        for slot in postings[0].keys() {
+            let Some(doc) = shelf.docs.get(*slot as usize).and_then(Option::as_ref) else {
                 continue;
             };
             if query.kind.as_deref().is_some_and(|k| k != doc.kind)
@@ -358,7 +417,7 @@ impl SearchIndex {
             let mut score = 0.0;
             let mut all = true;
             for (p, idf) in postings.iter().zip(&idf) {
-                let Some(tf) = p.get(rid) else {
+                let Some(tf) = p.get(slot) else {
                     all = false;
                     break;
                 };
@@ -367,7 +426,7 @@ impl SearchIndex {
             }
             if all {
                 hits.push(Hit {
-                    rid: *rid,
+                    rid: doc.rid,
                     score: score as f32,
                 });
             }

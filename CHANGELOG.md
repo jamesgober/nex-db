@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- The search index numbers its words and documents: a posting is two 4-byte numbers instead of an entity id and a weight, and a document keeps its words as numbers instead of strings. With posts of 66 words, the index takes 1,583 bytes per post at 100,000 posts and 1,249 at 1,000,000, against 3,420 and 3,225 before, and a two-word query took 1.30 ms instead of 3.11 ms at 100,000. Open time, which rebuilds the index, is unchanged (`dev/PLAN.md` D-215).
+
 ## [0.9.50] - 2026-12-18
 
 Checkpoints run on a thread of their own, so no commit waits for one. A store whose background compaction keeps failing is reported, with a running count.

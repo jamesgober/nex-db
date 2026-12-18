@@ -169,8 +169,9 @@ jobs:
               expected='records missing|NEX-1007' ;;
             checkpoint_not_durable)
               # A commit acknowledged after the checkpoint took it in is
-              # gone after the reopen.
-              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone' ;;
+              # gone after the reopen, whole, or in part when some stores
+              # checkpointed before it applied and others after.
+              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part' ;;
           esac
           if ! grep -q "test result: FAILED" "$RUNNER_TEMP/test.log"; then
             echo "::error::the planted bug ${{ matrix.plant }} was not caught by ${{ matrix.test }}"

@@ -8,7 +8,11 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Upgrading
 
-- Split auth speaks auth messages 2: an application and an auth program from 0.9.47 to 0.9.50 do not work with this version, and the open says so. With `AuthMode::separate_process()` the auth process is the running program, so nothing changes; with `separate_process_program`, restart both from this version together.
+- Split auth speaks auth messages 2 (the memory budget's part in the hello, and audit export): an application and an auth program from 0.9.47 to 0.9.50 do not work with this version, and the open says so. With `AuthMode::separate_process()` the auth process is the running program, so nothing changes; with `separate_process_program`, restart both from this version together.
+
+### Added
+
+- Audit export with split auth: `audit_export` and `audit_public_key` work with the auth engine in its own process. The auth process verifies the chain and signs the export, and the application checks the signature before it returns the export. An export over 16 MiB (about 200,000 events) is refused with `Error::Invalid`; export a long chain in ranges and join them with `continues` (`dev/PLAN.md` D-214).
 
 ### Changed
 

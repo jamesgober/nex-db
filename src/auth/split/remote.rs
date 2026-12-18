@@ -105,6 +105,30 @@ impl RemoteAuth {
         self.collection
     }
 
+    /// The realm's public key for its audit exports, from the auth process.
+    #[cfg(feature = "audit-export")]
+    pub(crate) fn audit_public_key(&self) -> Result<[u8; 32]> {
+        self.call(op::AUDIT_KEY, |_| Ok(()), |r| r.fixed::<32>())
+    }
+
+    /// A signed export of the records with ids in `first..end` (`end`
+    /// `u64::MAX` for every record from `first`), made and signed in the
+    /// auth process and checked here against the realm's public key.
+    #[cfg(feature = "audit-export")]
+    pub(crate) fn audit_export(&self, first: u64, end: u64) -> Result<crate::AuditExport> {
+        let key = self.audit_public_key()?;
+        let bytes = self.call(
+            op::AUDIT_EXPORT,
+            |w| {
+                w.u64(first);
+                w.u64(end);
+                Ok(())
+            },
+            |r| Ok(r.bytes32()?.to_vec()),
+        )?;
+        crate::AuditExport::from_bytes(&bytes, &key)
+    }
+
     /// One round trip: the realm, what `args` writes; the result `read`
     /// decodes.
     fn call<T>(

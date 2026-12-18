@@ -729,7 +729,11 @@ A valid export proves that the chain verified when it was made and that
 these are its records with consecutive ids over the range, unchanged and
 none left out. Events carry ids, kinds, and times only. Each export carries
 the chain's link before and after its range, so exports of consecutive
-ranges join (`continues`). Not with split auth.
+ranges join (`continues`). With split auth (since 0.9.51) the auth process
+verifies the chain and signs the export, which crosses to the application in
+one message, and the application checks the signature before returning it;
+an export over 16 MiB (about 200,000 events) is refused there, so export a
+long chain in ranges and join them with `continues`.
 
 ### Sealed mode (0.9.13)
 
@@ -1174,7 +1178,7 @@ process is the running program itself, so the two always match.
 | protocol | nex-db | messages |
 |---|---|---|
 | 1 | 0.9.47 | the messages as of 0.9.47, unchanged from 0.9.46 |
-| 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget |
+| 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget; audit export and its public key (two new messages) |
 
 ## The content engine
 

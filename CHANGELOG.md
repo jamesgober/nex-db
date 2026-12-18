@@ -6,6 +6,14 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Upgrading
+
+- Split auth speaks auth messages 2: an application and an auth program from 0.9.47 to 0.9.50 do not work with this version, and the open says so. With `AuthMode::separate_process()` the auth process is the running program, so nothing changes; with `separate_process_program`, restart both from this version together.
+
+### Changed
+
+- The split auth process takes a quarter of `memory_budget`: its realms share one block cache of half that part, and their write buffers divide a quarter of it. It kept lsm-db's defaults before (an 8 MiB block cache and a 4 MiB write buffer per realm), outside the budget, so sixteen realms took 192 MiB whatever the budget. The application process divides the other three quarters, so its block cache is 24 MiB instead of 32 MiB at the default 64 MiB; the auth process's sizes for one realm at the default are the same as before. `Memory::budget_bytes` reports the whole budget (`dev/PLAN.md` D-212).
+
 ## [0.9.50] - 2026-12-18
 
 Checkpoints run on a thread of their own, so no commit waits for one. A store whose background compaction keeps failing is reported, with a running count.

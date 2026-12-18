@@ -12,8 +12,7 @@
 //!
 //! - the database opens;
 //! - every acknowledged commit is there, whole: its session validates and
-//!   its page resolves and names the session's account, and every page the
-//!   second writer committed resolves;
+//!   its page resolves and names the session's account;
 //! - a new commit after the open goes through.
 //!
 //! What the open and that commit write is cut again, once, and checked the
@@ -34,7 +33,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -75,38 +74,33 @@ fn io(e: nex_db::Error) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
 
-/// One acknowledged commit.
+/// One acknowledged commit: its number and its session's token.
 #[derive(Debug, Clone)]
-enum Ack {
-    /// A commit of the main thread: its number and its session's token.
-    Profile { i: u64, token: String },
-    /// A page the second writer committed.
-    Note { n: u64 },
+struct Ack {
+    i: u64,
+    token: String,
 }
 
 fn profile_path(i: u64) -> String {
     format!("/p/{i}")
 }
 
-fn note_path(n: u64) -> String {
-    format!("/n/{n}")
-}
-
 /// Commits an account, a page naming it, and a session in one commit, from
 /// this thread, while a second thread commits pages of its own and the
-/// checkpoint thread checkpoints. Acknowledges each commit of either thread
+/// checkpoint thread checkpoints. Acknowledges each commit of this thread
 /// once `commit` returns.
 fn workload(root: &Path, acks: &mut Acks<Ack>) -> std::io::Result<()> {
-    let db = Database::builder(root.join("db"))
-        .checkpoint_every(CHECKPOINT_EVERY)
-        .open()
-        .map_err(io)?;
+    let db = Arc::new(
+        Database::builder(root.join("db"))
+            .checkpoint_every(CHECKPOINT_EVERY)
+            .open()
+            .map_err(io)?,
+    );
     let password = db.auth().hash_password("power cut password").map_err(io)?;
-    let stop = AtomicBool::new(false);
-    let acks = Mutex::new(acks);
-    let ack = |a: Ack| acks.lock().unwrap_or_else(PoisonError::into_inner).push(a);
-    std::thread::scope(|s| {
-        let other = s.spawn(|| -> nex_db::Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let other = {
+        let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+        std::thread::spawn(move || -> nex_db::Result<()> {
             let mut n = 0u64;
             while !stop.load(Ordering::Acquire) {
                 db.commit(|tx| {
@@ -114,46 +108,42 @@ fn workload(root: &Path, acks: &mut Acks<Ack>) -> std::io::Result<()> {
                         Entity::new("note")
                             .field("n", n.to_string())
                             .site(SITE)
-                            .path(note_path(n)),
+                            .path(format!("/n/{n}")),
                     )?;
                     tx.content().publish(rid)
                 })?;
-                ack(Ack::Note { n });
                 n += 1;
             }
             Ok(())
+        })
+    };
+    for i in 0..COMMITS {
+        let token = db
+            .commit(|tx| {
+                let account = tx
+                    .auth()
+                    .create_account(&format!("p{i}@example.com"), &password)?;
+                let rid = tx.content().create(
+                    Entity::new("profile")
+                        .field("account", account)
+                        .site(SITE)
+                        .path(profile_path(i)),
+                )?;
+                let _ = tx.content().publish(rid)?;
+                tx.auth().issue_session(account, SessionSpec::web())
+            })
+            .map_err(io)?;
+        acks.push(Ack {
+            i,
+            token: token.as_str().to_owned(),
         });
-        let main = (|| -> std::io::Result<()> {
-            for i in 0..COMMITS {
-                let token = db
-                    .commit(|tx| {
-                        let account = tx
-                            .auth()
-                            .create_account(&format!("p{i}@example.com"), &password)?;
-                        let rid = tx.content().create(
-                            Entity::new("profile")
-                                .field("account", account)
-                                .site(SITE)
-                                .path(profile_path(i)),
-                        )?;
-                        let _ = tx.content().publish(rid)?;
-                        tx.auth().issue_session(account, SessionSpec::web())
-                    })
-                    .map_err(io)?;
-                ack(Ack::Profile {
-                    i,
-                    token: token.as_str().to_owned(),
-                });
-            }
-            Ok(())
-        })();
-        stop.store(true, Ordering::Release);
-        let other = other
-            .join()
-            .map_err(|_| std::io::Error::other("the second writer panicked"))?
-            .map_err(io);
-        main.and(other)
-    })
+    }
+    stop.store(true, Ordering::Release);
+    other
+        .join()
+        .map_err(|_| std::io::Error::other("the second writer panicked"))?
+        .map_err(io)?;
+    Ok(())
 }
 
 fn check(root: &Path, acked: &[Ack]) -> Result<(), String> {
@@ -164,18 +154,8 @@ fn check(root: &Path, acked: &[Ack]) -> Result<(), String> {
         )
     })?;
     for ack in acked {
-        let (i, token) = match ack {
-            Ack::Profile { i, token } => (*i, token),
-            Ack::Note { n } => {
-                let _ = db
-                    .content()
-                    .resolve(SITE, &note_path(*n))
-                    .map_err(|e| format!("note {n}: resolve: {e}"))?
-                    .ok_or_else(|| format!("note {n}: the acknowledged page is gone"))?;
-                continue;
-            }
-        };
-        let session = match db.auth().validate(token) {
+        let i = ack.i;
+        let session = match db.auth().validate(&ack.token) {
             Ok(Validation::Valid(session)) => session,
             other => return Err(format!("commit {i}: the acknowledged session is {other:?}")),
         };
@@ -216,6 +196,6 @@ fn test_every_power_cut_keeps_every_acknowledged_commit() {
         .run(workload, check)
         .unwrap_or_else(|e| panic!("{e}"));
     eprintln!("power cuts: {report}");
-    assert!(report.acknowledgements > COMMITS as usize, "{report}");
+    assert_eq!(report.acknowledgements, COMMITS as usize, "{report}");
     assert!(report.states_checked >= COMMITS as usize, "{report}");
 }

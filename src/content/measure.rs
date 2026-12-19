@@ -103,24 +103,49 @@ fn measure_memory_of_a_reopened_database() {
     let none = live() - start;
     drop(db);
     let start = live();
+    let began = std::time::Instant::now();
     let db = crate::Database::open(&full).unwrap();
+    println!("open of {n} pages: {:.2?}", began.elapsed());
     report("reopened database", live() - start - none, n);
     // Every path resolved once: the route cache full, the store's block
-    // cache warm. Bounded, whatever `n` is.
+    // cache warm. Bounded, whatever `n` is. Each route is read from the
+    // store the first time, so this is a resolve with a cold route cache
+    // (the files in the operating system's cache, as just written).
+    let stride = (n / 10_000).max(1);
+    let mut sample = Vec::new();
+    let began = std::time::Instant::now();
     for i in 0..n {
         let path = format!("/page/{i}");
-        assert!(
-            db.content()
-                .resolve(crate::DEFAULT_SITE, &path)
-                .unwrap()
-                .is_some()
-        );
+        let found = db.content().resolve(crate::DEFAULT_SITE, &path).unwrap();
+        if i % stride == 0 {
+            sample.push(found.unwrap().entity());
+        } else {
+            assert!(found.is_some());
+        }
     }
+    println!(
+        "resolve, every path once after the open: {:.2?} each",
+        began.elapsed() / n as u32
+    );
     let held = live() - start - none;
     report("after resolving every path", held, n);
     println!(
         "memory after resolving every path: {} KiB in all",
         held / 1024
+    );
+    drop(db);
+    // Entities read once each after another open, spread over the store:
+    // the entry and block caches cold, the files in the operating
+    // system's cache.
+    let db = crate::Database::open(&full).unwrap();
+    let began = std::time::Instant::now();
+    for &id in &sample {
+        assert!(db.content().get(id).unwrap().is_some());
+    }
+    println!(
+        "get, {} entities spread over the store, first read after the open: {:.2?} each",
+        sample.len(),
+        began.elapsed() / sample.len() as u32
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&base);

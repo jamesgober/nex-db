@@ -6,8 +6,13 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.51] - 2026-12-19
+
+The split auth process takes its part of the memory budget and serves audit export. The search index takes less than half the memory it did.
+
 ### Upgrading
 
+- Nothing changes on disk. Replicas and their primary can be upgraded in either order.
 - Split auth speaks auth messages 2 (the memory budget's part in the hello, and audit export): an application and an auth program from 0.9.47 to 0.9.50 do not work with this version, and the open says so. With `AuthMode::separate_process()` the auth process is the running program, so nothing changes; with `separate_process_program`, restart both from this version together.
 
 ### Added
@@ -22,9 +27,6 @@ All notable changes to `nex-db` are documented in this file. The format is based
 ### Tests
 
 - The kill test's child commits on four writer threads (`NEX_KILL_WRITERS`, default 4), so a kill can land while several commits are numbered but not yet applied and a checkpoint starts. Against the planted bug where a checkpoint takes in such a commit, it caught the bug in 15 of 15 CI runs of 1,000 iterations, each within its first 130, and that CI leg now fails the workflow when it misses (`dev/PLAN.md` D-211).
-
-### Tests
-
 - Benchmarks `table/mixed_8_threads` and `table/std_hashmap_rwlock_mixed_8_threads`: the session table and the standard map behind a lock, with readers and writers at once (`dev/PLAN.md` D-216).
 
 ## [0.9.50] - 2026-12-18
@@ -1271,7 +1273,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.50...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.51...HEAD
+[0.9.51]: https://github.com/jamesgober/nex-db/compare/v0.9.50...v0.9.51
 [0.9.50]: https://github.com/jamesgober/nex-db/compare/v0.9.49...v0.9.50
 [0.9.49]: https://github.com/jamesgober/nex-db/compare/v0.9.48...v0.9.49
 [0.9.48]: https://github.com/jamesgober/nex-db/compare/v0.9.47...v0.9.48

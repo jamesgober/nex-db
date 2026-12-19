@@ -128,6 +128,83 @@ fn get_hit(c: &mut Criterion) {
             });
         });
         group.finish();
+        // Readers and writers at once, as sessions are validated while
+        // others are issued and revoked: each writer inserts a new key and
+        // removes it again, 1,000 times per iteration, so the size stays
+        // `n`; each reader reads 10,000 existing keys. Throughput counts
+        // reads and writes. The table's writers lock one shard and its
+        // readers never wait; the map's writers take the whole lock.
+        const WRITES: usize = 1_000;
+        for writers in [1usize, 4] {
+            let readers = THREADS - writers;
+            let elements = (readers * READS + writers * WRITES * 2) as u64;
+            let name = format!("{n}/{readers}r{writers}w");
+            let mut group = c.benchmark_group("table/mixed_8_threads");
+            let _ = group.throughput(criterion::Throughput::Elements(elements));
+            let mut round = 0u64;
+            let _ = group.bench_function(&name, |b| {
+                b.iter(|| {
+                    round += 1;
+                    std::thread::scope(|s| {
+                        for t in 0..readers {
+                            let (table, keys) = (&table, &keys);
+                            s.spawn(move || {
+                                let mut j = t * 104_729;
+                                for _ in 0..READS {
+                                    j = (j + 7_919) % keys.len();
+                                    black_box(table.get(&keys[j]));
+                                }
+                            });
+                        }
+                        for w in 0..writers {
+                            let table = &table;
+                            s.spawn(move || {
+                                let base = n + (round * 16 + w as u64) * WRITES as u64;
+                                for j in 0..WRITES as u64 {
+                                    let at =
+                                        table.insert(&key(base + j), &[j; 14], None, j).unwrap();
+                                    assert!(table.remove(at));
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+            group.finish();
+            let mut group = c.benchmark_group("table/std_hashmap_rwlock_mixed_8_threads");
+            let _ = group.throughput(criterion::Throughput::Elements(elements));
+            let mut round = 0u64;
+            let _ = group.bench_function(&name, |b| {
+                b.iter(|| {
+                    round += 1;
+                    std::thread::scope(|s| {
+                        for t in 0..readers {
+                            let (map, keys) = (&map, &keys);
+                            s.spawn(move || {
+                                let mut j = t * 104_729;
+                                for _ in 0..READS {
+                                    j = (j + 7_919) % keys.len();
+                                    let map = map.read().unwrap();
+                                    black_box(map.get(&keys[j]).copied());
+                                }
+                            });
+                        }
+                        for w in 0..writers {
+                            let map = &map;
+                            s.spawn(move || {
+                                let base = n + (round * 16 + w as u64) * WRITES as u64;
+                                for j in 0..WRITES as u64 {
+                                    let k = key(base + j);
+                                    let _ = map.write().unwrap().insert(k, [j; 14]);
+                                    assert!(map.write().unwrap().remove(&k).is_some());
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+            group.finish();
+        }
     }
 }
 

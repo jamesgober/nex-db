@@ -19,7 +19,7 @@ Status words: **fix** (done in a 0.10.x change), **done** (closed, with the vers
 | The split auth process keeps lsm-db's default caches, outside `memory_budget` | D-152 | **done** (D-212): the auth process takes a quarter of the budget, carried in the hello (auth messages 2) |
 | Audit export is refused with split auth | D-127 | **done** (D-214): the auth process makes and signs it, one message of at most 16 MiB (about 200,000 events), and the application checks the signature |
 | Incremental session checkpoints were moved to 0.6 and never scheduled again; each checkpoint writes the whole sealed table | D-065 | **done** for latency (D-211): a checkpoint (0.8 s at 1,000,000 sessions) now runs on its own thread, not on the commit that crosses the mark; incremental checkpoints themselves **after 1.0** (a format change for disk bandwidth and replay only) |
-| The search index is in memory, built at open from every searchable body, and outside the budget | D-100, D-150 | measured (heap per searchable entity, open time at 1,000,000), then **fix** or after 1.0 with the numbers stated |
+| The search index is in memory, built at open from every searchable body, and outside the budget | D-100, D-150 | **done** (D-215): measured, and the heap per searchable post is less than half (1,249 bytes at 1,000,000 posts, 1.2 GiB); open time at 1,000,000 is 132 s against 8 s without searchable fields, and a persisted index is after 1.0 with those numbers |
 | `drop_collection` | API.md | **after 1.0** |
 | Entry accessors `display_date`, `created_by`, `updated_by`, `published_by`, `body`, `alternates` | D-036 | **after 1.0**; the `*_by` fields need storage, which is additive |
 | `Float`, `Time`, and `Blob` values; `indexed`, `translatable`, `copied_from` on fields | API.md | **after 1.0** |
@@ -64,10 +64,10 @@ Each is documented where it applies and stays as it is; the readiness note lists
 | Item | Source | Status |
 |---|---|---|
 | Spread reads with a budget smaller than the block indexes | D-153 | the tuning pass; the change it needs is in lsm-db (**held** for that part) |
-| A hot listing-page cache was to be revisited with the memory budget | D-146 | **fix**: the decision recorded with today's listing figures |
+| A hot listing-page cache was to be revisited with the memory budget | D-146 | **done** (D-217): not added; a warm page of 10 takes 7.6 us at 100,000 posts and 25 us at 1,000,000, nearly all the row scan, and a cache that stays right must follow every head change of the type and commit visibility; after 1.0 if a profile shows it |
 | A regression over 5% blocks a change, but no CI step checks it | NFR-7 | **why not** for CI (shared runners vary more than 5%); the rule stays a local A/B run, stated in `DIRECTIVES.md` |
 | Benchmarks for prefix routes, cold entity reads, recovery at 10,000,000 entities, and memory per route are missing | D-119 | **fix**: added in the tuning pass |
-| The session table loses to a standard map under a lock in a read-only benchmark | D-119 | **fix**: a mixed read and write benchmark added, and the result recorded either way |
+| The session table loses to a standard map under a lock in a read-only benchmark | D-119 | **done** (D-216): with writers on eight threads the table does 2.0 to 4.4 times the map's operations; one thread reading alone is still faster through the map (257 to 308 ns against 414 to 502 ns) |
 
 ## 5. Documents out of date
 

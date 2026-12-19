@@ -330,3 +330,190 @@ fn measure_memory_stays_within_the_budget() {
     drop(db);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// One word of a vocabulary of 20,000, drawn so a few words are common and
+/// most are rare, as in prose (rank about `20,000^u` for a uniform `u`).
+fn word(state: &mut u64) -> String {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    let u = (*state >> 11) as f64 / (1u64 << 53) as f64;
+    let rank = 20_000f64.powf(u) as u64;
+    // Letters only, so the stemmer and the tokenizer see words.
+    let mut out = String::new();
+    let mut n = rank + 26;
+    while n > 0 {
+        out.push(char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+    }
+    out
+}
+
+/// The search index of a reopened database: `MEASURE_N` published posts,
+/// each with a searchable title of 6 words and a body of 60, from a
+/// vocabulary of 20,000 words. Reports the heap held per post with the
+/// index rebuilt at open (less the same database without searchable
+/// fields), the open time of each, and a query's time.
+#[test]
+fn measure_the_search_index() {
+    let n = n();
+    let base = std::env::temp_dir().join(format!("nex-db-measure-search-{}", std::process::id()));
+    let (searchable, plain) = (base.join("searchable"), base.join("plain"));
+    for (dir, search) in [(&searchable, true), (&plain, false)] {
+        let db = crate::Database::open(dir).unwrap();
+        let post = Type::new("post")
+            .field("title", crate::FieldType::Text)
+            .field("body", crate::FieldType::Text);
+        let post = if search {
+            Type::new("post")
+                .field("title", crate::FieldType::Text)
+                .searchable(3)
+                .field("body", crate::FieldType::Text)
+                .searchable(1)
+        } else {
+            post
+        };
+        db.content().define(post).unwrap();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut done = 0;
+        while done < n {
+            let batch = (n - done).min(1_000);
+            db.commit(|tx| {
+                for _ in done..done + batch {
+                    let title: Vec<String> = (0..6).map(|_| word(&mut state)).collect();
+                    let body: Vec<String> = (0..60).map(|_| word(&mut state)).collect();
+                    let rid = tx.content().create(
+                        Entity::new("post")
+                            .field("title", title.join(" "))
+                            .field("body", body.join(" ")),
+                    )?;
+                    let _ = tx.content().publish(rid)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    }
+    let open = |dir: &std::path::Path| {
+        let start = live();
+        let began = std::time::Instant::now();
+        let db = crate::Database::open(dir).unwrap();
+        (db, live() - start, began.elapsed())
+    };
+    let (db, plain_bytes, plain_time) = open(&plain);
+    drop(db);
+    let (db, search_bytes, search_time) = open(&searchable);
+    report("search index", search_bytes - plain_bytes, n);
+    let memory = db.memory();
+    println!(
+        "memory search index: {} KiB in all, {} documents, {} words",
+        (search_bytes - plain_bytes) / 1024,
+        memory.search_documents(),
+        memory.search_words()
+    );
+    println!("open with the search index: {search_time:.2?}, without: {plain_time:.2?}");
+    let mut state = 7u64;
+    let queries: Vec<String> = (0..200)
+        .map(|_| format!("{} {}", word(&mut state), word(&mut state)))
+        .collect();
+    let began = std::time::Instant::now();
+    for q in &queries {
+        let _ = db
+            .content()
+            .search(Locale::EN, &crate::Search::new(q.as_str()).limit(10))
+            .unwrap();
+    }
+    println!(
+        "search, two words, 10 hits: {:.2?} each",
+        began.elapsed() / queries.len() as u32
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Listing pages at `MEASURE_N` published posts with the default budget:
+/// what a page costs, cold and warm, and what a cache of pages would
+/// cost on a hit (cloning the page), for the listing-page cache decision
+/// (`dev/PLAN.md` D-217). Times include this module's counting allocator.
+#[test]
+fn measure_listing_pages() {
+    use std::time::Instant;
+
+    let n = n();
+    let dir = std::env::temp_dir().join(format!("nex-db-measure-list-{}", std::process::id()));
+    {
+        let db = crate::Database::open(&dir).unwrap();
+        let body = "word ".repeat(60);
+        let mut done = 0;
+        while done < n {
+            let batch = (n - done).min(1_000);
+            db.commit(|tx| {
+                for i in done..done + batch {
+                    let rid = tx.content().create(
+                        Entity::new("post")
+                            .field("title", format!("post {i}"))
+                            .field("body", body.as_str()),
+                    )?;
+                    let _ = tx.content().publish(rid)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    }
+    let db = crate::Database::open(&dir).unwrap();
+    let ten = crate::Listing::latest("post").limit(10);
+    let hundred = crate::Listing::latest("post").limit(100);
+    let began = Instant::now();
+    let page = db.content().list(&ten).unwrap();
+    println!("listing: first page of 10, cold: {:.2?}", began.elapsed());
+    assert_eq!(page.items().len(), 10);
+    let time = |label: &str, reps: u32, f: &mut dyn FnMut()| {
+        f();
+        let began = Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        println!("listing: {label}: {:.2?} each", began.elapsed() / reps);
+    };
+    time("first page of 10, warm", 2_000, &mut || {
+        let _ = db.content().list(&ten).unwrap();
+    });
+    time("first page of 100, warm", 200, &mut || {
+        let _ = db.content().list(&hundred).unwrap();
+    });
+    // Pages 1 to 100 of 10 in turn, as a reader paging back.
+    let mut cursors = Vec::new();
+    let mut page = db.content().list(&ten).unwrap();
+    while cursors.len() < 100 {
+        let Some(next) = page.next().cloned() else {
+            break;
+        };
+        page = db.content().next_page(&next).unwrap();
+        cursors.push(next);
+    }
+    time("pages 2 to 101 of 10, each", 20, &mut || {
+        for c in &cursors {
+            let _ = db.content().next_page(c).unwrap();
+        }
+    });
+    println!("listing: (the line above is per 100 pages)");
+    let first = db.content().list(&ten).unwrap();
+    let ids: Vec<crate::EntityId> = first.items().iter().map(Entry::id).collect();
+    time(
+        "the first page's 10 entries by get, warm",
+        2_000,
+        &mut || {
+            for &id in &ids {
+                let _ = db.content().get(id).unwrap();
+            }
+        },
+    );
+    time("a cache hit: cloning a page of 10", 20_000, &mut || {
+        std::hint::black_box(first.clone());
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

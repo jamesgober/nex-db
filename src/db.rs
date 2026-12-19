@@ -3268,7 +3268,10 @@ mod tests {
             finished.load(Ordering::Acquire),
             "the close returned before the checkpoint in flight ended"
         );
-        assert!(closing.elapsed() < HELD + Duration::from_secs(5));
+        // Nothing in the close has a timeout, so this bounds a hang only:
+        // the closing checkpoint flushes every store, and a busy CI runner
+        // has taken over five seconds for that.
+        assert!(closing.elapsed() < HELD + Duration::from_secs(60));
         let db = Database::open(&dir).unwrap();
         for n in 0..written {
             assert!(

@@ -17,6 +17,15 @@ All notable changes to `nex-db` are documented in this file. The format is based
 ### Changed
 
 - The split auth process takes a quarter of `memory_budget`: its realms share one block cache of half that part, and their write buffers divide a quarter of it. It kept lsm-db's defaults before (an 8 MiB block cache and a 4 MiB write buffer per realm), outside the budget, so sixteen realms took 192 MiB whatever the budget. The application process divides the other three quarters, so its block cache is 24 MiB instead of 32 MiB at the default 64 MiB; the auth process's sizes for one realm at the default are the same as before. `Memory::budget_bytes` reports the whole budget (`dev/PLAN.md` D-212).
+- The search index numbers its words and documents: a posting is two 4-byte numbers instead of an entity id and a weight, and a document keeps its words as numbers instead of strings. With posts of 66 words, the index takes 1,583 bytes per post at 100,000 posts and 1,249 at 1,000,000, against 3,420 and 3,225 before, and a two-word query took 1.30 ms instead of 3.11 ms at 100,000. Open time, which rebuilds the index, is unchanged (`dev/PLAN.md` D-215).
+
+### Tests
+
+- The kill test's child commits on four writer threads (`NEX_KILL_WRITERS`, default 4), so a kill can land while several commits are numbered but not yet applied and a checkpoint starts. Against the planted bug where a checkpoint takes in such a commit, it caught the bug in 15 of 15 CI runs of 1,000 iterations, each within its first 130, and that CI leg now fails the workflow when it misses (`dev/PLAN.md` D-211).
+
+### Tests
+
+- Benchmarks `table/mixed_8_threads` and `table/std_hashmap_rwlock_mixed_8_threads`: the session table and the standard map behind a lock, with readers and writers at once (`dev/PLAN.md` D-216).
 
 ## [0.9.50] - 2026-12-18
 

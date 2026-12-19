@@ -23,6 +23,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 - The kill test's child commits on four writer threads (`NEX_KILL_WRITERS`, default 4), so a kill can land while several commits are numbered but not yet applied and a checkpoint starts. Against the planted bug where a checkpoint takes in such a commit, it caught the bug in 15 of 15 CI runs of 1,000 iterations, each within its first 130, and that CI leg now fails the workflow when it misses (`dev/PLAN.md` D-211).
 
+### Tests
+
+- Benchmarks `table/mixed_8_threads` and `table/std_hashmap_rwlock_mixed_8_threads`: the session table and the standard map behind a lock, with readers and writers at once (`dev/PLAN.md` D-216).
+
 ## [0.9.50] - 2026-12-18
 
 Checkpoints run on a thread of their own, so no commit waits for one. A store whose background compaction keeps failing is reported, with a running count.

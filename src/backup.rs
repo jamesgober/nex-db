@@ -10,9 +10,12 @@
 //! └─ log/             archived log records, from the base's commit on
 //! ```
 //!
-//! The first backup into an empty directory writes the base while writes
-//! wait (reads go on); every later backup into the same directory appends
-//! the log records committed since, and copies the data key files again.
+//! The first backup into an empty directory copies the files checkpoints
+//! write, then dumps every store as it was at one commit (the base) while
+//! writes go on, then copies the log from its start: writes wait only for
+//! a moment at the base and while the last records are added (D-219).
+//! Every later backup into the same directory appends the log records
+//! committed since, and copies the data key files again.
 //! A restore rebuilds the stores from their dumps and writes the archived
 //! records up to the chosen point as the new database's log; opening it
 //! replays them. Revocations committed after the point (ended sessions,
@@ -24,7 +27,8 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -32,17 +36,44 @@ use crate::{
         codec::{Reader, Writer},
         fs as nfs,
         log::CommitLog,
-        pipeline::Core,
+        pipeline::{Core, Frozen},
         record::{self, Class, Seq},
     },
-    engine::{BackupSink, Registry},
+    engine::{BackupSink, Engine, Kept, Registry},
     error::{Error, Result},
     feed::Position,
 };
 
 const MANIFEST: &str = "BACKUP";
 const MAGIC: &[u8; 8] = b"NXDBBKUP";
+/// The manifest of a backup whose archive starts at its base.
 const FORMAT: u16 = 1;
+/// The manifest of a backup whose archive starts before its base (0.9.52):
+/// it adds where the archive starts.
+const FORMAT_FROM: u16 = 2;
+/// The memory a first backup may keep, over every store, for the values
+/// keys held at its base while writes change them; past it the stores are
+/// copied again with writes held.
+const DUMP_KEPT_BYTES: usize = 64 * 1024 * 1024;
+/// Backups started in this process, for the tokens their dumps carry.
+static TOKENS: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the dump's memory cap for backups on this thread.
+    static TEST_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests only: first backups on this thread hold writes for all of it.
+    pub(crate) static TEST_FROZEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The memory a first backup's dump may keep.
+fn dump_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = TEST_CAP.with(std::cell::Cell::get) {
+        return cap;
+    }
+    DUMP_KEPT_BYTES
+}
 const BASE: &str = "base";
 const ARCHIVE: &str = "log";
 /// Records of commits after a restore point that take access away, applied
@@ -63,6 +94,7 @@ pub struct BackupInfo {
     base: Position,
     incremental: bool,
     holds_key: bool,
+    held: Duration,
 }
 
 impl BackupInfo {
@@ -92,6 +124,14 @@ impl BackupInfo {
     pub const fn holds_key(&self) -> bool {
         self.holds_key
     }
+
+    /// How long commits waited for the backup (0.9.52): while it fixed its
+    /// base and while it added the last log records, or, for a backup that
+    /// copied a store with writes held, while it did that.
+    #[must_use]
+    pub const fn held(&self) -> Duration {
+        self.held
+    }
 }
 
 /// How far [`restore`] replays.
@@ -110,6 +150,9 @@ pub enum RestorePoint {
 /// The manifest.
 struct Manifest {
     base: Seq,
+    /// The archive's first record: the base, or before it when the stores
+    /// were copied while writes went on.
+    from: Seq,
     holds_key: bool,
     items: Vec<(u8, String)>,
 }
@@ -119,8 +162,14 @@ impl Manifest {
         let mut out = Vec::new();
         let mut w = Writer::new(&mut out);
         w.bytes(MAGIC);
-        w.u16(FORMAT);
-        w.u64(self.base);
+        if self.from == self.base {
+            w.u16(FORMAT);
+            w.u64(self.base);
+        } else {
+            w.u16(FORMAT_FROM);
+            w.u64(self.base);
+            w.u64(self.from);
+        }
         w.u8(u8::from(self.holds_key));
         w.u16(
             u16::try_from(self.items.len())
@@ -136,10 +185,22 @@ impl Manifest {
     fn decode(bytes: &[u8]) -> Result<Manifest> {
         let corrupt = || Error::corrupt("the backup manifest", 0);
         let mut r = Reader::new(bytes, "the backup manifest", 0);
-        if r.fixed::<8>()? != *MAGIC || r.u16()? != FORMAT {
+        if r.fixed::<8>()? != *MAGIC {
+            return Err(corrupt());
+        }
+        let format = r.u16()?;
+        if format != FORMAT && format != FORMAT_FROM {
             return Err(corrupt());
         }
         let base = r.u64()?;
+        let from = if format == FORMAT_FROM {
+            r.u64()?
+        } else {
+            base
+        };
+        if from > base {
+            return Err(corrupt());
+        }
         let holds_key = r.u8()? == 1;
         let mut items = Vec::new();
         for _ in 0..r.u16()? {
@@ -163,6 +224,7 @@ impl Manifest {
         r.finish()?;
         Ok(Manifest {
             base,
+            from,
             holds_key,
             items,
         })
@@ -280,7 +342,9 @@ impl BackupSink for Sink<'_> {
         }
         let rel = relative(self.root, path)?;
         copy_synced(path, &under(&self.base, &rel))?;
-        self.items.push((ITEM_FILE, rel));
+        if !self.items.iter().any(|(_, r)| *r == rel) {
+            self.items.push((ITEM_FILE, rel));
+        }
         Ok(())
     }
 
@@ -353,147 +417,395 @@ pub(crate) fn backup(
         ));
     }
     let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
+    let Some(manifest) = existing else {
+        return first_backup(core, engines, root, to, &key_check);
+    };
     // A later backup does most of its work before writes wait: it opens
     // the archive (the open reads and checks every record, flushes what it
     // cannot vouch for, and leaves the names of its directories to the
     // first sync), reads its last record, and copies the commits durable by
     // then. Nothing else writes to the archive while the lock is held.
-    let later = match existing {
-        Some(manifest) => {
-            let archive = CommitLog::open(&to.join(ARCHIVE))?;
-            let (seq, bytes) =
-                last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
-            let mut tail = Tail {
-                seq,
-                bytes,
-                at: None,
-            };
-            let durable = core.visible();
-            // Read after `durable`: a re-key writes the new key check
-            // before anything commits under the new keys, so while it still
-            // matches, every commit up to `durable` is under this backup's.
-            same_keys(to, &key_check)?;
-            copy_durable(core, &archive, &mut tail, durable)?;
-            archive.sync()?;
-            Some((manifest, archive, tail))
-        }
-        None => None,
+    let archive = CommitLog::open(&to.join(ARCHIVE))?;
+    let (seq, bytes) = last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
+    let mut tail = Tail {
+        seq,
+        bytes,
+        at: None,
     };
+    let durable = core.visible();
+    // Read after `durable`: a re-key writes the new key check before
+    // anything commits under the new keys, so while it still matches,
+    // every commit up to `durable` is under this backup's.
+    same_keys(to, &key_check)?;
+    // A log that no longer holds the archive's last record fails here,
+    // before writes wait.
+    copy_durable(core, &archive, &mut tail, durable)?;
+    // Catch up: each pass reads only the records since the last, so writes
+    // wait below only for the few committed during the last pass.
+    for _ in 0..2 {
+        let durable = core.visible();
+        same_keys(to, &key_check)?;
+        copy_durable(core, &archive, &mut tail, durable)?;
+    }
+    archive.sync()?;
     // A crash here leaves a backup that restores up to the commits copied.
     crash_point!();
+    let held = Instant::now();
     let frozen = core.freeze()?;
     let last = frozen.last();
-    match later {
-        None => {
-            frozen.checkpoint(engines)?;
-            let mut sink = Sink {
-                root,
-                base: to.join(BASE),
-                items: Vec::new(),
-                keys_only: false,
-            };
-            sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
-            sink.file(&key_check)?;
-            sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
-            let key = root.join("auth").join(crate::core::keys::KEY_FILE);
-            let holds_key = key.exists();
-            if engines.copies_root_key() {
-                sink.file(&key)?;
-            }
-            let mut failed = None;
-            engines.each(&mut |engine| {
-                if failed.is_none() {
-                    failed = engine.backup(&mut sink).err();
-                }
-            });
-            if let Some(err) = failed {
-                return Err(err);
-            }
-            // The archive starts at the base's own record: a log always
-            // holds the record at the lowest mark of the stores.
-            let archive = CommitLog::open(&to.join(ARCHIVE))?;
-            frozen.records(|at, bytes| {
-                if seq_of(bytes, at)? == last {
-                    archive.append(bytes)?;
-                }
-                Ok(())
-            })?;
-            archive.sync()?;
-            let manifest = Manifest {
-                base: last,
-                holds_key,
-                items: sink.items,
-            };
-            // The manifest holds nothing the log changes, and the lock keeps
-            // other backups out: writes go on while it is written.
-            drop(frozen);
-            nfs::write_atomic(&to.join(MANIFEST), &manifest.encode()?)?;
-            Ok(BackupInfo {
-                position: Position(last),
-                base: Position(last),
-                incremental: false,
-                holds_key,
-            })
+    same_keys(to, &key_check)?;
+    // The live log must still hold the archive's last record, the same
+    // bytes, so nothing between them is missing. Only the commits made
+    // since it was copied are left to append.
+    append_tail(&frozen, &archive, &tail)?;
+    archive.sync()?;
+    let mut sink = Sink {
+        root,
+        base: to.join(BASE),
+        items: manifest.items,
+        keys_only: true,
+    };
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        if failed.is_none() {
+            failed = engine.backup(&mut sink).err();
         }
-        Some((manifest, archive, tail)) => {
-            same_keys(to, &key_check)?;
-            // The live log must still hold the archive's last record, the
-            // same bytes, so nothing between them is missing. Only the
-            // commits made since it was copied are left to append.
-            let mut found = false;
-            let mut scan = |at, record: &[u8]| {
-                let seq = seq_of(record, at)?;
-                if seq == tail.seq {
-                    if record != tail.bytes.as_slice() {
-                        return Err(another_database());
-                    }
-                    found = true;
-                } else if seq > tail.seq && found {
-                    archive.append(record)?;
-                }
-                Ok(())
-            };
-            match tail.at {
-                Some(at) => frozen.records_from(at, &mut scan)?,
-                None => frozen.records(&mut scan)?,
-            }
-            if !found {
-                return Err(Error::invalid(
-                    "backup directory",
-                    "the log no longer holds the commits after this backup: back up into a new directory",
-                ));
-            }
-            archive.sync()?;
-            let mut sink = Sink {
-                root,
-                base: to.join(BASE),
-                items: manifest.items,
-                keys_only: true,
-            };
-            let mut failed = None;
-            engines.each(&mut |engine| {
-                if failed.is_none() {
-                    failed = engine.backup(&mut sink).err();
-                }
-            });
-            if let Some(err) = failed {
-                return Err(err);
-            }
-            let next = Manifest {
-                base: manifest.base,
-                holds_key: manifest.holds_key,
-                items: sink.items,
-            };
-            drop(frozen);
-            nfs::write_atomic(&to.join(MANIFEST), &next.encode()?)?;
-            Ok(BackupInfo {
-                position: Position(last.max(tail.seq)),
-                base: Position(manifest.base),
-                incremental: true,
-                holds_key: manifest.holds_key,
-            })
-        }
+    });
+    if let Some(err) = failed {
+        return Err(err);
     }
+    let next = Manifest {
+        base: manifest.base,
+        from: manifest.from,
+        holds_key: manifest.holds_key,
+        items: sink.items,
+    };
+    drop(frozen);
+    let held = held.elapsed();
+    nfs::write_atomic(&to.join(MANIFEST), &next.encode()?)?;
+    Ok(BackupInfo {
+        position: Position(last.max(tail.seq)),
+        base: Position(manifest.base),
+        incremental: true,
+        holds_key: manifest.holds_key,
+        held,
+    })
+}
+
+/// Append to `archive` the records of the frozen log after the archive's
+/// last one (`tail`), which the log must still hold with the same bytes.
+fn append_tail(frozen: &Frozen<'_>, archive: &CommitLog, tail: &Tail) -> Result<()> {
+    let mut found = false;
+    let mut scan = |at, record: &[u8]| {
+        let seq = seq_of(record, at)?;
+        if seq == tail.seq {
+            if record != tail.bytes.as_slice() {
+                return Err(another_database());
+            }
+            found = true;
+        } else if seq > tail.seq && found {
+            archive.append(record)?;
+        }
+        Ok(())
+    };
+    match tail.at {
+        Some(at) => frozen.records_from(at, &mut scan)?,
+        None => frozen.records(&mut scan)?,
+    }
+    if !found {
+        return Err(moved_past());
+    }
+    Ok(())
+}
+
+/// An engine's address, to know it again within one backup: engines stay
+/// where they are while the database is open.
+fn identity(engine: &dyn Engine) -> usize {
+    std::ptr::from_ref(engine).cast::<()>() as usize
+}
+
+/// Ends the dumps of a backup when dropped, on every path out.
+struct EndDumps<'a> {
+    engines: &'a dyn Registry,
+    token: u64,
+}
+
+impl Drop for EndDumps<'_> {
+    fn drop(&mut self) {
+        let token = self.token;
+        self.engines.each(&mut |engine| engine.end_dump(token));
+    }
+}
+
+/// The first backup into an empty directory, with writes held only for a
+/// moment at the base and while the last log records are added:
+///
+/// 1. With checkpoints held off (commits go on), copy the files checkpoints
+///    write (the catalog, the session checkpoints, the audit chains, the
+///    key ring and check) and pin the log at its first record, so no
+///    checkpoint cuts what the backup still copies.
+/// 2. Freeze writes, take the last commit as the base, and start a dump of
+///    every store in this process (see `engine::kept`); writes go on.
+/// 3. Dump each store as it was at the base.
+/// 4. Copy the log from its first record to the last durable commit.
+/// 5. Freeze writes, append the records since, copy the data key files,
+///    and copy whole, with a checkpoint, any engine whose stores could not
+///    be dumped while writes went on (one in another process). The base is
+///    then the last commit.
+///
+/// What it leaves is what a crash would: checkpoint files from one
+/// checkpoint, each store as it was at one commit with its own marks, and
+/// the log from below every mark; the open replays each engine from its
+/// own mark. A restore can reach the base or any commit after it.
+fn first_backup(
+    core: &Core,
+    engines: &dyn Registry,
+    root: &Path,
+    to: &Path,
+    key_check: &Path,
+) -> Result<BackupInfo> {
+    #[cfg(test)]
+    if TEST_FROZEN.with(std::cell::Cell::get) {
+        return frozen_first(core, engines, root, to, key_check);
+    }
+    let token = TOKENS.fetch_add(1, Ordering::Relaxed);
+    let kept = Kept::new(dump_cap());
+    let mut sink = Sink {
+        root,
+        base: to.join(BASE),
+        items: Vec::new(),
+        keys_only: false,
+    };
+    let key = root.join("auth").join(crate::core::keys::KEY_FILE);
+    let holds_key = key.exists();
+    // 1. The files checkpoints write, and the log pinned at its start.
+    let (from, pin) = {
+        let _checkpoints = core.hold_checkpoints();
+        let from = core
+            .log_start()?
+            .ok_or_else(|| Error::corrupt("the commit log (empty)", 0))?;
+        let pin = core.pin_log(from);
+        sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
+        sink.file(key_check)?;
+        sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
+        if engines.copies_root_key() {
+            sink.file(&key)?;
+        }
+        let mut failed = None;
+        engines.each(&mut |engine| {
+            if failed.is_none() && engine.dumps_live() {
+                failed = engine.backup_files(&mut sink).err();
+            }
+        });
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        (from, pin)
+    };
+    crash_point!();
+    // 2. The base.
+    let mut whole: Vec<usize> = Vec::new();
+    let (base, mut held) = {
+        let started = Instant::now();
+        let frozen = core.freeze()?;
+        engines.each(&mut |engine| {
+            if !(engine.dumps_live() && engine.begin_dump(token, &kept)) {
+                whole.push(identity(engine));
+            }
+        });
+        let base = frozen.last();
+        drop(frozen);
+        (base, started.elapsed())
+    };
+    let dumps = EndDumps { engines, token };
+    crash_point!();
+    // 3. Each store as at the base, while writes go on.
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        if failed.is_none() {
+            failed = engine.backup_stores(token, &mut sink).err();
+            // Its writes need keep nothing more.
+            engine.end_dump(token);
+            crash_point!();
+        }
+    });
+    drop(dumps);
+    if let Some(err) = failed {
+        if !kept.over() {
+            return Err(err);
+        }
+        // Writes changed more keys than the dump may keep: copy again,
+        // with writes held, into the emptied directory.
+        drop(sink);
+        drop(pin);
+        let base_dir = to.join(BASE);
+        if base_dir.exists() {
+            fs::remove_dir_all(&base_dir).map_err(io("emptying the backup directory"))?;
+        }
+        return frozen_first(core, engines, root, to, key_check);
+    }
+    // 4. The log from its pinned start, while writes go on.
+    let archive = CommitLog::open(&to.join(ARCHIVE))?;
+    let mut tail = copy_log(core, &archive, from, core.visible())?;
+    // Catch up while writes go on: each pass reads only the records
+    // committed since the last, so the hold below adds only the few
+    // committed during the last pass.
+    for _ in 0..2 {
+        copy_durable(core, &archive, &mut tail, core.visible())?;
+    }
+    archive.sync()?;
+    crash_point!();
+    // 5. The last records, with writes held.
+    let started = Instant::now();
+    let frozen = core.freeze()?;
+    let last = frozen.last();
+    same_keys(to, key_check)?;
+    append_tail(&frozen, &archive, &tail)?;
+    archive.sync()?;
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        if failed.is_some() {
+            return;
+        }
+        // An engine created after the base is rebuilt from the log; one
+        // dumped gives its data key files, which change outside the log.
+        if whole.contains(&identity(engine)) {
+            sink.keys_only = false;
+            failed = engine
+                .checkpoint(last)
+                .and_then(|_| engine.backup(&mut sink))
+                .err();
+        } else {
+            sink.keys_only = true;
+            failed = engine.backup(&mut sink).err();
+        }
+    });
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    let base = if whole.is_empty() { base } else { last };
+    drop(frozen);
+    held += started.elapsed();
+    drop(pin);
+    let manifest = Manifest {
+        base,
+        from,
+        holds_key,
+        items: sink.items,
+    };
+    nfs::write_atomic(&to.join(MANIFEST), &manifest.encode()?)?;
+    Ok(BackupInfo {
+        position: Position(last),
+        base: Position(base),
+        incremental: false,
+        holds_key,
+        held,
+    })
+}
+
+/// Copy to `archive` the live log's records from its first, `from`, to
+/// `upto`, while commits go on, and return the last one copied. Commits up
+/// to `upto` are synced and stay as read; the log is pinned at `from`.
+fn copy_log(core: &Core, archive: &CommitLog, from: Seq, upto: Seq) -> Result<Tail> {
+    let mut tail: Option<Tail> = None;
+    let mut failed = None;
+    let read = core.records(|at, record| {
+        let seq = seq_of(record, at)?;
+        if tail.is_none() && seq != from {
+            failed = Some(Error::corrupt("the commit log's first record", seq));
+        } else if seq <= upto {
+            if let Err(err) = archive.append(record) {
+                failed = Some(err);
+            } else {
+                tail = Some(Tail {
+                    seq,
+                    bytes: record.to_vec(),
+                    at: Some(at),
+                });
+                return Ok(());
+            }
+        }
+        // Stop reading: the records after `upto` are added with writes
+        // held.
+        Err(Error::invalid("backup", "copied"))
+    });
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    let mut tail = tail.ok_or_else(|| Error::corrupt("the commit log (empty)", 0))?;
+    if read.is_err() && tail.seq < upto {
+        // The read stopped short (a record being written): the records
+        // after the tail are found again from the log's start.
+        tail.at = None;
+    }
+    Ok(tail)
+}
+
+/// A first backup with writes held for all of it: a checkpoint, then every
+/// file and store as it is. For when the stores could not be dumped while
+/// writes went on.
+fn frozen_first(
+    core: &Core,
+    engines: &dyn Registry,
+    root: &Path,
+    to: &Path,
+    key_check: &Path,
+) -> Result<BackupInfo> {
+    let started = Instant::now();
+    let frozen = core.freeze()?;
+    let last = frozen.last();
+    frozen.checkpoint(engines)?;
+    let mut sink = Sink {
+        root,
+        base: to.join(BASE),
+        items: Vec::new(),
+        keys_only: false,
+    };
+    sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
+    sink.file(key_check)?;
+    sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
+    let key = root.join("auth").join(crate::core::keys::KEY_FILE);
+    let holds_key = key.exists();
+    if engines.copies_root_key() {
+        sink.file(&key)?;
+    }
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        if failed.is_none() {
+            failed = engine.backup(&mut sink).err();
+        }
+    });
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    // The archive starts at the base's own record: a log always holds the
+    // record at the lowest mark of the stores.
+    let archive = CommitLog::open(&to.join(ARCHIVE))?;
+    frozen.records(|at, bytes| {
+        if seq_of(bytes, at)? == last {
+            archive.append(bytes)?;
+        }
+        Ok(())
+    })?;
+    archive.sync()?;
+    let manifest = Manifest {
+        base: last,
+        from: last,
+        holds_key,
+        items: sink.items,
+    };
+    // The manifest holds nothing the log changes, and the lock keeps other
+    // backups out: writes go on while it is written.
+    drop(frozen);
+    let held = started.elapsed();
+    nfs::write_atomic(&to.join(MANIFEST), &manifest.encode()?)?;
+    Ok(BackupInfo {
+        position: Position(last),
+        base: Position(last),
+        incremental: false,
+        holds_key,
+        held,
+    })
 }
 
 /// The file a one-way switch writes into its backup directory once the
@@ -539,7 +851,7 @@ pub(crate) fn verify(dir: &Path, info: &BackupInfo) -> Result<()> {
     let mut last: Option<Seq> = None;
     archive.replay(|at, bytes| {
         let view = record::decode(bytes, at)?;
-        let expected = last.map_or(manifest.base, |seq| seq + 1);
+        let expected = last.map_or(manifest.from, |seq| seq + 1);
         if view.seq != expected {
             return Err(Error::corrupt("the backup log sequence", view.seq));
         }
@@ -599,11 +911,13 @@ fn same_keys(to: &Path, key_check: &Path) -> Result<()> {
 /// (`tail`) up to `durable`, while commits go on, and move `tail` to the
 /// last one copied. Commits up to `durable` are synced and stay as read.
 /// A checkpoint that drops records while they are read ends the copy
-/// early: the backup finds the rest with writes held.
+/// early: the backup finds the rest with writes held. A whole read that
+/// does not find the archive's last record fails: the log moved past it.
 fn copy_durable(core: &Core, archive: &CommitLog, tail: &mut Tail, durable: Seq) -> Result<()> {
     let mut found = false;
     let mut failed = None;
-    let read = core.records(|at, record| {
+    let start = tail.at;
+    let mut scan = |at, record: &[u8]| {
         let seq = seq_of(record, at)?;
         if seq == tail.seq {
             if record != tail.bytes.as_slice() {
@@ -622,15 +936,31 @@ fn copy_durable(core: &Core, archive: &CommitLog, tail: &mut Tail, durable: Seq)
             tail.at = Some(at);
         }
         Ok(())
-    });
+    };
+    // From the tail's own record when its offset is known: only the
+    // records after it are read.
+    let read = match start {
+        Some(at) => core.records_from(at, &mut scan),
+        None => core.records(&mut scan),
+    };
     match (read, failed) {
         (_, Some(err)) => Err(err),
+        (Ok(()), None) if !found => Err(moved_past()),
         (Ok(()), None) => Ok(()),
         (Err(_), None) => {
             tail.at = None;
             Ok(())
         }
     }
+}
+
+/// The error for a backup directory whose last commit the log no longer
+/// holds (a checkpoint dropped it).
+fn moved_past() -> Error {
+    Error::invalid(
+        "backup directory",
+        "the log no longer holds the commits after this backup: back up into a new directory",
+    )
 }
 
 /// True when `dir` holds anything but the lock file of a backup into it.
@@ -695,7 +1025,7 @@ pub fn restore(
             if view.seq != seq + 1 {
                 return Err(Error::corrupt("the backup log sequence", view.seq));
             }
-        } else if view.seq != manifest.base {
+        } else if view.seq != manifest.from {
             return Err(Error::corrupt("the backup log start", view.seq));
         }
         records.push((view.seq, view.time_ms, view.class));
@@ -722,8 +1052,10 @@ pub fn restore(
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let before = records.iter().take_while(|(_, t, _)| *t <= ms).last();
             match before {
-                Some((seq, _, _)) => *seq,
-                None => {
+                // The archive can start before the base: the stores hold
+                // the base, so no earlier point can be restored.
+                Some((seq, _, _)) if *seq >= manifest.base => *seq,
+                _ => {
                     return Err(Error::invalid("restore point", "before the backup's base"));
                 }
             }
@@ -923,6 +1255,482 @@ mod tests {
             verify(&to, &info),
             Err(Error::LogDamaged { .. } | Error::Corrupt { .. } | Error::Storage { .. })
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// One change a test writer made while a first backup ran, with the
+    /// position of the commit that made it.
+    #[derive(Clone)]
+    enum Change {
+        Create {
+            rid: crate::EntityId,
+            path: String,
+            title: String,
+        },
+        Retitle {
+            rid: crate::EntityId,
+            title: String,
+        },
+        /// A page in the space `late`, which job 2 defines.
+        SpacePage(String),
+        #[cfg(feature = "auth")]
+        SignUp(String),
+    }
+
+    /// A database of `pages` published pages with 2 KiB bodies, and the
+    /// changes that made them (at position 0: before any backup).
+    fn seeded(root: &Path, pages: usize) -> (crate::Database, Vec<(Seq, Change)>) {
+        let db = crate::Database::open(root.join("db")).unwrap();
+        let body = "b".repeat(2048);
+        let mut made = Vec::new();
+        for chunk in 0..pages.div_ceil(50) {
+            let from = chunk * 50;
+            let to = pages.min(from + 50);
+            let rids = db
+                .commit(|tx| {
+                    let mut rids = Vec::new();
+                    for i in from..to {
+                        rids.push(
+                            tx.content().put(
+                                crate::Entity::new("page")
+                                    .field("title", format!("s{i}").as_str())
+                                    .field("body", body.as_str())
+                                    .path(format!("/s/{i}")),
+                            )?,
+                        );
+                    }
+                    Ok(rids)
+                })
+                .unwrap();
+            for (i, rid) in (from..to).zip(rids) {
+                made.push((
+                    0,
+                    Change::Create {
+                        rid,
+                        path: format!("/s/{i}"),
+                        title: format!("s{i}"),
+                    },
+                ));
+            }
+        }
+        (db, made)
+    }
+
+    /// The changes job `job` of a test writer makes: a new page and a new
+    /// title for a seeded one (and, every third job, an account), each
+    /// with the position of its commit.
+    fn job(
+        db: &crate::Database,
+        job: usize,
+        seeded: &[(Seq, Change)],
+        out: &mut Vec<(Seq, Change)>,
+    ) {
+        let path = format!("/w/{job}");
+        let title = format!("w{job}");
+        let rid = db
+            .content()
+            .put(
+                crate::Entity::new("page")
+                    .field("title", title.as_str())
+                    .path(path.as_str()),
+            )
+            .unwrap();
+        out.push((db.core().visible(), Change::Create { rid, path, title }));
+        let Change::Create { rid, .. } = &seeded[(job * 7) % seeded.len()].1 else {
+            unreachable!()
+        };
+        let title = format!("u{job}");
+        db.content()
+            .save_draft(*rid, crate::Patch::new().set("title", title.as_str()))
+            .unwrap();
+        out.push((db.core().visible(), Change::Retitle { rid: *rid, title }));
+        let _ = db.content().publish(*rid).unwrap();
+        // A store created while the backup copies the others.
+        if job == 2 {
+            db.define_space("late", crate::SpaceSpec::new(crate::Locale::EN))
+                .unwrap();
+            let path = "/late".to_owned();
+            let _ = db
+                .content_space("late")
+                .unwrap()
+                .put(crate::Entity::new("page").path(path.as_str()))
+                .unwrap();
+            out.push((db.core().visible(), Change::SpacePage(path)));
+        }
+        #[cfg(feature = "auth")]
+        if job % 3 == 0 {
+            let who = format!("user{job}@example.test");
+            let _ = db
+                .auth()
+                .sign_up(&who, "generated test password 1")
+                .unwrap();
+            out.push((db.core().visible(), Change::SignUp(who)));
+        }
+    }
+
+    /// Check that `db` holds exactly the changes up to position `at`.
+    fn holds_through(db: &crate::Database, changes: &[(Seq, Change)], at: Seq) {
+        let mut titles = std::collections::BTreeMap::new();
+        for (seq, change) in changes {
+            match change {
+                Change::Create { rid, path, title } => {
+                    let draft = db.content().draft(*rid).ok().flatten();
+                    let routed = db
+                        .content()
+                        .resolve(crate::DEFAULT_SITE, path)
+                        .unwrap()
+                        .is_some();
+                    if *seq <= at {
+                        assert!(draft.is_some() && routed, "{path} missing at {at}");
+                        let _ = titles.insert(*rid, title.clone());
+                    } else {
+                        assert!(draft.is_none() && !routed, "{path} present at {at}");
+                    }
+                }
+                Change::Retitle { rid, title } => {
+                    if *seq <= at {
+                        let _ = titles.insert(*rid, title.clone());
+                    }
+                }
+                Change::SpacePage(path) => {
+                    let routed = db.content_space("late").is_ok_and(|space| {
+                        space.resolve(crate::DEFAULT_SITE, path).unwrap().is_some()
+                    });
+                    assert_eq!(routed, *seq <= at, "late {path} at {at}");
+                }
+                #[cfg(feature = "auth")]
+                Change::SignUp(who) => {
+                    let check = db
+                        .auth()
+                        .verify_password(who, "generated test password 1")
+                        .unwrap();
+                    let found = matches!(check, crate::PasswordCheck::Verified(_));
+                    assert_eq!(found, *seq <= at, "{who} at {at}");
+                }
+            }
+        }
+        for (rid, title) in titles {
+            let draft = db.content().draft(rid).unwrap().unwrap();
+            let held = draft.field("title").and_then(crate::Value::as_text);
+            assert_eq!(held, Some(title.as_str()), "at {at}");
+        }
+    }
+
+    /// Restore `backup` at `point` and check it holds exactly the changes
+    /// up to `at`.
+    fn restores_through(
+        root: &Path,
+        backup: &Path,
+        point: RestorePoint,
+        changes: &[(Seq, Change)],
+        at: Seq,
+    ) {
+        let into = root.join(format!("restored-{}", id_forge::ulid::Ulid::new()));
+        let position = restore(backup, &into, point).unwrap();
+        assert_eq!(position.get(), at);
+        let db = crate::Database::open(&into).unwrap();
+        holds_through(&db, changes, at);
+        drop(db);
+        let _ = fs::remove_dir_all(into);
+    }
+
+    /// Run a first backup of `db` into `to` while a writer thread makes
+    /// the changes of one [`job`] after each of the first `jobs` pages the
+    /// dump reads; `between(job)` runs on the writer after each job. Each
+    /// job must be acknowledged within ten seconds: writes go on while the
+    /// backup copies. Returns the backup and the changes made.
+    fn backup_while_writing(
+        db: &crate::Database,
+        root: &Path,
+        to: &Path,
+        jobs: usize,
+        seeded: &[(Seq, Change)],
+        between: impl Fn(usize) + Send + Sync,
+    ) -> (BackupInfo, Vec<(Seq, Change)>) {
+        use std::sync::mpsc;
+        let (ask, asked) = mpsc::channel::<usize>();
+        let (done, acked) = mpsc::channel::<()>();
+        let mut fired = 0;
+        let mut late = false;
+        let late_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late_flag = late_seen.clone();
+        crate::engine::dump_hook::set(root, move |_| {
+            if fired >= jobs || late {
+                return;
+            }
+            fired += 1;
+            if ask.send(fired).is_err() || acked.recv_timeout(Duration::from_secs(10)).is_err() {
+                late = true;
+                late_flag.store(true, Ordering::Release);
+            }
+        });
+        let (info, changes) = std::thread::scope(|scope| {
+            let between = &between;
+            let writer = scope.spawn(move || {
+                let mut changes = Vec::new();
+                while let Ok(n) = asked.recv() {
+                    job(db, n, seeded, &mut changes);
+                    between(n);
+                    if done.send(()).is_err() {
+                        break;
+                    }
+                }
+                changes
+            });
+            let info = db.backup(to);
+            crate::engine::dump_hook::clear(root);
+            (info, writer.join().unwrap())
+        });
+        assert!(
+            !late_seen.load(Ordering::Acquire),
+            "a write waited for the backup's copy"
+        );
+        (info.unwrap(), changes)
+    }
+
+    /// A first backup copies the stores while writes go on: each store as
+    /// it was at the backup's base, whatever the writes since changed,
+    /// created, or deleted, and the log from below every store's mark. It
+    /// restores to exactly the base, to exactly each commit made during the
+    /// copy, and to the last commit acknowledged before the backup
+    /// returned.
+    #[test]
+    fn test_a_first_backup_under_writes_restores_to_each_commit() {
+        let root = temp_dir();
+        let (db, mut changes) = seeded(&root, 300);
+        let to = root.join("backup");
+        let (info, during) = backup_while_writing(&db, &root, &to, 12, &changes, |_| {});
+        assert!(!info.incremental());
+        // A job after each page the dump read, three at least.
+        assert!(during.len() >= 6, "{}", during.len());
+        let base = info.base().get();
+        // Every write during the copy came after the base, and before the
+        // last commit the backup holds.
+        assert!(during.iter().all(|(seq, _)| *seq > base));
+        let last = during.iter().map(|(seq, _)| *seq).max().unwrap();
+        assert!(info.position().get() >= last);
+        let manifest = Manifest::read(&to).unwrap().unwrap();
+        assert!(
+            manifest.from < manifest.base,
+            "the archive starts below the base"
+        );
+        changes.extend(during.iter().cloned());
+        drop(db);
+        verify(&to, &info).unwrap();
+
+        restores_through(
+            &root,
+            &to,
+            RestorePoint::Position(Position(base)),
+            &changes,
+            base,
+        );
+        for (seq, _) in during.iter().step_by(5) {
+            restores_through(
+                &root,
+                &to,
+                RestorePoint::Position(Position(*seq)),
+                &changes,
+                *seq,
+            );
+        }
+        restores_through(
+            &root,
+            &to,
+            RestorePoint::Latest,
+            &changes,
+            info.position().get(),
+        );
+        // Nothing before the base: the stores hold it.
+        assert!(
+            restore(
+                &to,
+                root.join("early"),
+                RestorePoint::Position(Position(base - 1))
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A checkpoint landing while a first backup copies neither waits for
+    /// it nor cuts the log records the backup still copies; the backup
+    /// restores to its base and to every commit after, and once it is done
+    /// the next checkpoint cuts the log again.
+    #[test]
+    fn test_a_checkpoint_during_a_first_backup_keeps_what_it_copies() {
+        let root = temp_dir();
+        let (db, mut changes) = seeded(&root, 300);
+        let start = db.core().log_start().unwrap().unwrap();
+        let to = root.join("backup");
+        let cut = std::sync::atomic::AtomicU64::new(0);
+        let (info, during) = backup_while_writing(&db, &root, &to, 8, &changes, |n| {
+            if n == 3 {
+                db.checkpoint_now().unwrap();
+                cut.store(db.core().log_start().unwrap().unwrap(), Ordering::Release);
+            }
+        });
+        // The checkpoint ran mid-copy and left the log where it was pinned.
+        assert_eq!(cut.load(Ordering::Acquire), start);
+        let base = info.base().get();
+        changes.extend(during.iter().cloned());
+        db.checkpoint_now().unwrap();
+        assert!(db.core().log_start().unwrap().unwrap() > start);
+        drop(db);
+        verify(&to, &info).unwrap();
+        restores_through(
+            &root,
+            &to,
+            RestorePoint::Position(Position(base)),
+            &changes,
+            base,
+        );
+        restores_through(
+            &root,
+            &to,
+            RestorePoint::Latest,
+            &changes,
+            info.position().get(),
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A first backup whose dump would keep more than its cap of the
+    /// values writes replaced copies again with writes held, into the
+    /// emptied directory, and writes the manifest format of a backup
+    /// whose archive starts at its base.
+    #[test]
+    fn test_a_first_backup_past_its_cap_copies_with_writes_held() {
+        let root = temp_dir();
+        let (db, mut changes) = seeded(&root, 300);
+        let to = root.join("backup");
+        TEST_CAP.with(|cap| cap.set(Some(1024)));
+        // One job: the copy again with writes held reads pages too.
+        let (info, during) = backup_while_writing(&db, &root, &to, 1, &changes, |_| {});
+        TEST_CAP.with(|cap| cap.set(None));
+        let last = during.iter().map(|(seq, _)| *seq).max().unwrap();
+        assert!(info.base().get() >= last, "the base came after the writes");
+        let manifest = fs::read(to.join(MANIFEST)).unwrap();
+        assert_eq!(manifest[8..10], FORMAT.to_le_bytes());
+        changes.extend(during.iter().cloned());
+        drop(db);
+        verify(&to, &info).unwrap();
+        restores_through(
+            &root,
+            &to,
+            RestorePoint::Latest,
+            &changes,
+            info.position().get(),
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A backup in the layout before 0.9.52 (format 1: the archive starts
+    /// at the base) takes later backups and restores; the manifest formats
+    /// read back as written, and one whose archive would start past its
+    /// base is refused.
+    #[test]
+    fn test_a_format_1_backup_still_takes_later_backups_and_restores() {
+        let root = temp_dir();
+        let (db, mut changes) = seeded(&root, 40);
+        let to = root.join("backup");
+        TEST_FROZEN.with(|frozen| frozen.set(true));
+        let first = db.backup(&to).unwrap();
+        TEST_FROZEN.with(|frozen| frozen.set(false));
+        let manifest = fs::read(to.join(MANIFEST)).unwrap();
+        assert_eq!(manifest[8..10], FORMAT.to_le_bytes());
+        let mut more = Vec::new();
+        job(&db, 1, &changes, &mut more);
+        changes.extend(more);
+        let later = db.backup(&to).unwrap();
+        assert!(later.incremental());
+        assert_eq!(later.base(), first.base());
+        assert_eq!(
+            fs::read(to.join(MANIFEST)).unwrap()[8..10],
+            FORMAT.to_le_bytes()
+        );
+        drop(db);
+        verify(&to, &later).unwrap();
+        restores_through(
+            &root,
+            &to,
+            RestorePoint::Latest,
+            &changes,
+            later.position().get(),
+        );
+
+        for (base, from) in [(9, 9), (9, 4)] {
+            let manifest = Manifest {
+                base,
+                from,
+                holds_key: false,
+                items: vec![(ITEM_FILE, "core/catalog.ckpt".to_owned())],
+            };
+            let bytes = manifest.encode().unwrap();
+            let format = if from == base { FORMAT } else { FORMAT_FROM };
+            assert_eq!(bytes[8..10], format.to_le_bytes());
+            let back = Manifest::decode(&bytes).unwrap();
+            assert_eq!((back.base, back.from), (base, from));
+        }
+        let past = Manifest {
+            base: 4,
+            from: 9,
+            holds_key: false,
+            items: Vec::new(),
+        };
+        assert!(Manifest::decode(&past.encode().unwrap()).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A later backup into a directory whose last commit a checkpoint has
+    /// dropped from the log is refused before writes wait, and the
+    /// directory is left as it was.
+    #[test]
+    fn test_a_later_backup_the_log_moved_past_fails_before_writes_wait() {
+        let root = temp_dir();
+        let (db, changes) = seeded(&root, 20);
+        let to = root.join("backup");
+        let first = db.backup(&to).unwrap();
+        let mut more = Vec::new();
+        job(&db, 1, &changes, &mut more);
+        db.checkpoint_now().unwrap();
+        job(&db, 2, &changes, &mut more);
+        let manifest = fs::read(to.join(MANIFEST)).unwrap();
+        let freezes = db.core().freezes.load(Ordering::Relaxed);
+        assert!(matches!(db.backup(&to), Err(Error::Invalid { .. })));
+        assert_eq!(db.core().freezes.load(Ordering::Relaxed), freezes);
+        assert_eq!(fs::read(to.join(MANIFEST)).unwrap(), manifest);
+        drop(db);
+        verify(&to, &first).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `compact` promises that no record written before it stays in the
+    /// log: while a first backup has the log pinned it waits for the pin,
+    /// then cuts the log.
+    #[test]
+    fn test_compact_waits_for_a_first_backup_copying_the_log() {
+        let root = temp_dir();
+        let (db, _) = seeded(&root, 20);
+        let start = db.core().log_start().unwrap().unwrap();
+        let pin = {
+            let _checkpoints = db.core().hold_checkpoints();
+            db.core().pin_log(start)
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let compact = scope.spawn(|| {
+                db.compact().unwrap();
+                done.store(true, Ordering::Release);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!done.load(Ordering::Acquire), "compact did not wait");
+            assert_eq!(db.core().log_start().unwrap().unwrap(), start);
+            drop(pin);
+            compact.join().unwrap();
+        });
+        assert!(db.core().log_start().unwrap().unwrap() > start);
+        drop(db);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.51" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.52" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.51", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.52", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -931,7 +931,7 @@ It is always on.
 
 | Call | Since | Grade |
 |---|---|---|
-| `db.compact() -> Result<()>`: checkpoint, then merge each store's files into one; afterwards no store file and no part of the log below its first record holds a value deleted or overwritten before the call. With split auth the auth process compacts its own stores. | 0.9.19 | defence |
+| `db.compact() -> Result<()>`: checkpoint, then merge each store's files into one; afterwards no store file and no part of the log below its first record holds a value deleted or overwritten before the call. With split auth the auth process compacts its own stores. Since 0.9.52 it waits for a first backup that is copying the log (as does `encrypt_content`), since that backup keeps the log's records until it is done. | 0.9.19 | defence |
 
 Use `compact` after deleting data that must not stay readable on disk, and
 after `encrypt_content`, so no file keeps content written before it was
@@ -1883,9 +1883,21 @@ slow work to another thread. `Recovering` is not seen through this API in
 | `db.backup(to_dir) -> Result<BackupInfo>` | 0.5 | P1 |
 | `nex_db::restore(backup_dir, into_dir, RestorePoint::Latest \| At(SystemTime) \| Position(p)) -> Result<Position>` | 0.5 | P1 |
 
-A backup is taken while the database runs. The first one into an empty
-directory copies every engine's files as of the last commit: writes wait
-while it is taken, reads go on. Each later backup into the same directory
+A backup is taken while the database runs. Since 0.9.52 the first one into
+an empty directory also copies while writes go on: it copies the files the
+last checkpoint wrote, takes the last commit as the backup's base, copies
+each store as it was at the base, and copies the commit log from the oldest
+record the database keeps. Writes wait only for a moment at the base, and
+at the end while it adds the commits made meanwhile and copies the key
+files. While a store is copied, each write to it first keeps what its keys
+held at the base, so the copy reads them as they were: one store read per
+key, the first time the key is written during the copy, and memory for the
+values kept, at most 64 MiB for the whole backup. Past that the backup
+starts again and copies every store with writes waiting, as a first backup
+did before 0.9.52; so does the part of a split auth engine, whose stores
+are in its own process. A checkpoint during the copy runs, and keeps the
+log records the copy still needs. `BackupInfo::held()` says how long
+writes waited. Each later backup into the same directory
 adds the commits made since, so a restore can reach any commit from the
 first backup to the last. Since 0.9.36 it copies the commits already made
 while writes go on, and writes wait only for the commits made meanwhile and
@@ -1899,16 +1911,20 @@ shortened, so it grows with every commit the database makes. Each later
 backup opens it, which reads and checks it whole: since 0.9.36 while writes go
 on, but the read still takes longer as the history grows (and the directory
 takes more space). Only a new base bounds it: back up into a new directory
-from time to time (each one starts with a full backup, which holds writes
-while it is taken) and remove an old one once its restore points are no
-longer needed. nex-db does not rotate backup directories itself. If a checkpoint has dropped log records the backup lacks, the
-call fails and a new directory is needed: back up more often than the log
+from time to time (each one starts with a full backup) and remove an old
+one once its restore points are no longer needed. A first backup's log
+starts with the records the database still kept, up to `checkpoint_every`
+of log before the base; a restore reaches the base or any commit after it. nex-db does not rotate backup directories itself. If a checkpoint has dropped log records the backup lacks, the
+call fails (since 0.9.52 before writes wait) and a new directory is needed: back up more often than the log
 fills `checkpoint_every`. Auth data stays sealed as the database stores it;
 content is copied as stored. The root key is in the backup only for a
 database whose key lives in its own directory (`BackupInfo::holds_key()`);
 the key ring of a re-keyed database is copied, and a backup and a re-key
 wait for each other.
-`BackupInfo` also gives `position()`, `base()`, and `incremental()`.
+`BackupInfo` also gives `position()`, `base()`, `incremental()`, and since
+0.9.52 `held()`. A first backup 0.9.52 writes has manifest format 2 (its log
+starts below its base): earlier versions refuse to restore it or add to it.
+Backups earlier versions wrote restore and take later backups as before.
 
 `restore` builds a new database in an empty directory, opened with the same
 key source. `At(time)` restores the commits up to the last one before the

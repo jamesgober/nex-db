@@ -153,6 +153,12 @@ fn check(root: &Path, acked: &[Ack]) -> Result<(), String> {
             acked.len()
         )
     })?;
+    holds(&db, acked)?;
+    commit_after(&db)
+}
+
+/// Every acknowledged commit is in `db`, whole.
+fn holds<'a>(db: &Database, acked: impl IntoIterator<Item = &'a Ack>) -> Result<(), String> {
     for ack in acked {
         let i = ack.i;
         let session = match db.auth().validate(&ack.token) {
@@ -173,6 +179,11 @@ fn check(root: &Path, acked: &[Ack]) -> Result<(), String> {
             return Err(format!("commit {i}: the page and the session disagree"));
         }
     }
+    Ok(())
+}
+
+/// A new commit goes through.
+fn commit_after(db: &Database) -> Result<(), String> {
     // A path of its own each time: a crash during this check's own writes
     // may keep the page an earlier check of the same state committed.
     static CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -198,4 +209,142 @@ fn test_every_power_cut_keeps_every_acknowledged_commit() {
     eprintln!("power cuts: {report}");
     assert_eq!(report.acknowledgements, COMMITS as usize, "{report}");
     assert!(report.states_checked >= COMMITS as usize, "{report}");
+}
+
+/// One acknowledgement of the backup workload.
+#[derive(Debug, Clone)]
+enum Step {
+    /// A commit as in [`workload`].
+    Commit(Ack),
+    /// A backup into the directory returned, holding the commits
+    /// acknowledged before it.
+    Backup { dir: &'static str, commits: usize },
+}
+
+/// One acknowledged commit as in [`workload`].
+fn commit_one(db: &Database, password: &nex_db::HashedPassword, i: u64) -> nex_db::Result<Ack> {
+    let token = db.commit(|tx| {
+        let account = tx
+            .auth()
+            .create_account(&format!("p{i}@example.com"), password)?;
+        let rid = tx.content().create(
+            Entity::new("profile")
+                .field("account", account)
+                .site(SITE)
+                .path(profile_path(i)),
+        )?;
+        let _ = tx.content().publish(rid)?;
+        tx.auth().issue_session(account, SessionSpec::web())
+    })?;
+    Ok(Ack {
+        i,
+        token: token.as_str().to_owned(),
+    })
+}
+
+/// Commits as in [`workload`] with a second writer and the checkpoint
+/// thread running, and backups between them: a first backup into `b1`,
+/// a later one into it, and a first backup into `b2`. Acknowledges each
+/// commit, and each backup once it returns.
+fn backup_workload(root: &Path, acks: &mut Acks<Step>) -> std::io::Result<()> {
+    let db = Arc::new(
+        Database::builder(root.join("db"))
+            .checkpoint_every(CHECKPOINT_EVERY)
+            .open()
+            .map_err(io)?,
+    );
+    let password = db.auth().hash_password("power cut password").map_err(io)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let other = {
+        let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+        std::thread::spawn(move || -> nex_db::Result<()> {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                db.commit(|tx| {
+                    let rid = tx.content().create(
+                        Entity::new("note")
+                            .field("n", n.to_string())
+                            .site(SITE)
+                            .path(format!("/n/{n}")),
+                    )?;
+                    tx.content().publish(rid)
+                })?;
+                n += 1;
+            }
+            Ok(())
+        })
+    };
+    let mut commits = 0;
+    for (dir, after) in [("b1", 4), ("b1", 3), ("b2", 3), ("", 2)] {
+        for _ in 0..after {
+            let ack = commit_one(&db, &password, commits as u64).map_err(io)?;
+            acks.push(Step::Commit(ack));
+            commits += 1;
+        }
+        if !dir.is_empty() {
+            let _ = db.backup(root.join(dir)).map_err(io)?;
+            acks.push(Step::Backup { dir, commits });
+        }
+    }
+    stop.store(true, Ordering::Release);
+    other
+        .join()
+        .map_err(|_| std::io::Error::other("the second writer panicked"))?
+        .map_err(io)?;
+    Ok(())
+}
+
+/// The database opens with every acknowledged commit, and each backup
+/// directory restores every commit its last acknowledged backup holds: a
+/// cut during a backup leaves the one before it as it was.
+fn backup_check(root: &Path, acked: &[Step]) -> Result<(), String> {
+    let commits: Vec<Ack> = acked
+        .iter()
+        .filter_map(|s| match s {
+            Step::Commit(ack) => Some(ack.clone()),
+            Step::Backup { .. } => None,
+        })
+        .collect();
+    let db = Database::open(root.join("db")).map_err(|e| {
+        format!(
+            "{} commits acknowledged; the database does not open: {e}",
+            commits.len()
+        )
+    })?;
+    holds(&db, &commits)?;
+    commit_after(&db)?;
+    drop(db);
+    static RESTORES: AtomicU64 = AtomicU64::new(0);
+    for dir in ["b1", "b2"] {
+        let last = acked.iter().rev().find_map(|s| match s {
+            Step::Backup { dir: d, commits } if *d == dir => Some(*commits),
+            _ => None,
+        });
+        let Some(held) = last else { continue };
+        let into = root.join(format!(
+            "restored-{}",
+            RESTORES.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = nex_db::restore(root.join(dir), &into, nex_db::RestorePoint::Latest)
+            .map_err(|e| format!("backup {dir} ({held} commits): does not restore: {e}"))?;
+        let restored = Database::open(&into)
+            .map_err(|e| format!("backup {dir} ({held} commits): does not open: {e}"))?;
+        holds(&restored, &commits[..held]).map_err(|e| format!("backup {dir}: {e}"))?;
+        drop(restored);
+        std::fs::remove_dir_all(&into).map_err(|e| format!("{e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_every_power_cut_during_backups_keeps_the_database_and_the_last_backup() {
+    let report = Outage::new()
+        .kernel(kernel("backups"))
+        .recovery(Budget::new(2, 600))
+        .run(backup_workload, backup_check)
+        .unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("power cuts during backups: {report}");
+    assert_eq!(report.acknowledgements, 15, "{report}");
+    assert!(report.states_checked >= 15, "{report}");
 }

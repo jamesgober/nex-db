@@ -78,6 +78,8 @@ enum Ack {
     Fired(String),
     /// A backup returned, at a position.
     Backup(u64),
+    /// A first backup into a second directory returned, at a position.
+    Fresh(u64),
 }
 
 impl Ack {
@@ -90,6 +92,7 @@ impl Ack {
             Ack::Release(id) => format!("ACK release {id}"),
             Ack::Fired(id) => format!("ACK fired {id}"),
             Ack::Backup(at) => format!("ACK backup {at}"),
+            Ack::Fresh(at) => format!("ACK fresh {at}"),
         }
     }
 
@@ -110,6 +113,7 @@ impl Ack {
             "release" => Ack::Release(a),
             "fired" => Ack::Fired(a),
             "backup" => Ack::Backup(a.parse().ok()?),
+            "fresh" => Ack::Fresh(a.parse().ok()?),
             _ => return None,
         })
     }
@@ -330,7 +334,7 @@ fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
                 Ok(Some(_))
             ),
             // Checked by the release and backup sweeps.
-            Ack::Release(_) | Ack::Fired(_) | Ack::Backup(_) => true,
+            Ack::Release(_) | Ack::Fired(_) | Ack::Backup(_) | Ack::Fresh(_) => true,
         };
         if !found {
             return Err(format!("lost after reopening: {}", ack.line()));
@@ -825,6 +829,11 @@ mod sweep {
             let info = db.backup(&backup).unwrap();
             super::say(&Ack::Backup(info.position().get()));
         }
+        // A first backup into a second directory: a crash in it leaves the
+        // backup above as it was.
+        page_in(&db, "site", "/f0");
+        let info = db.backup(dir.join("fresh")).unwrap();
+        super::say(&Ack::Fresh(info.position().get()));
     }
 
     pub(super) fn backup_child(dir: &Path) {
@@ -1026,9 +1035,39 @@ mod sweep {
                     .collect();
                 check(&into, &pages).unwrap_or_else(|e| panic!("crash point {at}: restored: {e}"));
             }
+            if let Some(i) = run.acks.iter().position(|a| matches!(a, Ack::Fresh(_))) {
+                let Ack::Fresh(position) = run.acks[i] else {
+                    unreachable!()
+                };
+                let into = dir.0.join("restored-fresh");
+                let got = nex_db::restore(dir.0.join("fresh"), &into, nex_db::RestorePoint::Latest)
+                    .unwrap_or_else(|e| {
+                        panic!("crash point {at}: the fresh backup did not restore: {e}")
+                    });
+                assert!(
+                    got.get() >= position,
+                    "crash point {at}: {got:?} < {position}"
+                );
+                let pages: Vec<Ack> = run.acks[..i]
+                    .iter()
+                    .filter(|a| matches!(a, Ack::Page(..)))
+                    .cloned()
+                    .collect();
+                check(&into, &pages)
+                    .unwrap_or_else(|e| panic!("crash point {at}: restored fresh: {e}"));
+            }
             // The database reopens, and the next backup into the same
             // directory works. A first backup the crash cut short leaves a
             // directory that is not a backup: it starts again in an empty one.
+            // Once the fresh backup returned, the close's checkpoint may
+            // drop the commits after the first directory's last backup:
+            // the next one goes into the fresh directory.
+            let fresh = run.acks.iter().any(|a| matches!(a, Ack::Fresh(_)));
+            let (backup, last) = if fresh {
+                (dir.0.join("fresh"), Some(0))
+            } else {
+                (backup, last)
+            };
             let db = Database::open(dir.0.join("db"))
                 .unwrap_or_else(|e| panic!("crash point {at}: the database did not reopen: {e}"));
             let info = match db.backup(&backup) {

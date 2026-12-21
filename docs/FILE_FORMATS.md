@@ -726,9 +726,11 @@ A backup directory (0.5) holds:
 ```text
 <backup>/
 ├─ BACKUP           the manifest
-├─ base/            the database's files at the base commit
+├─ base/            the database's files: each store as at the base
+│   │                commit, the other files as the last checkpoint
+│   │                before it wrote them
 │   └─ <store>.dump   each store's keys and values, one log record each
-└─ log/             the commit log from the base commit on (wal-db
+└─ log/             the commit log from the archive's start on (wal-db
                     segments, records as in LOG_FORMAT.md)
 ```
 
@@ -749,10 +751,20 @@ files can be present:
   again.
 
 The manifest, written last and atomically: `"NXDBBKUP" [8]`, `format u16
-(1)`, `base seq u64`, `holds key u8`, `item count u16`, then per item `kind
-u8` (1 a file, 2 a store, 3 a data key file, copied again by each later
-backup) and its path in the database directory, `/`-separated (`str16`). A
-path that is empty, absolute, or holds `.` or `..` parts fails the check.
+(1 or 2)`, `base seq u64`, in format 2 `archive start seq u64`, then
+`holds key u8`, `item count u16`, then per item `kind u8` (1 a file, 2 a
+store, 3 a data key file, copied again by each later backup) and its path
+in the database directory, `/`-separated (`str16`). A path that is empty,
+absolute, or holds `.` or `..` parts fails the check.
+
+In format 1 the archive starts at the base commit. Format 2 (0.9.52) is
+written by a first backup that copied the stores while writes went on: its
+archive starts at the first record the database's log held, at or below
+the lowest mark of every store, and an archive start above the base fails
+the check. Each store's dump holds its own marks, as a store flushed at
+the base would, and the first open replays each store from its mark. A
+restore point before the base is refused. Later backups keep the format
+the first one wrote.
 
 A store dump is a wal-db log whose records are `key bytes32`, `value
 bytes32`. The base holds `core/catalog.ckpt`, `auth/key.check`, `auth/keys`

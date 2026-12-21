@@ -447,3 +447,103 @@ fn test_a_first_backup_takes_a_directory_holding_only_its_lock() {
     assert!(matches!(db.backup(&held), Err(Error::Locked)));
     drop(holder);
 }
+
+/// Seed `db` with `pages` published pages of 16 KiB each.
+fn seed_pages(db: &Database, from: usize, pages: usize) {
+    let body = "s".repeat(16 * 1024);
+    for chunk in (from..from + pages).step_by(100) {
+        let to = (chunk + 100).min(from + pages);
+        db.commit(|tx| {
+            for i in chunk..to {
+                let _ = tx.content().put(
+                    Entity::new("page")
+                        .field("body", body.as_str())
+                        .path(format!("/seed/{i}")),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// A first backup of `db` into `to` while a writer creates pages: how
+/// long the backup took, how long it says writes waited, and the longest
+/// wait of a commit made while it ran.
+fn first_backup_under_writes(
+    db: &Database,
+    to: &Path,
+) -> (
+    std::time::Duration,
+    std::time::Duration,
+    std::time::Duration,
+) {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut waits = Vec::new();
+            let mut n = 0;
+            while !stop.load(Ordering::Acquire) {
+                let started = Instant::now();
+                let _ = db
+                    .content()
+                    .create(Entity::new("page").path(format!("/during/{n}")))
+                    .unwrap();
+                waits.push((started, started.elapsed()));
+                n += 1;
+            }
+            waits
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let from = Instant::now();
+        let info = db.backup(to).unwrap();
+        let until = Instant::now();
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Release);
+        let waits = writer.join().unwrap();
+        assert!(!info.incremental());
+        let during = waits
+            .iter()
+            .filter(|(s, w)| *s <= until && *s + *w >= from)
+            .map(|(_, w)| *w)
+            .max()
+            .unwrap_or_default();
+        (until - from, info.held(), during)
+    })
+}
+
+/// The first backup holds writes only for a moment at its base and while
+/// it adds the last log records, not while it copies the stores: the hold
+/// stays flat when the database grows tenfold.
+#[test]
+fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
+    let t = TempDir::new("flat");
+    let db = open(&t.at("live"));
+    seed_pages(&db, 0, 300);
+    let (took_1, held_1, during_1) = first_backup_under_writes(&db, &t.at("one"));
+    seed_pages(&db, 300, 2700);
+    let (took_10, held_10, during_10) = first_backup_under_writes(&db, &t.at("ten"));
+    println!(
+        "first backup at 1x (4.8 MiB of pages): took {took_1:?}, held {held_1:?}, longest \
+         commit wait {during_1:?}; at 10x: took {took_10:?}, held {held_10:?}, longest commit \
+         wait {during_10:?}"
+    );
+    let slack = std::time::Duration::from_millis(150);
+    assert!(held_10 <= held_1 * 3 + slack, "{held_1:?} {held_10:?}");
+    assert!(held_10 < took_10 / 2, "{held_10:?} {took_10:?}");
+    assert!(
+        during_10 <= held_1 * 3 + slack,
+        "{during_1:?} {during_10:?}"
+    );
+    drop(db);
+    for (dir, pages) in [("one", 300), ("ten", 3000)] {
+        let restored = t.at(&format!("restored-{dir}"));
+        let _ = nex_db::restore(t.at(dir), &restored, RestorePoint::Latest).unwrap();
+        let db = open(&restored);
+        assert!(resolves(&db, "/seed/0") && resolves(&db, &format!("/seed/{}", pages - 1)));
+    }
+}

@@ -129,6 +129,22 @@ impl CommitLog {
         Ok(())
     }
 
+    /// The sequence number of the first record, `None` for an empty log.
+    /// Reads that one record.
+    pub(crate) fn first_seq(&self) -> Result<Option<u64>> {
+        let Some(entry) = self.wal.iter()?.next() else {
+            return Ok(None);
+        };
+        let record = entry.map_err(Error::from)?;
+        record
+            .data()
+            .get(2..10)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+            .map(Some)
+            .ok_or(Error::corrupt("a log record", record.lsn().get()))
+    }
+
     /// Call `f` with each record in log order, with its log offset.
     pub(crate) fn replay(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         for entry in self.wal.iter()? {

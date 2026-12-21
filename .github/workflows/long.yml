@@ -95,7 +95,7 @@ jobs:
           OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
             cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture \
             2>&1 | tee "$RUNNER_TEMP/power.log"
-          grep -q "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/power.log"
+          grep -q "test result: ok. 2 passed; 0 failed" "$RUNNER_TEMP/power.log"
       - name: Nothing left mounted or mapped
         if: always()
         run: |

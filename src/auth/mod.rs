@@ -43,7 +43,9 @@ use std::{
 };
 
 use crypt_io::{Crypt, Zeroizing, kdf, mac};
-use lsm_db::{Batch, Lsm};
+use lsm_db::Lsm;
+
+use crate::engine::NotedBatch as Batch;
 
 use self::{
     audit::{AuditChain, Tail},
@@ -1010,6 +1012,9 @@ pub(crate) struct AuthEngine {
     /// when the database opened sealed.
     loaded: AtomicBool,
     accounts: Lsm,
+    /// What the account store's keys held when a backup's dump began,
+    /// while one runs: every write to the store goes through it.
+    accounts_priors: crate::engine::Priors,
     /// Highest seq whose account changes the account store holds.
     applied: AtomicU64,
     /// The account store's mark at its last flush.
@@ -1118,6 +1123,7 @@ impl AuthEngine {
             in_flight: InFlight::default(),
             loaded: AtomicBool::new(false),
             accounts,
+            accounts_priors: crate::engine::Priors::default(),
             applied: AtomicU64::new(applied),
             accounts_durable: AtomicU64::new(applied),
             // Sealed, the session checkpoint is unread; it holds everything
@@ -1372,7 +1378,7 @@ impl AuthEngine {
                         }
                     }
                     if !batch.is_empty() {
-                        self.accounts.write(batch)?;
+                        batch.write(&self.accounts, &self.accounts_priors)?;
                         let _ = self.resealed_values.fetch_add(sealed, Ordering::AcqRel);
                     }
                     crash_point!();
@@ -3391,7 +3397,7 @@ impl AuthEngine {
             if !batch.is_empty() {
                 batch.put(META_APPLIED, seq.to_le_bytes());
                 let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-                self.accounts.write(batch)?;
+                batch.write(&self.accounts, &self.accounts_priors)?;
                 self.applied.store(seq, Ordering::Release);
             }
             // The records are gone from the store; now the key every other
@@ -3626,7 +3632,7 @@ impl Engine for AuthEngine {
             let mark = upto.max(self.applied.load(Ordering::Acquire));
             let mut batch = Batch::new();
             batch.put(META_APPLIED, mark.to_le_bytes());
-            self.accounts.write(batch)?;
+            batch.write(&self.accounts, &self.accounts_priors)?;
             self.applied.store(mark, Ordering::Release);
             mark
         };
@@ -3682,6 +3688,42 @@ impl Engine for AuthEngine {
         out.file(&auth_dir.join(audit::AUDIT_FILE))?;
         out.keys(&auth_dir.join(KEYS_FILE))?;
         crate::engine::dump_store(&self.accounts, &self.dir, out)
+    }
+
+    fn dumps_live(&self) -> bool {
+        true
+    }
+
+    fn begin_dump(&self, token: u64, kept: &Arc<crate::engine::Kept>) -> bool {
+        self.accounts_priors.begin(token, kept)
+    }
+
+    fn backup_files(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
+        // The session checkpoint is replaced at checkpoints, by a rename,
+        // and checkpoints are held off. The audit chain grows with every
+        // apply, so the copy may end part-way through an event; the open
+        // cuts it back to the length the session checkpoint, copied first,
+        // records, as after a crash.
+        let auth_dir = self.dir.parent().unwrap_or(&self.dir);
+        out.file(&self.sessions_file)?;
+        out.file(&auth_dir.join(audit::AUDIT_FILE))
+    }
+
+    fn backup_stores(&self, token: u64, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
+        if !self.accounts_priors.runs(token) {
+            return Ok(());
+        }
+        crate::engine::dump_store_at_base(
+            &self.accounts,
+            &self.accounts_priors,
+            token,
+            &self.dir,
+            out,
+        )
+    }
+
+    fn end_dump(&self, token: u64) {
+        self.accounts_priors.end(token);
     }
 }
 
@@ -9567,11 +9609,9 @@ mod tests {
                     "a later backup over a base before the sessions",
                 ),
                 ("revoked.bak", true, "a backup with the tombstones"),
-                (
-                    "aged.bak",
-                    false,
-                    "a backup taken after the tombstones went",
-                ),
+                // A first backup's log starts below its base (D-219): it
+                // replays the revocations too.
+                ("aged.bak", true, "a backup taken after the tombstones went"),
             ] {
                 let into = at(&format!("{backup}.restored"));
                 let _ = crate::restore(at(backup), &into, crate::RestorePoint::Latest).unwrap();

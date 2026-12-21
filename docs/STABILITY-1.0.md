@@ -102,7 +102,7 @@ the lower one. "Read" lists the older numbers the current version still opens.
 | Types | 3; 4 after `Feature::RevisionPolicy` with a policy set | 1, 2 | FILE_FORMATS.md |
 | Release head and item | 1 | | FILE_FORMATS.md |
 | Content stores, account stores | lsm-db's (lsm-db 1.x); its version 2 manifest after `enable_value_files` | | FILE_FORMATS.md, The engine stores |
-| Backup manifest `BACKUP` | 1 | | FILE_FORMATS.md, Backups |
+| Backup manifest `BACKUP` | 1, 2 (0.9.52: the archive starts below the base) | | FILE_FORMATS.md, Backups |
 | Replica shipment | 2 | 1 | FILE_FORMATS.md, Replica shipments |
 | Signed audit export | 1 | | FILE_FORMATS.md, Signed audit exports |
 

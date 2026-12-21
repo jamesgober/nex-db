@@ -208,6 +208,14 @@ pub(crate) struct Core {
     /// Serializes collection definitions (id choice and name check).
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     defining: Mutex<()>,
+    /// The log records first backups still copy: a checkpoint never cuts
+    /// the log above the lowest ([`pin_log`](Self::pin_log)).
+    log_pins: Mutex<Vec<Seq>>,
+    /// Signalled when a log pin drops.
+    pins_freed: Condvar,
+    /// Tests only: how many times writes were frozen.
+    #[cfg(test)]
+    pub(crate) freezes: AtomicU64,
     /// One checkpoint at a time.
     checkpointing: Mutex<()>,
     /// Log bytes written since the last checkpoint.
@@ -259,6 +267,10 @@ impl Core {
             max_snapshot_bytes: AtomicUsize::new(MAX_SNAPSHOT_BYTES),
             reclaim_pending: AtomicBool::new(false),
             defining: Mutex::new(()),
+            log_pins: Mutex::new(Vec::new()),
+            pins_freed: Condvar::new(),
+            #[cfg(test)]
+            freezes: AtomicU64::new(0),
             checkpointing: Mutex::new(()),
             since_checkpoint: AtomicU64::new(0),
             checkpoint_every: AtomicU64::new(CHECKPOINT_EVERY),
@@ -329,6 +341,16 @@ impl Core {
     /// checkpoint may drop records meanwhile.
     pub(crate) fn records(&self, f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
         self.log.replay(f)
+    }
+
+    /// As [`records`](Self::records), from log offset `from` on; from the
+    /// start when a checkpoint dropped the records below it.
+    pub(crate) fn records_from(
+        &self,
+        from: u64,
+        f: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.log.replay_from(from, f)
     }
 
     /// After a conflict: return once every commit sequenced so far is
@@ -532,6 +554,8 @@ impl Core {
     /// [`Error::Storage`] when writes stopped after a failed write.
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn freeze(&self) -> Result<Frozen<'_>> {
+        #[cfg(test)]
+        let _ = self.freezes.fetch_add(1, Ordering::Relaxed);
         let checkpointing = self
             .checkpointing
             .lock()
@@ -636,6 +660,10 @@ impl Core {
         }
         self.since_checkpoint.store(0, Ordering::Release);
         engines.after_checkpoint();
+        // A first backup copying the log keeps it from its pin on; the
+        // engines are told the floor the log is cut at, so none retires
+        // what the records left hold (a re-key's old keys).
+        let floor = floor.min(self.lowest_pin());
         if truncate {
             crash_point!();
             // Crash tests only: its stores flushed and the log not cut yet.
@@ -666,6 +694,68 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// A checkpoint that cuts the log at the engines' floor, whatever a
+    /// first backup has pinned: it waits until no backup is copying the
+    /// log. For [`seal_log`](Self::seal_log)'s callers, which promise that
+    /// no record before the call stays in the log.
+    pub(crate) fn checkpoint_unpinned(&self, engines: &dyn Registry) -> Result<()> {
+        loop {
+            // Pins are taken only with checkpoints held off, so none can
+            // appear while this lock is held.
+            let one = self
+                .checkpointing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.lowest_pin() == Seq::MAX {
+                return self.checkpoint_locked(engines, true, &one);
+            }
+            drop(one);
+            let pins = self.log_pins.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(
+                self.pins_freed
+                    .wait_while(pins, |pins| !pins.is_empty())
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+
+    /// Hold checkpoints off until the guard drops; commits go on. For a
+    /// first backup copying the files checkpoints write.
+    pub(crate) fn hold_checkpoints(&self) -> MutexGuard<'_, ()> {
+        self.checkpointing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The sequence number of the log's first record, `None` for an empty
+    /// log.
+    pub(crate) fn log_start(&self) -> Result<Option<Seq>> {
+        self.log.first_seq()
+    }
+
+    /// Keep the log records from `seq` on until the pin drops: no
+    /// checkpoint cuts the log above it. Take it with checkpoints held off
+    /// ([`hold_checkpoints`](Self::hold_checkpoints)), so no cut runs
+    /// between reading where the log starts and pinning it.
+    pub(crate) fn pin_log(&self, seq: Seq) -> LogPin<'_> {
+        self.log_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(seq);
+        LogPin { core: self, seq }
+    }
+
+    /// The lowest log pin, `Seq::MAX` when none is held.
+    fn lowest_pin(&self) -> Seq {
+        self.log_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(Seq::MAX)
     }
 
     /// Drop the log records below `floor`, the lowest mark of all engines.
@@ -1326,6 +1416,26 @@ impl Core {
 
 fn halted_error() -> Error {
     Error::storage("committing", "writes stopped after an earlier failed write")
+}
+
+/// Log records kept for a first backup by [`Core::pin_log`].
+pub(crate) struct LogPin<'c> {
+    core: &'c Core,
+    seq: Seq,
+}
+
+impl Drop for LogPin<'_> {
+    fn drop(&mut self) {
+        let mut pins = self
+            .core
+            .log_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = pins.iter().position(|s| *s == self.seq) {
+            let _ = pins.swap_remove(i);
+        }
+        self.core.pins_freed.notify_all();
+    }
 }
 
 /// Writes stopped by [`Core::freeze`].

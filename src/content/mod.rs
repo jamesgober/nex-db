@@ -2265,6 +2265,31 @@ impl Engine for ContentEngine {
         crate::engine::dump_store(self.store.lsm(), &self.dir, out)
     }
 
+    fn dumps_live(&self) -> bool {
+        true
+    }
+
+    fn begin_dump(&self, token: u64, kept: &Arc<crate::engine::Kept>) -> bool {
+        self.store.priors().begin(token, kept)
+    }
+
+    fn backup_stores(&self, token: u64, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
+        if !self.store.priors().runs(token) {
+            return Ok(());
+        }
+        crate::engine::dump_store_at_base(
+            self.store.lsm(),
+            self.store.priors(),
+            token,
+            &self.dir,
+            out,
+        )
+    }
+
+    fn end_dump(&self, token: u64) {
+        self.store.priors().end(token);
+    }
+
     fn compact(&self) -> Result<()> {
         // Read before the merge: once the store is marked sealed on disk,
         // every plaintext value is overwritten in the files it merges.

@@ -1280,8 +1280,14 @@ impl Database {
     /// Back the database up into `to` while it runs.
     ///
     /// Into an empty directory (or one that does not exist), this writes a
-    /// full backup: every engine's files as of the last commit. Writes wait
-    /// while it is taken; reads go on. Into a directory that already holds
+    /// full backup: every store as of the last commit (the base) and the
+    /// commit log from the oldest record the database keeps. It copies
+    /// while writes go on; writes wait for a moment at the base and at the
+    /// end, for the commits made meanwhile and the key files. While a store
+    /// is copied, a write to it keeps first what its keys held, up to
+    /// 64 MiB for the whole backup; past that the backup copies every store
+    /// again with writes waiting, as it does for split auth's part. Into a
+    /// directory that already holds
     /// a backup of this database, it adds the commits made since, and
     /// [`restore`](crate::restore) can then reach any commit in between.
     /// It copies the commits already made while writes go on; writes wait
@@ -1438,6 +1444,12 @@ impl Database {
 
     pub(crate) fn core(&self) -> &Core {
         &self.inner.core
+    }
+
+    /// Tests only: run a checkpoint now, cutting the log.
+    #[cfg(all(test, feature = "content"))]
+    pub(crate) fn checkpoint_now(&self) -> Result<()> {
+        self.inner.core.checkpoint(&self.inner.engines, true)
     }
 
     /// The engines, for a shipment to find the keys its records need.
@@ -1801,7 +1813,9 @@ impl Database {
         // An empty record first, so the checkpoint drops every record
         // written before the seal, the newest one included.
         self.inner.core.seal_log(engines)?;
-        self.inner.core.checkpoint(engines, true)?;
+        // Waits for a first backup copying the log, which keeps its
+        // records until it is done.
+        self.inner.core.checkpoint_unpinned(engines)?;
         Ok(())
     }
 
@@ -1845,7 +1859,9 @@ impl Database {
             return Err(Error::invalid("compact", "called from inside a commit"));
         }
         self.inner.core.seal_log(engines)?;
-        self.inner.core.checkpoint(engines, true)?;
+        // Waits for a first backup copying the log, which keeps its
+        // records until it is done.
+        self.inner.core.checkpoint_unpinned(engines)?;
         let mut failed = None;
         engines.each(&mut |engine| {
             if let Err(err) = engine.compact() {

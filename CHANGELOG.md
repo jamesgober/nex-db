@@ -6,6 +6,36 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.52] - 2026-12-21
+
+The first backup into a directory copies while writes go on: writes wait only at its base and while it adds its last commits, as later backups already did.
+
+### Upgrading
+
+- A first backup this version writes has manifest format 2: its log starts below its base. 0.9.51 and earlier refuse to restore it or add to it, so restore it with this version or a later one. Backups earlier versions wrote restore and take later backups as before.
+- Nothing else changes on disk. Replicas and their primary can be upgraded in either order.
+
+### Added
+
+- `BackupInfo::held()`: how long writes waited for the backup.
+
+### Changed
+
+- A first backup copies while writes go on (`dev/PLAN.md` D-219). With checkpoints held off, it copies the files the last checkpoint wrote and keeps the log from its oldest record; it takes the last commit as its base, with writes waiting for a moment; it copies each store as it was at the base and then the log, while writes go on; and at the end writes wait while it adds the commits made meanwhile and copies the key files. While a store is copied, each write to it first keeps what its keys held at the base, so the copy reads them as they were: one store read per key the first time it is written during the copy, and memory for the values kept, at most 64 MiB for the whole backup. Past that the backup copies every store again with writes waiting, as a first backup did before. So does split auth's part, whose stores are in its own process. A checkpoint during the copy runs, and keeps the log records the copy still needs. Measured on Windows with a writer committing throughout, four runs each: at 10,000 pages of 4 KiB writes waited 7 to 55 ms, against 475 to 631 ms with the stores copied while writes wait; at 100,000 pages, 13 to 19 ms against 4.89 to 6.61 s. The backup takes longer, 6.4 to 8.2 s against 4.9 to 6.7 s at 100,000 pages, since it shares the disk with the commits and copies the log too.
+- A first backup's log starts with the records the database still kept, up to `checkpoint_every` of log before the base, so it takes up to that much more space. A restore reaches the base or any commit after it, as before.
+- `compact` and `encrypt_content` wait for a first backup that is copying the log, which keeps the log's records until it is done, so no record before them stays in the log.
+- A later backup copies the commits made while it copied, twice, each time reading only the records since the last, before writes wait: writes wait for the commits made during the last pass, not for all those made during the copy.
+
+### Fixed
+
+- A later backup into a directory whose last commit a checkpoint had dropped from the log read the whole log again with writes waiting, then failed with `Error::Invalid`. It now fails before writes wait, so the usual answer, a first backup into a new directory, no longer stalls writes twice.
+
+### Tests
+
+- A first backup taken while a writer commits after each page it reads restores to exactly its base, to exactly each commit made during the copy, and to the last commit acknowledged before it returned; a store created during the copy is rebuilt from the log. Others: a checkpoint during the copy, a backup past its memory cap, a format 1 backup taking a later backup, and the hold at one and ten times the size. Each fails with the change taken out: the restored database does not open without the kept values, the backup fails without the log kept, and writes wait for the whole copy, 278 ms and 1.42 s in a debug build, with the stores copied while writes wait.
+- A later backup the log moved past fails without freezing writes, and leaves its directory as it was.
+- The crash-point sweep of backups adds a first backup into a second directory (53 crash points), and the power-cut run on ext4 and XFS adds a workload with three backups, checking at each cut that the database and each directory's last returned backup restore every acknowledged commit.
+
 ## [0.9.51] - 2026-12-19
 
 The split auth process takes its part of the memory budget and serves audit export. The search index takes less than half the memory it did.
@@ -1273,7 +1303,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.51...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.52...HEAD
+[0.9.52]: https://github.com/jamesgober/nex-db/compare/v0.9.51...v0.9.52
 [0.9.51]: https://github.com/jamesgober/nex-db/compare/v0.9.50...v0.9.51
 [0.9.50]: https://github.com/jamesgober/nex-db/compare/v0.9.49...v0.9.50
 [0.9.49]: https://github.com/jamesgober/nex-db/compare/v0.9.48...v0.9.49

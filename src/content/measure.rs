@@ -517,3 +517,83 @@ fn measure_listing_pages() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A first backup's write hold at `MEASURE_N` pages of 4 KiB and at ten
+/// times that, with a writer committing while it runs: how long it took,
+/// how long writes waited (`BackupInfo::held`), and the longest commit the
+/// writer saw. Then the same first backups with every store copied while
+/// writes wait, as before 0.9.52, for comparison.
+#[test]
+fn measure_first_backup_hold() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let n = n() / 10;
+    let base = std::env::temp_dir().join(format!("nex-db-measure-bk-{}", std::process::id()));
+    let db = crate::Database::open(base.join("db")).unwrap();
+    let body = "m".repeat(4096);
+    let seed = |from: usize, to: usize| {
+        let mut done = from;
+        while done < to {
+            let batch = (to - done).min(500);
+            db.commit(|tx| {
+                for i in done..done + batch {
+                    let _ = tx.content().put(
+                        Entity::new("page")
+                            .field("body", body.as_str())
+                            .path(format!("/page/{i}")),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    };
+    let backup = |dir: &str, frozen: bool| {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut longest = Duration::ZERO;
+                let mut k = 0;
+                while !stop.load(Ordering::Acquire) {
+                    let began = Instant::now();
+                    let _ = db
+                        .content()
+                        .create(Entity::new("page").path(format!("/w/{dir}/{k}")))
+                        .unwrap();
+                    longest = longest.max(began.elapsed());
+                    k += 1;
+                }
+                longest
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            crate::backup::TEST_FROZEN.with(|f| f.set(frozen));
+            let began = Instant::now();
+            let info = db.backup(base.join(dir)).unwrap();
+            let took = began.elapsed();
+            crate::backup::TEST_FROZEN.with(|f| f.set(false));
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Release);
+            let longest = writer.join().unwrap();
+            println!(
+                "first backup {dir}{}: took {took:.2?}, held {:.2?}, longest commit {longest:.2?}",
+                if frozen {
+                    " (stores copied while writes wait)"
+                } else {
+                    ""
+                },
+                info.held()
+            );
+        });
+    };
+    seed(0, n);
+    println!("{n} pages of 4 KiB:");
+    backup("1x", false);
+    backup("1x-frozen", true);
+    seed(n, 10 * n);
+    println!("{} pages of 4 KiB:", 10 * n);
+    backup("10x", false);
+    backup("10x-frozen", true);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&base);
+}

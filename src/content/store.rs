@@ -130,6 +130,9 @@ pub(crate) struct Store {
     /// True once a read in this process found a plaintext value where the
     /// store seals one.
     plain_read: AtomicBool,
+    /// What the store's keys held when a backup's dump began, while one
+    /// runs: every write here goes through it.
+    priors: crate::engine::Priors,
 }
 
 impl Store {
@@ -150,6 +153,7 @@ impl Store {
             sealed_from: AtomicU64::new(u64::MAX),
             due: AtomicU8::new(0),
             plain_read: AtomicBool::new(false),
+            priors: crate::engine::Priors::default(),
         };
         if let Some(mark) = store.lsm.get(META_SEALED)? {
             let keys = store.keys().ok_or(Error::KeyUnavailable)?;
@@ -220,6 +224,11 @@ impl Store {
         &self.lsm
     }
 
+    /// What the store's keys held when a backup's dump began.
+    pub(crate) fn priors(&self) -> &crate::engine::Priors {
+        &self.priors
+    }
+
     /// The space's keys, when this process holds them.
     pub(crate) fn keys(&self) -> Option<Arc<SpaceKeys>> {
         self.keys
@@ -251,10 +260,10 @@ impl Store {
     pub(crate) fn mark_sealed(&self, from: Seq) -> Result<()> {
         let keys = self.keys().ok_or(Error::KeyUnavailable)?;
         let mark = keys.seal_value(META_SEALED, &from.to_le_bytes())?;
-        let mut batch = lsm_db::Batch::new();
+        let mut batch = crate::engine::NotedBatch::new();
         batch.put(META_SEALED, mark);
         crash_point!();
-        self.lsm.write(batch)?;
+        batch.write(&self.lsm, &self.priors)?;
         self.sealed_from.store(from, Ordering::Release);
         self.sealed.store(true, Ordering::Release);
         Ok(())
@@ -306,7 +315,7 @@ impl Store {
     /// Write `batch`, sealing the values that hold content.
     pub(crate) fn write(&self, batch: Batch) -> Result<()> {
         let keys = self.keys();
-        let mut out = lsm_db::Batch::new();
+        let mut out = crate::engine::NotedBatch::new();
         for (key, value) in batch.ops {
             match value {
                 Some(value) => match &keys {
@@ -319,8 +328,7 @@ impl Store {
                 None => out.delete(&key),
             }
         }
-        self.lsm.write(out)?;
-        Ok(())
+        out.write(&self.lsm, &self.priors)
     }
 
     fn opened(&self, pairs: lsm_db::Scan) -> Result<Pairs> {
@@ -417,7 +425,7 @@ impl Store {
         // The keys may have changed since the scan (a re-key), and the
         // values with them (an apply): read both again.
         let keys = self.keys().ok_or(Error::KeyUnavailable)?;
-        let mut out = lsm_db::Batch::new();
+        let mut out = crate::engine::NotedBatch::new();
         let mut count = 0;
         let mut plain = false;
         for key in stale {
@@ -445,7 +453,7 @@ impl Store {
         }
         if count > 0 {
             crash_point!();
-            self.lsm.write(out)?;
+            out.write(&self.lsm, &self.priors)?;
             if record {
                 self.took_due(due);
             }

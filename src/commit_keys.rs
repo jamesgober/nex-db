@@ -29,7 +29,9 @@ use std::{
     },
 };
 
-use lsm_db::{Batch, Lsm, LsmConfig};
+use lsm_db::{Lsm, LsmConfig};
+
+use crate::engine::NotedBatch as Batch;
 
 use crate::{
     core::{
@@ -87,6 +89,9 @@ pub(crate) struct CommitKeys {
     dir: PathBuf,
     collection: u32,
     store: Lsm,
+    /// What the store's keys held when a backup's dump began, while one
+    /// runs: every write to the store goes through it.
+    priors: crate::engine::Priors,
     /// How long a key is kept, in ms.
     window_ms: u64,
     applied: AtomicU64,
@@ -118,6 +123,7 @@ impl CommitKeys {
             dir: dir.to_path_buf(),
             collection,
             store,
+            priors: crate::engine::Priors::default(),
             window_ms,
             applied: AtomicU64::new(applied),
             durable: AtomicU64::new(applied),
@@ -166,7 +172,7 @@ impl CommitKeys {
             }
         }
         if dropped > 0 {
-            self.store.write(batch)?;
+            batch.write(&self.store, &self.priors)?;
         }
         Ok(())
     }
@@ -221,7 +227,7 @@ impl Engine for CommitKeys {
         batch.put(key_row(&digest), &value);
         batch.put(expiry_row(time_ms, &digest), []);
         batch.put(META_APPLIED, seq.to_le_bytes());
-        self.store.write(batch)?;
+        batch.write(&self.store, &self.priors)?;
         self.applied.store(seq, Ordering::Release);
         Ok(())
     }
@@ -237,7 +243,7 @@ impl Engine for CommitKeys {
             let mark = upto.max(self.applied.load(Ordering::Acquire));
             let mut batch = Batch::new();
             batch.put(META_APPLIED, mark.to_le_bytes());
-            self.store.write(batch)?;
+            batch.write(&self.store, &self.priors)?;
             self.applied.store(mark, Ordering::Release);
             mark
         };
@@ -273,6 +279,25 @@ impl Engine for CommitKeys {
 
     fn backup(&self, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
         crate::engine::dump_store(&self.store, &self.dir, out)
+    }
+
+    fn dumps_live(&self) -> bool {
+        true
+    }
+
+    fn begin_dump(&self, token: u64, kept: &std::sync::Arc<crate::engine::Kept>) -> bool {
+        self.priors.begin(token, kept)
+    }
+
+    fn backup_stores(&self, token: u64, out: &mut dyn crate::engine::BackupSink) -> Result<()> {
+        if !self.priors.runs(token) {
+            return Ok(());
+        }
+        crate::engine::dump_store_at_base(&self.store, &self.priors, token, &self.dir, out)
+    }
+
+    fn end_dump(&self, token: u64) {
+        self.priors.end(token);
     }
 }
 

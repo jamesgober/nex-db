@@ -59,8 +59,13 @@ use crate::{
     feed::Change,
 };
 
+mod kept;
 #[cfg(test)]
 mod toy;
+
+pub(crate) use kept::Kept;
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) use kept::{NotedBatch, Priors};
 
 /// A fixed engine id. Never reused. Ids 0 to 127 fit the log record's engine
 /// mask.
@@ -150,8 +155,38 @@ pub(crate) fn dump_store(
     dir: &std::path::Path,
     out: &mut dyn BackupSink,
 ) -> Result<()> {
+    dump_pages(store, dir, out, None)
+}
+
+/// As [`dump_store`], while writes go on: each page is read as the store
+/// held it when the dump of the backup `token` began (see [`Priors`]).
+///
+/// # Errors
+///
+/// As [`dump_store`], and [`kept::over_cap`] when the store's writes since the
+/// start kept more than the backup allows.
+#[cfg(any(feature = "auth", feature = "content"))]
+pub(crate) fn dump_store_at_base(
+    store: &lsm_db::Lsm,
+    priors: &Priors,
+    token: u64,
+    dir: &std::path::Path,
+    out: &mut dyn BackupSink,
+) -> Result<()> {
+    dump_pages(store, dir, out, Some((priors, token)))
+}
+
+#[cfg(any(feature = "auth", feature = "content"))]
+fn dump_pages(
+    store: &lsm_db::Lsm,
+    dir: &std::path::Path,
+    out: &mut dyn BackupSink,
+    base: Option<(&Priors, u64)>,
+) -> Result<()> {
     let mut pages = Pages {
         store,
+        base,
+        dir,
         page: Vec::new().into_iter(),
         after: None,
         limit: 64,
@@ -174,6 +209,10 @@ pub(crate) const DUMP_PAGE_BYTES: usize = 8 << 20;
 #[cfg(any(feature = "auth", feature = "content"))]
 struct Pages<'a> {
     store: &'a lsm_db::Lsm,
+    /// For a dump while writes go on: the store's kept values and the
+    /// backup's token.
+    base: Option<(&'a Priors, u64)>,
+    dir: &'a std::path::Path,
     page: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
     /// The last key returned: the next page starts after it.
     after: Option<Vec<u8>>,
@@ -197,8 +236,9 @@ impl Iterator for Pages<'_> {
             if self.done {
                 return None;
             }
-            let from = match self.after.take() {
-                Some(key) => std::ops::Bound::Excluded(key),
+            let before = self.after.take();
+            let from = match &before {
+                Some(key) => std::ops::Bound::Excluded(key.clone()),
                 None => std::ops::Bound::Unbounded,
             };
             let page: Vec<_> = match self
@@ -212,12 +252,34 @@ impl Iterator for Pages<'_> {
                     return None;
                 }
             };
+            #[cfg(test)]
+            dump_hook::page_read(self.dir);
+            #[cfg(not(test))]
+            let _ = self.dir;
             self.done = page.len() < self.limit;
             self.after = page.last().map(|(key, _)| key.clone());
             let bytes: usize = page.iter().map(|(k, v)| k.len() + v.len()).sum();
             self.read = (self.read.0 + page.len(), self.read.1 + bytes);
             let average = (self.read.1 / self.read.0.max(1)).max(1);
             self.limit = (DUMP_PAGE_BYTES / average).clamp(16, 1024);
+            let page = match self.base {
+                None => page,
+                Some((priors, token)) => {
+                    let through = if self.done {
+                        None
+                    } else {
+                        self.after.as_deref()
+                    };
+                    match priors.as_at_base(token, page, before.as_deref(), through) {
+                        Ok(page) => page,
+                        Err(err) => {
+                            self.failed = Some(err);
+                            self.done = true;
+                            return None;
+                        }
+                    }
+                }
+            };
             self.page = page.into_iter();
         }
     }
@@ -247,6 +309,57 @@ pub(crate) fn compaction_failure(
             failures: 0,
             error: crate::Error::storage("compacting a store in the background", err),
         });
+    }
+}
+
+/// A call made after each page a dump reads, set by a test for the stores
+/// under one directory: the place to commit, checkpoint, or stop while a
+/// backup copies.
+#[cfg(all(test, any(feature = "auth", feature = "content")))]
+pub(crate) mod dump_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnMut(&Path) + Send>;
+
+    static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// Call `hook` after each page read from a store under `root`.
+    #[cfg_attr(not(feature = "content"), allow(dead_code))]
+    pub(crate) fn set(root: &Path, hook: impl FnMut(&Path) + Send + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((root.to_path_buf(), Box::new(hook)));
+    }
+
+    /// Remove the hooks for stores under `root`.
+    #[cfg_attr(not(feature = "content"), allow(dead_code))]
+    pub(crate) fn clear(root: &Path) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(r, _)| r != root);
+    }
+
+    pub(super) fn page_read(dir: &Path) {
+        // Taken out while it runs, so the hook may back up or commit.
+        let taken = {
+            let mut hooks = HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(root, _)| dir.starts_with(root))
+                .map(|i| hooks.remove(i))
+        };
+        if let Some((root, mut hook)) = taken {
+            hook(dir);
+            HOOKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((root, hook));
+        }
     }
 }
 
@@ -482,6 +595,55 @@ pub(crate) trait Engine: Send + Sync {
         let _ = out;
         Ok(())
     }
+
+    /// True when a first backup can copy this engine while writes go on:
+    /// its stores are in this process ([`begin_dump`](Self::begin_dump)).
+    /// An engine that cannot is copied with [`backup`](Self::backup) while
+    /// writes are held.
+    fn dumps_live(&self) -> bool {
+        false
+    }
+
+    /// Start the dump of this engine's stores for the backup `token`:
+    /// from now until [`end_dump`](Self::end_dump), every write to them
+    /// keeps first what its keys held, so
+    /// [`backup_stores`](Self::backup_stores) reads them as they are now.
+    /// Called with writes frozen. False when the engine cannot, or another
+    /// backup's dump runs.
+    fn begin_dump(&self, token: u64, kept: &std::sync::Arc<Kept>) -> bool {
+        let _ = (token, kept);
+        false
+    }
+
+    /// Hand a first backup the files this engine writes at its checkpoints
+    /// (not its stores, nor its key files), with checkpoints held off while
+    /// commits go on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when a file cannot be copied.
+    fn backup_files(&self, out: &mut dyn BackupSink) -> Result<()> {
+        let _ = out;
+        Ok(())
+    }
+
+    /// Hand a first backup each store as it was when the dump of `token`
+    /// began, while writes go on. Nothing for a store whose dump does not
+    /// run.
+    ///
+    /// # Errors
+    ///
+    /// As [`backup`](Self::backup), and [`Error::Invalid`] when the writes
+    /// since the start kept more than the backup allows.
+    fn backup_stores(&self, token: u64, out: &mut dyn BackupSink) -> Result<()> {
+        let _ = (token, out);
+        Ok(())
+    }
+
+    /// End the dump of `token`, if it runs here.
+    fn end_dump(&self, token: u64) {
+        let _ = token;
+    }
 }
 
 /// Where an engine's files go in a backup.
@@ -701,6 +863,8 @@ mod dump_tests {
         let mut sizes = Vec::new();
         let mut pages = super::Pages {
             store: &store,
+            base: None,
+            dir: &dir,
             page: Vec::new().into_iter(),
             after: None,
             limit: 64,

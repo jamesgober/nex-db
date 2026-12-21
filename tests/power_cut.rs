@@ -53,6 +53,13 @@ const COMMITS: u64 = 24;
 /// runs many times while commits go on.
 const CHECKPOINT_EVERY: u64 = 2048;
 
+/// The checkpoint size of [`backup_workload`]: more log than that
+/// workload writes, so no checkpoint drops a backup directory's last record.
+const BACKUP_CHECKPOINT_EVERY: u64 = 64 << 20;
+
+/// How many commits the second writer of [`backup_workload`] makes at most.
+const SECOND_WRITER_COMMITS: u64 = 400;
+
 fn kernel(name: &str) -> Kernel {
     let var =
         |v: &str| PathBuf::from(std::env::var_os(v).unwrap_or_else(|| panic!("{v} is not set")));
@@ -242,24 +249,29 @@ fn commit_one(db: &Database, password: &nex_db::HashedPassword, i: u64) -> nex_d
     })
 }
 
-/// Commits as in [`workload`] with a second writer and the checkpoint
-/// thread running, and backups between them: a first backup into `b1`,
-/// a later one into it, and a first backup into `b2`. Acknowledges each
-/// commit, and each backup once it returns.
+/// Commits as in [`workload`] with a second writer, and backups between
+/// them: a first backup into `b1`, a later one into it, and a first backup
+/// into `b2`. Acknowledges each commit, and each backup once it returns.
+///
+/// The log is checkpointed only past [`BACKUP_CHECKPOINT_EVERY`], so the
+/// later backup into `b1` still finds that directory's last record in the
+/// log; a checkpoint during a backup is tested in the library's unit tests.
+/// The second writer stops after [`SECOND_WRITER_COMMITS`] commits to keep
+/// the recorded run short, and is stopped and joined whatever the steps
+/// return, so no open file is left on the file system under test.
 fn backup_workload(root: &Path, acks: &mut Acks<Step>) -> std::io::Result<()> {
     let db = Arc::new(
         Database::builder(root.join("db"))
-            .checkpoint_every(CHECKPOINT_EVERY)
+            .checkpoint_every(BACKUP_CHECKPOINT_EVERY)
             .open()
             .map_err(io)?,
     );
-    let password = db.auth().hash_password("power cut password").map_err(io)?;
     let stop = Arc::new(AtomicBool::new(false));
     let other = {
         let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
         std::thread::spawn(move || -> nex_db::Result<()> {
             let mut n = 0u64;
-            while !stop.load(Ordering::Acquire) {
+            while n < SECOND_WRITER_COMMITS && !stop.load(Ordering::Acquire) {
                 db.commit(|tx| {
                     let rid = tx.content().create(
                         Entity::new("note")
@@ -274,23 +286,36 @@ fn backup_workload(root: &Path, acks: &mut Acks<Step>) -> std::io::Result<()> {
             Ok(())
         })
     };
+    let steps = backup_steps(&db, root, acks);
+    stop.store(true, Ordering::Release);
+    let joined = other
+        .join()
+        .map_err(|_| std::io::Error::other("the second writer panicked"))
+        .and_then(|done| {
+            done.map_err(|e| std::io::Error::other(format!("the second writer: {e}")))
+        });
+    drop(db);
+    steps.and(joined)
+}
+
+/// The commits and backups of [`backup_workload`], each acknowledged.
+fn backup_steps(db: &Database, root: &Path, acks: &mut Acks<Step>) -> std::io::Result<()> {
+    let password = db.auth().hash_password("power cut password").map_err(io)?;
     let mut commits = 0;
     for (dir, after) in [("b1", 4), ("b1", 3), ("b2", 3), ("", 2)] {
         for _ in 0..after {
-            let ack = commit_one(&db, &password, commits as u64).map_err(io)?;
+            let ack = commit_one(db, &password, commits as u64)
+                .map_err(|e| std::io::Error::other(format!("commit {commits}: {e}")))?;
             acks.push(Step::Commit(ack));
             commits += 1;
         }
         if !dir.is_empty() {
-            let _ = db.backup(root.join(dir)).map_err(io)?;
+            let _ = db.backup(root.join(dir)).map_err(|e| {
+                std::io::Error::other(format!("backup into {dir} after {commits} commits: {e}"))
+            })?;
             acks.push(Step::Backup { dir, commits });
         }
     }
-    stop.store(true, Ordering::Release);
-    other
-        .join()
-        .map_err(|_| std::io::Error::other("the second writer panicked"))?
-        .map_err(io)?;
     Ok(())
 }
 

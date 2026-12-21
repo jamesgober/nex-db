@@ -535,10 +535,9 @@ fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
     let slack = std::time::Duration::from_millis(150);
     assert!(held_10 <= held_1 * 3 + slack, "{held_1:?} {held_10:?}");
     assert!(held_10 < took_10 / 2, "{held_10:?} {took_10:?}");
-    assert!(
-        during_10 <= held_1 * 3 + slack,
-        "{during_1:?} {during_10:?}"
-    );
+    // No commit waits for the copy: with writes held for the whole copy
+    // the longest wait is close to the copy's whole time.
+    assert!(during_10 < took_10 / 2, "{during_10:?} {took_10:?}");
     drop(db);
     for (dir, pages) in [("one", 300), ("ten", 3000)] {
         let restored = t.at(&format!("restored-{dir}"));

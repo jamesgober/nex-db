@@ -8,6 +8,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Changed
 
+- lsm-db 1.15. Its background compaction can be paced; nex-db leaves it unpaced, since pacing it at 16 to 64 MiB/s did not change how long commits waited after bulk writes on GitHub's Linux runner (`dev/PLAN.md` D-222).
 - A first backup writes its store dumps at 128 MiB/s at most while writes go on, with one sync at the end of each, as before (`dev/PLAN.md` D-221). Unpaced, a large dump fills the operating system's cache and commits' log syncs wait behind it. On GitHub's Linux runner at 100,000 pages of 4 KiB, commits during the backup had p99 1.1 to 1.3 ms against 3.2 to 60 ms unpaced, and two to six times as many went through; the dumps took about 7 s against 3 s. A dump made with writes held is not paced.
 
 ## [0.9.52] - 2026-12-21

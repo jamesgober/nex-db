@@ -66,6 +66,73 @@ thread_local! {
     pub(crate) static TEST_FROZEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The most bytes per second a first backup writes its store dumps at
+/// while writes go on (D-221). Written as fast as it can go, a dump of
+/// several hundred MiB fills the operating system's cache, and its one
+/// sync at the end then competes with every commit's log sync; paced,
+/// most of it reaches the disk as it is written. A dump made with writes
+/// held is never paced.
+const DUMP_RATE: u64 = 128 * 1024 * 1024;
+
+/// Measurements only: the rate store dumps made while writes go on are
+/// written at, in bytes per second (0: as fast as they go).
+#[cfg(test)]
+pub(crate) static TEST_DUMP_RATE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DUMP_RATE);
+
+/// Measurements only: the bytes every store dump wrote.
+#[cfg(test)]
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+pub(crate) static TEST_DUMP_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The rate a store dump made while writes go on is written at, in bytes
+/// per second, if paced.
+fn dump_rate() -> Option<u64> {
+    #[cfg(test)]
+    let rate = TEST_DUMP_RATE.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    let rate = DUMP_RATE;
+    (rate > 0).then_some(rate)
+}
+
+/// Keeps a stream of writes at or under a rate: after every MiB it sleeps
+/// until the bytes written so far are due at that rate.
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+struct Pace {
+    rate: Option<u64>,
+    began: Instant,
+    bytes: u64,
+    unchecked: u64,
+}
+
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+impl Pace {
+    fn new(rate: Option<u64>) -> Self {
+        Self {
+            rate,
+            began: Instant::now(),
+            bytes: 0,
+            unchecked: 0,
+        }
+    }
+
+    fn wrote(&mut self, n: u64) {
+        self.bytes += n;
+        self.unchecked += n;
+        let Some(rate) = self.rate else { return };
+        if self.unchecked < 1 << 20 {
+            return;
+        }
+        self.unchecked = 0;
+        let due = Duration::from_secs_f64(self.bytes as f64 / rate as f64);
+        if let Some(ahead) = due.checked_sub(self.began.elapsed()) {
+            span!("bk.dump.pace");
+            std::thread::sleep(ahead);
+        }
+    }
+}
+
 /// The memory a first backup's dump may keep.
 fn dump_cap() -> usize {
     #[cfg(test)]
@@ -299,6 +366,8 @@ pub(crate) struct Sink<'a> {
     items: Vec<(u8, String)>,
     /// A later backup: only key files are copied.
     keys_only: bool,
+    /// The rate store dumps are written at: only while writes go on.
+    rate: Option<u64>,
 }
 
 #[cfg(feature = "split-auth")]
@@ -311,6 +380,7 @@ impl<'a> Sink<'a> {
             base,
             items: Vec::new(),
             keys_only,
+            rate: None,
         }
     }
 
@@ -373,9 +443,14 @@ impl BackupSink for Sink<'_> {
         let dump = CommitLog::open(&under(&self.base, &format!("{rel}.dump")))?;
         {
             span!("bk.dump.write");
+            let mut pace = Pace::new(self.rate);
             for (key, value) in pairs {
-                dump.append(&encode_pair(&key, &value)?)?;
+                let pair = encode_pair(&key, &value)?;
+                dump.append(&pair)?;
+                pace.wrote(pair.len() as u64);
             }
+            #[cfg(test)]
+            let _ = TEST_DUMP_BYTES.fetch_add(pace.bytes, Ordering::Relaxed);
         }
         {
             span!("bk.dump.sync");
@@ -471,6 +546,7 @@ pub(crate) fn backup(
         base: to.join(BASE),
         items: manifest.items,
         keys_only: true,
+        rate: None,
     };
     let mut failed = None;
     engines.each(&mut |engine| {
@@ -582,6 +658,7 @@ fn first_backup(
         base: to.join(BASE),
         items: Vec::new(),
         keys_only: false,
+        rate: None,
     };
     let key = root.join("auth").join(crate::core::keys::KEY_FILE);
     let holds_key = key.exists();
@@ -633,7 +710,9 @@ fn first_backup(
     engines.each(&mut |engine| {
         if failed.is_none() {
             span!("bk.3.stores");
+            sink.rate = dump_rate();
             failed = engine.backup_stores(token, &mut sink).err();
+            sink.rate = None;
             // Its writes need keep nothing more.
             engine.end_dump(token);
             crash_point!();
@@ -779,6 +858,7 @@ fn frozen_first(
         base: to.join(BASE),
         items: Vec::new(),
         keys_only: false,
+        rate: None,
     };
     sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
     sink.file(key_check)?;

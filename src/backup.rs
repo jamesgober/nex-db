@@ -72,6 +72,22 @@ thread_local! {
 pub(crate) static TEST_DUMP_RATE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Measurements only: the store dump bytes written between syncs (0: one
+/// sync at the end).
+#[cfg(test)]
+pub(crate) static TEST_DUMP_SYNC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The store dump bytes written between syncs, if it syncs before its end.
+fn dump_sync_every() -> Option<u64> {
+    #[cfg(test)]
+    match TEST_DUMP_SYNC.load(Ordering::Relaxed) {
+        0 => {}
+        every => return Some(every),
+    }
+    None
+}
+
 /// Measurements only: the bytes every store dump wrote.
 #[cfg(test)]
 pub(crate) static TEST_DUMP_BYTES: std::sync::atomic::AtomicU64 =
@@ -430,10 +446,18 @@ impl BackupSink for Sink<'_> {
         {
             span!("bk.dump.write");
             let mut pace = Pace::new(dump_rate());
+            let every = dump_sync_every().unwrap_or(u64::MAX);
+            let mut unsynced = 0u64;
             for (key, value) in pairs {
                 let pair = encode_pair(&key, &value)?;
                 dump.append(&pair)?;
                 pace.wrote(pair.len() as u64);
+                unsynced += pair.len() as u64;
+                if unsynced >= every {
+                    span!("bk.dump.part_sync");
+                    dump.sync()?;
+                    unsynced = 0;
+                }
             }
             #[cfg(test)]
             let _ = TEST_DUMP_BYTES.fetch_add(pace.bytes, Ordering::Relaxed);

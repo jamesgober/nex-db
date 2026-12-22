@@ -14,10 +14,11 @@ env:
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # The measurement to run, and its settings (`MEASURE_*` variables).
-  MEASURE_TEST: measure_slow_commits_during_first_backup
+  MEASURE_TEST: measure_commits_after_bulk_writes
   MEASURE_N: "100000"
-  MEASURE_ROUNDS: "3"
-  MEASURE_DUMP_RATES: "0,128"
+  MEASURE_ROUNDS: "2"
+  MEASURE_BURST: "51200"
+  MEASURE_COMPACTION_RATES: "0,16,32,64"
 
 jobs:
   measure:

@@ -82,6 +82,7 @@ pub(crate) static TEST_DUMP_RATE: std::sync::atomic::AtomicU64 =
 
 /// Measurements only: the bytes every store dump wrote.
 #[cfg(test)]
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 pub(crate) static TEST_DUMP_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -97,6 +98,7 @@ fn dump_rate() -> Option<u64> {
 
 /// Keeps a stream of writes at or under a rate: after every MiB it sleeps
 /// until the bytes written so far are due at that rate.
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 struct Pace {
     rate: Option<u64>,
     began: Instant,
@@ -104,6 +106,7 @@ struct Pace {
     unchecked: u64,
 }
 
+#[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 impl Pace {
     fn new(rate: Option<u64>) -> Self {
         Self {

@@ -39,6 +39,26 @@ pub(crate) const DEFAULT_BUDGET: usize = crate::db::DEFAULT_MEMORY_BUDGET;
 /// The smallest budget; a smaller one is raised to it.
 pub(crate) const MIN_BUDGET: usize = 4 * 1024 * 1024;
 
+/// The bytes per second each store's background compaction writes at
+/// most (lsm-db's `compaction_rate`); 0: as fast as it can.
+const COMPACTION_RATE: u64 = 0;
+
+/// Measurements only: the compaction rate stores opened from now on take,
+/// in bytes per second; `u64::MAX`: [`COMPACTION_RATE`].
+#[cfg(test)]
+pub(crate) static TEST_COMPACTION_RATE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The compaction rate a store opens with.
+fn compaction_rate() -> u64 {
+    #[cfg(test)]
+    match TEST_COMPACTION_RATE.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => {}
+        rate => return rate,
+    }
+    COMPACTION_RATE
+}
+
 /// The part of the budget an auth process takes: a quarter.
 #[cfg(feature = "split-auth")]
 const AUTH_PROCESS_PART: usize = 4;
@@ -140,6 +160,7 @@ impl Budget {
             .cache_index(true)
             .memtable_capacity(shares.write_buffer)
             .secure_delete(true)
+            .compaction_rate(compaction_rate())
     }
 
     /// How a content store opens: as [`store_config`](Self::store_config),

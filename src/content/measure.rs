@@ -806,3 +806,155 @@ fn measure_slow_commits_during_first_backup() {
     drop(db);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Commits and reads right after a burst of bulk writes, while the stores'
+/// background compaction runs, at each compaction rate in
+/// `MEASURE_COMPACTION_RATES` (MiB/s, 0: unpaced; default "0,16,32,64").
+/// The database holds `MEASURE_N` pages of 4 KiB; each run reopens it with
+/// the rate, writes `MEASURE_BURST` more pages (default 51,200: 200 MiB),
+/// then for 10 s a writer commits, a reader resolves random paths, and a
+/// probe writes and syncs 128 bytes to a file of its own every 10 ms, so a
+/// wait of the disk shows on it too. `MEASURE_ROUNDS` rounds (default 3).
+#[test]
+fn measure_commits_after_bulk_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let env = |name: &str, default: usize| -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let n = n();
+    let rounds = env("MEASURE_ROUNDS", 3);
+    let burst = env("MEASURE_BURST", 51_200);
+    let rates: Vec<u64> = std::env::var("MEASURE_COMPACTION_RATES")
+        .unwrap_or_else(|_| "0,16,32,64".into())
+        .split(',')
+        .filter_map(|r| r.trim().parse().ok())
+        .collect();
+    let base = std::env::temp_dir().join(format!("nex-db-measure-bulk-{}", std::process::id()));
+    let body = "m".repeat(4096);
+    let write = |db: &crate::Database, from: usize, to: usize| {
+        let mut done = from;
+        while done < to {
+            let batch = (to - done).min(500);
+            db.commit(|tx| {
+                for i in done..done + batch {
+                    let _ = tx.content().put(
+                        Entity::new("page")
+                            .field("body", body.as_str())
+                            .path(format!("/page/{i}")),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    };
+    let quantiles = |mut v: Vec<Duration>| -> (Duration, Duration) {
+        v.sort();
+        let p99 = v
+            .get(v.len().saturating_sub(1) * 99 / 100)
+            .copied()
+            .unwrap_or_default();
+        (p99, v.last().copied().unwrap_or_default())
+    };
+    {
+        let db = crate::Database::open(base.join("db")).unwrap();
+        write(&db, 0, n);
+    }
+    println!("{n} pages of 4 KiB, then {burst} more before each run:");
+    let mut pages = n;
+    let mut k = 0usize;
+    for round in 0..rounds {
+        for &rate in &rates {
+            crate::budget::TEST_COMPACTION_RATE.store(rate << 20, Ordering::Relaxed);
+            let db = crate::Database::open(base.join("db")).unwrap();
+            let began = Instant::now();
+            write(&db, pages, pages + burst);
+            let wrote = began.elapsed();
+            pages += burst;
+            let stop = AtomicBool::new(false);
+            let (commits, reads, probes) = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let mut commits = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let began = Instant::now();
+                        let _ = db
+                            .content()
+                            .create(Entity::new("page").path(format!("/w/{k}")))
+                            .unwrap();
+                        commits.push(began.elapsed());
+                        k += 1;
+                    }
+                    commits
+                });
+                // Every read counts toward the longest; every 64th is kept
+                // for the p99, so the samples stay small.
+                let reader = scope.spawn(|| {
+                    let mut reads = Vec::new();
+                    let (mut total, mut longest) = (0usize, Duration::ZERO);
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ pages as u64;
+                    while !stop.load(Ordering::Acquire) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let path = format!("/page/{}", x % pages as u64);
+                        let began = Instant::now();
+                        let found = db.content().resolve(crate::DEFAULT_SITE, &path).unwrap();
+                        let took = began.elapsed();
+                        assert!(found.is_some());
+                        longest = longest.max(took);
+                        if total % 64 == 0 {
+                            reads.push(took);
+                        }
+                        total += 1;
+                    }
+                    reads.push(longest);
+                    (reads, total)
+                });
+                let probe = scope.spawn(|| {
+                    use std::io::Write;
+                    let mut file = std::fs::File::create(base.join("probe")).unwrap();
+                    let mut probes = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let began = Instant::now();
+                        file.write_all(&[0u8; 128]).unwrap();
+                        file.sync_data().unwrap();
+                        probes.push(began.elapsed());
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    probes
+                });
+                std::thread::sleep(Duration::from_secs(10));
+                stop.store(true, Ordering::Release);
+                (
+                    writer.join().unwrap(),
+                    reader.join().unwrap(),
+                    probe.join().unwrap(),
+                )
+            });
+            let (reads, read_count) = reads;
+            let count = (commits.len(), read_count);
+            let (c99, cmax) = quantiles(commits);
+            let (r99, rmax) = quantiles(reads);
+            let (p99, pmax) = quantiles(probes);
+            let label = if rate == 0 {
+                "unpaced".to_owned()
+            } else {
+                format!("{rate} MiB/s")
+            };
+            println!(
+                "round {round} compaction {label}: burst written in {wrote:.2?}; \
+                 {} commits, p99 {c99:.2?}, longest {cmax:.2?}; \
+                 {} reads, p99 {r99:.2?}, longest {rmax:.2?}; \
+                 probe p99 {p99:.2?}, longest {pmax:.2?}",
+                count.0, count.1
+            );
+            drop(db);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

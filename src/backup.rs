@@ -263,6 +263,7 @@ fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
 /// Copy `from` to `to` and sync it; through a temporary file and a rename,
 /// so `to` is the old file or the new one.
 fn copy_synced(from: &Path, to: &Path) -> Result<()> {
+    span!("bk.copy_file");
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
     }
@@ -370,10 +371,16 @@ impl BackupSink for Sink<'_> {
         }
         let rel = relative(self.root, dir)?;
         let dump = CommitLog::open(&under(&self.base, &format!("{rel}.dump")))?;
-        for (key, value) in pairs {
-            dump.append(&encode_pair(&key, &value)?)?;
+        {
+            span!("bk.dump.write");
+            for (key, value) in pairs {
+                dump.append(&encode_pair(&key, &value)?)?;
+            }
         }
-        dump.sync()?;
+        {
+            span!("bk.dump.sync");
+            dump.sync()?;
+        }
         self.items.push((ITEM_STORE, rel));
         Ok(())
     }
@@ -580,6 +587,7 @@ fn first_backup(
     let holds_key = key.exists();
     // 1. The files checkpoints write, and the log pinned at its start.
     let (from, pin) = {
+        span!("bk.1.files");
         let _checkpoints = core.hold_checkpoints();
         let from = core
             .log_start()?
@@ -606,6 +614,7 @@ fn first_backup(
     // 2. The base.
     let mut whole: Vec<usize> = Vec::new();
     let (base, mut held) = {
+        span!("bk.2.base");
         let started = Instant::now();
         let frozen = core.freeze()?;
         engines.each(&mut |engine| {
@@ -623,6 +632,7 @@ fn first_backup(
     let mut failed = None;
     engines.each(&mut |engine| {
         if failed.is_none() {
+            span!("bk.3.stores");
             failed = engine.backup_stores(token, &mut sink).err();
             // Its writes need keep nothing more.
             engine.end_dump(token);
@@ -646,16 +656,24 @@ fn first_backup(
     }
     // 4. The log from its pinned start, while writes go on.
     let archive = CommitLog::open(&to.join(ARCHIVE))?;
-    let mut tail = copy_log(core, &archive, from, core.visible())?;
+    let mut tail = {
+        span!("bk.4.log");
+        copy_log(core, &archive, from, core.visible())?
+    };
     // Catch up while writes go on: each pass reads only the records
     // committed since the last, so the hold below adds only the few
     // committed during the last pass.
     for _ in 0..2 {
+        span!("bk.4.catch_up");
         copy_durable(core, &archive, &mut tail, core.visible())?;
     }
-    archive.sync()?;
+    {
+        span!("bk.4.sync");
+        archive.sync()?;
+    }
     crash_point!();
     // 5. The last records, with writes held.
+    span!("bk.5.tail");
     let started = Instant::now();
     let frozen = core.freeze()?;
     let last = frozen.last();
@@ -687,6 +705,7 @@ fn first_backup(
     drop(frozen);
     held += started.elapsed();
     drop(pin);
+    span!("bk.6.manifest");
     let manifest = Manifest {
         base,
         from,

@@ -556,14 +556,22 @@ impl Core {
     pub(crate) fn freeze(&self) -> Result<Frozen<'_>> {
         #[cfg(test)]
         let _ = self.freezes.fetch_add(1, Ordering::Relaxed);
-        let checkpointing = self
-            .checkpointing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let commit = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
+        let checkpointing = {
+            span!("freeze.checkpointing");
+            self.checkpointing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let commit = {
+            span!("freeze.commit");
+            self.commit.lock().unwrap_or_else(PoisonError::into_inner)
+        };
         let last = commit.last;
         // A commit in flight applies without the sequencer lock.
-        self.order.wait_visible(last);
+        {
+            span!("freeze.visible");
+            self.order.wait_visible(last);
+        }
         if self.halted() {
             return Err(halted_error());
         }
@@ -625,6 +633,7 @@ impl Core {
         if self.halted() {
             return Err(halted_error());
         }
+        span!("checkpoint");
         #[cfg(test)]
         self.pause_checkpoint();
         // Crash tests only: a checkpoint that starts late, as on a loaded
@@ -645,6 +654,7 @@ impl Core {
         let mut failed = None;
         engines.each(&mut |engine| {
             crash_point!();
+            span!("checkpoint.engine");
             match engine.checkpoint(upto) {
                 Ok(mark) => floor = floor.min(mark),
                 Err(err) => failed = failed.take().or(Some(err)),
@@ -674,6 +684,7 @@ impl Core {
             // stores flushed.
             #[cfg(nex_plant = "trim_past_checkpoint")]
             let floor = self.visible();
+            span!("checkpoint.truncate");
             if let Err(err) = self.truncate_held(floor) {
                 self.order.halt();
                 self.mark_if_disk(&err);
@@ -782,6 +793,7 @@ impl Core {
         if self.checkpoint_due.wake() && since < every.saturating_mul(CHECKPOINT_BEHIND) {
             return;
         }
+        span!("commit.checkpoint");
         // Another commit is already checkpointing: leave it to that one.
         if let Ok(one) = self.checkpointing.try_lock() {
             let _ = self.checkpoint_locked(engines, true, &one);
@@ -870,6 +882,7 @@ impl Core {
         staged: &[&dyn Staged],
         readers: &[&dyn Staged],
     ) -> std::result::Result<Seq, Attempt> {
+        span!("commit");
         let snapshot = snapshot.into();
         let (seq, bytes) = self.sequence(engines, kind, snapshot.seq(), staged, readers)?;
         let result = self.complete(engines, seq, &bytes);
@@ -879,7 +892,10 @@ impl Core {
         if result.is_ok() {
             // The transaction is done reading: its own snapshot does not
             // hold back the watermark.
-            self.reclaim_past(engines, snapshot.registered());
+            {
+                span!("commit.reclaim");
+                self.reclaim_past(engines, snapshot.registered());
+            }
             self.maybe_checkpoint(engines);
         }
         result.map(|()| seq).map_err(Attempt::Failed)
@@ -895,7 +911,10 @@ impl Core {
         staged: &[&dyn Staged],
         readers: &[&dyn Staged],
     ) -> std::result::Result<(Seq, Arc<[u8]>), Attempt> {
-        let mut state = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = {
+            span!("commit.lock");
+            self.commit.lock().unwrap_or_else(PoisonError::into_inner)
+        };
         if let Some(err) = engines.failed() {
             self.order.halt();
             return Err(Attempt::Failed(err));
@@ -983,17 +1002,26 @@ impl Core {
         if outage::failpoint::hit("nex.commit.slow").is_err() {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        self.order
-            .make_durable(seq, |batch| {
-                batch
-                    .iter()
-                    .try_for_each(|(_, bytes)| self.log.append(bytes))
-                    .and_then(|()| self.log.sync())
-            })
-            .map_err(|stop| self.stopped(stop))?;
+        {
+            span!("commit.durable");
+            self.order
+                .make_durable(seq, |batch| {
+                    {
+                        span!("log.append");
+                        batch
+                            .iter()
+                            .try_for_each(|(_, bytes)| self.log.append(bytes))?;
+                    }
+                    span!("log.sync");
+                    self.log.sync()
+                })
+                .map_err(|stop| self.stopped(stop))?;
+        }
         crash_point!();
+        span!("commit.turn");
         self.order
             .complete(seq, || {
+                span!("commit.apply");
                 let mut changes = Vec::new();
                 // Read once: a record the buffer keeps always has its notes.
                 let mut notes = self.ship.is_on().then(Vec::new);

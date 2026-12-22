@@ -124,8 +124,12 @@ impl Priors {
         keys: impl IntoIterator<Item = &'k [u8]>,
         write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let _gate = self.gate.read().unwrap_or_else(PoisonError::into_inner);
+        let _gate = {
+            span!("priors.gate");
+            self.gate.read().unwrap_or_else(PoisonError::into_inner)
+        };
         if self.active.load(Ordering::Acquire) {
+            span!("priors.keep");
             let mut guard = self.dump.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(dump) = guard.as_mut() {
                 if !dump.kept.over() {
@@ -151,6 +155,7 @@ impl Priors {
                 }
             }
         }
+        span!("store.write");
         write()
     }
 

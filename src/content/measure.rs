@@ -597,3 +597,180 @@ fn measure_first_backup_hold() {
     drop(db);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Commits slower than 100 ms at `MEASURE_N` pages of 4 KiB, with a writer
+/// committing alone for 7 s and then during a first backup, five times
+/// over (`MEASURE_ROUNDS`). With `MEASURE_BURST` set, each of those starts
+/// right after that many more pages are written, as the 0.9.52 figures
+/// were taken. Each backup is removed while the writer still commits. A
+/// probe writes and syncs 128 bytes to a file of its own every 10 ms, so a
+/// wait of the disk shows on it too. Each slow commit is printed with the
+/// spans (`crate::trace`) that overlap it on every thread: what it waited
+/// on (D-220).
+#[test]
+fn measure_slow_commits_during_first_backup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let n = n();
+    let rounds: usize = std::env::var("MEASURE_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let slow = Duration::from_millis(100);
+    let base = std::env::temp_dir().join(format!("nex-db-measure-slow-{}", std::process::id()));
+    let burst: usize = std::env::var("MEASURE_BURST")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let db = crate::Database::open(base.join("db")).unwrap();
+    let body = "m".repeat(4096);
+    let mut done = 0;
+    let mut seed = |to: usize| {
+        while done < to {
+            let batch = (to - done).min(500);
+            db.commit(|tx| {
+                for i in done..done + batch {
+                    let _ = tx.content().put(
+                        Entity::new("page")
+                            .field("body", body.as_str())
+                            .path(format!("/page/{i}")),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            done += batch;
+        }
+    };
+    seed(n);
+    println!("{n} pages of 4 KiB, {burst} more before each run; commits over {slow:?}:");
+    let mut k = 0usize;
+    let mut pages = n;
+    for round in 0..rounds {
+        for backup in [false, true] {
+            pages += burst;
+            seed(pages);
+            let stop = AtomicBool::new(false);
+            let zero = Instant::now();
+            crate::trace::start();
+            let (commits, took) = std::thread::scope(|scope| {
+                let writer = std::thread::Builder::new()
+                    .name("writer".into())
+                    .spawn_scoped(scope, || {
+                        let mut commits = Vec::new();
+                        while !stop.load(Ordering::Acquire) {
+                            let began = Instant::now();
+                            let _ = db
+                                .content()
+                                .create(Entity::new("page").path(format!("/w/{k}")))
+                                .unwrap();
+                            commits.push((began, began.elapsed()));
+                            k += 1;
+                        }
+                        commits
+                    })
+                    .unwrap();
+                // A small synced write beside the database every 10 ms: a
+                // slow one is the disk's, whatever the database does.
+                let probe = std::thread::Builder::new()
+                    .name("probe".into())
+                    .spawn_scoped(scope, || {
+                        use std::io::Write;
+                        let mut file = std::fs::File::create(base.join("probe")).unwrap();
+                        while !stop.load(Ordering::Acquire) {
+                            {
+                                span!("probe.write+sync");
+                                file.write_all(&[0u8; 128]).unwrap();
+                                file.sync_data().unwrap();
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    })
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                let began = Instant::now();
+                let dir = base.join(format!("bk-{round}"));
+                let took = if backup {
+                    let _ = db.backup(&dir).unwrap();
+                    let took = began.elapsed();
+                    std::thread::sleep(Duration::from_millis(1000));
+                    // Removing a backup as large as the database, with
+                    // commits going on.
+                    {
+                        span!("measure.remove_backup");
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                    std::thread::sleep(Duration::from_millis(1000));
+                    took
+                } else {
+                    std::thread::sleep(Duration::from_secs(7));
+                    began.elapsed()
+                };
+                stop.store(true, Ordering::Release);
+                probe.join().unwrap();
+                let commits = writer.join().unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                (commits, took)
+            });
+            let spans = crate::trace::stop();
+            let longest = commits.iter().map(|c| c.1).max().unwrap_or_default();
+            let mut sorted: Vec<Duration> = commits.iter().map(|c| c.1).collect();
+            sorted.sort();
+            let p99 = sorted
+                .get(sorted.len().saturating_sub(1) * 99 / 100)
+                .copied()
+                .unwrap_or_default();
+            println!(
+                "round {round} {}: {took:.2?}, {} commits, p99 {p99:.2?}, longest {longest:.2?}",
+                if backup {
+                    "first backup"
+                } else {
+                    "writer alone"
+                },
+                commits.len()
+            );
+            let at = |t: Instant| t.saturating_duration_since(zero).as_secs_f64() * 1000.0;
+            for &(began, long) in commits.iter().filter(|c| c.1 >= slow) {
+                let ended = began + long;
+                println!("  commit {long:.2?} at {:.0} ms:", at(began));
+                for s in spans.iter().filter(|s| {
+                    s.began < ended
+                        && s.ended > began
+                        && s.ended - s.began >= Duration::from_millis(5)
+                }) {
+                    println!(
+                        "    {:<20} {:<24} {:>9.2?}  {:.0}..{:.0} ms",
+                        s.thread,
+                        s.name,
+                        s.ended - s.began,
+                        at(s.began),
+                        at(s.ended)
+                    );
+                }
+            }
+            if backup {
+                let mut phases: Vec<_> = spans
+                    .iter()
+                    .filter(|s| {
+                        s.name.starts_with("bk.")
+                            || s.name.starts_with("measure.")
+                            || s.name == "checkpoint"
+                    })
+                    .filter(|s| s.ended - s.began >= Duration::from_millis(20))
+                    .collect();
+                phases.sort_by_key(|s| s.began);
+                for s in phases {
+                    println!(
+                        "    phase {:<20} {:>9.2?}  {:.0}..{:.0} ms",
+                        s.name,
+                        s.ended - s.began,
+                        at(s.began),
+                        at(s.ended)
+                    );
+                }
+            }
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&base);
+}

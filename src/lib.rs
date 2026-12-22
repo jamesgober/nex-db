@@ -128,6 +128,20 @@ macro_rules! crash_point {
     };
 }
 
+/// Tests only: record the time from here to the end of the block as a
+/// span named `$name` (see `trace`). A release build has nothing here.
+macro_rules! span {
+    ($name:expr) => {
+        #[cfg(test)]
+        let _span = crate::trace::Open::new($name);
+    };
+}
+
+#[cfg(test)]
+// Read only by the measurements (`--cfg nex_measure`).
+#[cfg_attr(not(nex_measure), allow(dead_code))]
+mod trace;
+
 #[cfg(feature = "auth")]
 mod auth;
 mod backup;

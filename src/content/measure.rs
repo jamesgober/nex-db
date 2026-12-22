@@ -602,7 +602,10 @@ fn measure_first_backup_hold() {
 /// committing alone for 7 s and then during a first backup, five times
 /// over (`MEASURE_ROUNDS`). With `MEASURE_BURST` set, each of those starts
 /// right after that many more pages are written, as the 0.9.52 figures
-/// were taken. Each backup is removed while the writer still commits. A
+/// were taken. `MEASURE_DUMP_RATES` lists the rates in MiB/s to pace the
+/// store dumps at, one backup each per round (0: unpaced; default "0").
+/// With `MEASURE_REMOVE` set, each backup is removed while the writer still
+/// commits. A
 /// probe writes and syncs 128 bytes to a file of its own every 10 ms, so a
 /// wait of the disk shows on it too. Each slow commit is printed with the
 /// spans (`crate::trace`) that overlap it on every thread: what it waited
@@ -646,8 +649,20 @@ fn measure_slow_commits_during_first_backup() {
     println!("{n} pages of 4 KiB, {burst} more before each run; commits over {slow:?}:");
     let mut k = 0usize;
     let mut pages = n;
+    let rates: Vec<u64> = std::env::var("MEASURE_DUMP_RATES")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .filter_map(|r| r.trim().parse().ok())
+        .collect();
+    let remove_live = std::env::var_os("MEASURE_REMOVE").is_some();
+    // (a backup, its dump's rate in MiB/s, 0 unpaced)
+    let runs: Vec<(bool, u64)> = std::iter::once((false, 0))
+        .chain(rates.iter().map(|&r| (true, r)))
+        .collect();
     for round in 0..rounds {
-        for backup in [false, true] {
+        for &(backup, rate) in &runs {
+            crate::backup::TEST_DUMP_RATE.store(rate << 20, Ordering::Relaxed);
+            crate::backup::TEST_DUMP_BYTES.store(0, Ordering::Relaxed);
             pages += burst;
             seed(pages);
             let stop = AtomicBool::new(false);
@@ -694,13 +709,12 @@ fn measure_slow_commits_during_first_backup() {
                     let _ = db.backup(&dir).unwrap();
                     let took = began.elapsed();
                     std::thread::sleep(Duration::from_millis(1000));
-                    // Removing a backup as large as the database, with
-                    // commits going on.
-                    {
+                    if remove_live {
+                        // Removing a backup as large as the database, with
+                        // commits going on.
                         span!("measure.remove_backup");
                         let _ = std::fs::remove_dir_all(&dir);
                     }
-                    std::thread::sleep(Duration::from_millis(1000));
                     took
                 } else {
                     std::thread::sleep(Duration::from_secs(7));
@@ -722,13 +736,30 @@ fn measure_slow_commits_during_first_backup() {
                 .unwrap_or_default();
             println!(
                 "round {round} {}: {took:.2?}, {} commits, p99 {p99:.2?}, longest {longest:.2?}",
-                if backup {
-                    "first backup"
-                } else {
-                    "writer alone"
+                match (backup, rate) {
+                    (false, _) => "writer alone".to_owned(),
+                    (true, 0) => "first backup, unpaced".to_owned(),
+                    (true, r) => format!("first backup, dump at {r} MiB/s"),
                 },
                 commits.len()
             );
+            if backup {
+                let total = |name: &str| -> Duration {
+                    spans
+                        .iter()
+                        .filter(|s| s.name == name)
+                        .map(|s| s.ended - s.began)
+                        .sum()
+                };
+                let mib = crate::backup::TEST_DUMP_BYTES.load(Ordering::Relaxed) as f64
+                    / f64::from(1u32 << 20);
+                println!(
+                    "  dumps {mib:.0} MiB: written in {:.2?} (paced {:.2?}), synced in {:.2?}",
+                    total("bk.dump.write"),
+                    total("bk.dump.pace"),
+                    total("bk.dump.sync")
+                );
+            }
             let at = |t: Instant| t.saturating_duration_since(zero).as_secs_f64() * 1000.0;
             for &(began, long) in commits.iter().filter(|c| c.1 >= slow) {
                 let ended = began + long;

@@ -66,6 +66,62 @@ thread_local! {
     pub(crate) static TEST_FROZEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Measurements only: the rate a store dump is written at, in bytes per
+/// second (0: as fast as it goes).
+#[cfg(test)]
+pub(crate) static TEST_DUMP_RATE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Measurements only: the bytes every store dump wrote.
+#[cfg(test)]
+pub(crate) static TEST_DUMP_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The rate a store dump is written at, in bytes per second, if paced.
+fn dump_rate() -> Option<u64> {
+    #[cfg(test)]
+    match TEST_DUMP_RATE.load(Ordering::Relaxed) {
+        0 => {}
+        rate => return Some(rate),
+    }
+    None
+}
+
+/// Keeps a stream of writes at or under a rate: after every MiB it sleeps
+/// until the bytes written so far are due at that rate.
+struct Pace {
+    rate: Option<u64>,
+    began: Instant,
+    bytes: u64,
+    unchecked: u64,
+}
+
+impl Pace {
+    fn new(rate: Option<u64>) -> Self {
+        Self {
+            rate,
+            began: Instant::now(),
+            bytes: 0,
+            unchecked: 0,
+        }
+    }
+
+    fn wrote(&mut self, n: u64) {
+        self.bytes += n;
+        self.unchecked += n;
+        let Some(rate) = self.rate else { return };
+        if self.unchecked < 1 << 20 {
+            return;
+        }
+        self.unchecked = 0;
+        let due = Duration::from_secs_f64(self.bytes as f64 / rate as f64);
+        if let Some(ahead) = due.checked_sub(self.began.elapsed()) {
+            span!("bk.dump.pace");
+            std::thread::sleep(ahead);
+        }
+    }
+}
+
 /// The memory a first backup's dump may keep.
 fn dump_cap() -> usize {
     #[cfg(test)]
@@ -373,9 +429,14 @@ impl BackupSink for Sink<'_> {
         let dump = CommitLog::open(&under(&self.base, &format!("{rel}.dump")))?;
         {
             span!("bk.dump.write");
+            let mut pace = Pace::new(dump_rate());
             for (key, value) in pairs {
-                dump.append(&encode_pair(&key, &value)?)?;
+                let pair = encode_pair(&key, &value)?;
+                dump.append(&pair)?;
+                pace.wrote(pair.len() as u64);
             }
+            #[cfg(test)]
+            let _ = TEST_DUMP_BYTES.fetch_add(pace.bytes, Ordering::Relaxed);
         }
         {
             span!("bk.dump.sync");

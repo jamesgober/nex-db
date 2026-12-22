@@ -17,7 +17,7 @@ env:
   MEASURE_TEST: measure_slow_commits_during_first_backup
   MEASURE_N: "100000"
   MEASURE_ROUNDS: "3"
-  MEASURE_DUMP_RATES: "0"
+  MEASURE_DUMP_RATES: "0,128,0:8,64:8,128:8,64:32"
 
 jobs:
   measure:

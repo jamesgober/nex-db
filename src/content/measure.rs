@@ -602,10 +602,9 @@ fn measure_first_backup_hold() {
 /// committing alone for 7 s and then during a first backup, five times
 /// over (`MEASURE_ROUNDS`). With `MEASURE_BURST` set, each of those starts
 /// right after that many more pages are written, as the 0.9.52 figures
-/// were taken. `MEASURE_DUMP_RATES` lists how to write the store dumps, one
-/// backup each per round: `rate` or `rate:sync`, the rate in MiB/s (0:
-/// unpaced) and the MiB between syncs (0 or left out: one sync at the end);
-/// default "0".
+/// were taken. `MEASURE_DUMP_RATES` lists the rates to write the store
+/// dumps at, in MiB/s, one backup each per round (0: unpaced); default
+/// "0,128", as fast as they go and the rate a backup uses.
 /// With `MEASURE_REMOVE` set, each backup is removed while the writer still
 /// commits. A
 /// probe writes and syncs 128 bytes to a file of its own every 10 ms, so a
@@ -651,25 +650,19 @@ fn measure_slow_commits_during_first_backup() {
     println!("{n} pages of 4 KiB, {burst} more before each run; commits over {slow:?}:");
     let mut k = 0usize;
     let mut pages = n;
-    let rates: Vec<(u64, u64)> = std::env::var("MEASURE_DUMP_RATES")
-        .unwrap_or_else(|_| "0".into())
+    let rates: Vec<u64> = std::env::var("MEASURE_DUMP_RATES")
+        .unwrap_or_else(|_| "0,128".into())
         .split(',')
-        .filter_map(|r| {
-            let mut parts = r.trim().split(':');
-            let rate = parts.next()?.parse().ok()?;
-            let sync = parts.next().map_or(Some(0), |s| s.parse().ok())?;
-            Some((rate, sync))
-        })
+        .filter_map(|r| r.trim().parse().ok())
         .collect();
     let remove_live = std::env::var_os("MEASURE_REMOVE").is_some();
-    // (a backup, its dump's rate in MiB/s (0 unpaced), MiB between syncs)
-    let runs: Vec<(bool, u64, u64)> = std::iter::once((false, 0, 0))
-        .chain(rates.iter().map(|&(r, s)| (true, r, s)))
+    // (a backup, its dump's rate in MiB/s (0 unpaced))
+    let runs: Vec<(bool, u64)> = std::iter::once((false, 0))
+        .chain(rates.iter().map(|&r| (true, r)))
         .collect();
     for round in 0..rounds {
-        for &(backup, rate, sync) in &runs {
+        for &(backup, rate) in &runs {
             crate::backup::TEST_DUMP_RATE.store(rate << 20, Ordering::Relaxed);
-            crate::backup::TEST_DUMP_SYNC.store(sync << 20, Ordering::Relaxed);
             crate::backup::TEST_DUMP_BYTES.store(0, Ordering::Relaxed);
             pages += burst;
             seed(pages);
@@ -744,13 +737,10 @@ fn measure_slow_commits_during_first_backup() {
                 .unwrap_or_default();
             println!(
                 "round {round} {}: {took:.2?}, {} commits, p99 {p99:.2?}, longest {longest:.2?}",
-                match (backup, rate, sync) {
-                    (false, ..) => "writer alone".to_owned(),
-                    (true, 0, 0) => "first backup, unpaced".to_owned(),
-                    (true, 0, s) => format!("first backup, unpaced, synced every {s} MiB"),
-                    (true, r, 0) => format!("first backup, dump at {r} MiB/s"),
-                    (true, r, s) =>
-                        format!("first backup, dump at {r} MiB/s, synced every {s} MiB"),
+                match (backup, rate) {
+                    (false, _) => "writer alone".to_owned(),
+                    (true, 0) => "first backup, unpaced".to_owned(),
+                    (true, r) => format!("first backup, dump at {r} MiB/s"),
                 },
                 commits.len()
             );
@@ -765,11 +755,9 @@ fn measure_slow_commits_during_first_backup() {
                 let mib = crate::backup::TEST_DUMP_BYTES.load(Ordering::Relaxed) as f64
                     / f64::from(1u32 << 20);
                 println!(
-                    "  dumps {mib:.0} MiB: written in {:.2?} (paced {:.2?}, synced on the way \
-                     {:.2?}), synced at the end in {:.2?}",
+                    "  dumps {mib:.0} MiB: written in {:.2?} (paced {:.2?}), synced in {:.2?}",
                     total("bk.dump.write"),
                     total("bk.dump.pace"),
-                    total("bk.dump.part_sync"),
                     total("bk.dump.sync")
                 );
             }

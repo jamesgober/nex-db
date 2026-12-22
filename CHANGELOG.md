@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- A first backup writes its store dumps at 128 MiB/s at most while writes go on, with one sync at the end of each, as before (`dev/PLAN.md` D-221). Unpaced, a large dump fills the operating system's cache and commits' log syncs wait behind it. On GitHub's Linux runner at 100,000 pages of 4 KiB, commits during the backup had p99 1.1 to 1.3 ms against 3.2 to 60 ms unpaced, and two to six times as many went through; the dumps took about 7 s against 3 s. A dump made with writes held is not paced.
+
 ## [0.9.52] - 2026-12-21
 
 The first backup into a directory copies while writes go on: writes wait only at its base and while it adds its last commits, as later backups already did.

@@ -177,8 +177,10 @@ jobs:
               # A commit acknowledged after the checkpoint took it in is
               # gone after the reopen, whole, or in part when some stores
               # checkpointed before it applied and others after; a lost
-              # revocation shows as a revoked session that validates.
-              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part|revoked session validates' ;;
+              # revocation shows as a revoked session that validates, and a
+              # lost sign-up as an account missing (its roles and standing
+              # are in the same record, so they go with it).
+              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part|revoked session validates|account AccountId\(.*\) missing' ;;
           esac
           log="$RUNNER_TEMP/test.log"
           if grep -q "test result: FAILED" "$log" && grep -qE "$expected" "$log"; then

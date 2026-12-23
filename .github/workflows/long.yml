@@ -42,8 +42,8 @@ jobs:
           - { os: ubuntu-latest, shard: 2, iterations: 2500 }
           - { os: ubuntu-latest, shard: 3, iterations: 2500 }
           - { os: ubuntu-latest, shard: 4, iterations: 2500 }
-          - { os: macos-latest, shard: 1, iterations: 1000 }
-          - { os: macos-latest, shard: 2, iterations: 1000 }
+          - { os: macos-15-intel, shard: 1, iterations: 1000 }
+          - { os: macos-15-intel, shard: 2, iterations: 1000 }
     env:
       RUSTFLAGS: "-D warnings"
     steps:

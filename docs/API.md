@@ -210,7 +210,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
 | `.max_snapshot_age(Duration)` | fixed at the default through 1.0 (D-207) | 60 s |
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes; since 0.9.50 a checkpoint runs on the database's own thread (`nex-db-checkpoint`), not on the commit that crosses the mark, unless the log is four marks past the last one | 0.3 | 64 MiB |
-| `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy` (and since 0.9.55 `rotate`); since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest; since 0.9.55, 16 for each purpose); since 0.9.55 one account keeps at most a sixty-fourth of it in revocations (at least 16, at most 1,000; a new one removes its oldest) | 0.3 | 1,000,000 |
+| `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy` (and since 0.9.55 `rotate`); since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest; since 0.9.55, 16 for each purpose); since 0.9.55 one account keeps at most a sixty-fourth of it in revocations (at least 128, at most 1,000; a new one removes its oldest that no session keeps from its rotations); a session that rotates keeps up to 64 entries, so size it for those (about 16 per active session that rotates every four minutes) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | fixed at the defaults through 1.0 (D-207) | 4,096; one per CPU |
 | `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |
 | `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
@@ -529,8 +529,9 @@ random and a revocation is always applied after the issue it ends, so no
 replay, restore, or replica can bring the session back once the entry is gone.
 
 Since 0.9.55 one account keeps at most a sixty-fourth of `max_sessions` in
-revoked entries (at least 16, at most 1,000): past it, its oldest revoked
-entry goes, and that token reads as `Unknown`. One account that signs in and
+revoked entries (at least 128, at most 1,000): past it, its oldest revoked
+entry that no live session keeps from its rotations goes, and that token
+reads as `Unknown`. One account that signs in and
 out without end then cannot fill the table every account shares. An entry
 already in the log never fails to apply for lack of room: every call that
 adds an entry checks `max_sessions` first, and the table has room for four
@@ -559,7 +560,7 @@ opaque to nex-db.
 | `issue_session(account, spec) -> Result<Token>` | 0.1 | P0 | durable; since 0.9 refused (`Invalid`, `reason = "may not sign in"`) for an account whose standing blocks sign-in now (locked out, suspended, banned), a standing changed earlier in the same transaction included |
 | `revoke(token) -> Result<bool>` | 0.1 | P0 | takes effect ahead of ordinary commits; `false` when the token names no session or one already revoked; on a decoy (0.8), `false`, `SecurityEvent::DecoyPresented`, and the decoy stays planted |
 | `retire_decoy(token) -> Result<bool>` | 0.8 | defence | removes a planted decoy; `false` when the token is not one; also in a transaction |
-| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below); since 0.9.55 it also keeps every token it replaced in the last hour, up to 16, so a copy rotated quickly never makes the owner's token read as `Unknown`, and a seventeenth rotation within the hour fails with `Busy { what: "session rotation" }`; since 0.9.55 a full table fails it with `Busy`, as for an issue |
+| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below); since 0.9.55 it also keeps every token it replaced in the last hour, up to 64, and a sixty-fifth rotation within the hour fails with `Busy { what: "session rotation" }`, leaving the token it was given working, so go on with that one; since 0.9.55 a full table fails it with `Busy`, as for an issue |
 | `revoke_all(account) -> Result<u32>` | 0.3 | P0 | signs the account out everywhere; returns how many sessions ended |
 | `sessions(account) -> Result<Vec<SessionInfo>>` | 0.4 | P2 | newest first; `SessionInfo`: `id()`, `created_at()`, `expires_at()`, `last_used_at()`, `idle_limit()`; never tokens or digests; single-use tokens are not listed |
 | `revoke_session(account, SessionId) -> Result<bool>` | 0.4 | P2 | for "sign out that device"; a `SessionId` (32 hex digits as text) is a keyed digest of the session's digest: random to anyone without the keys and no way to the token; also in a transaction |
@@ -612,7 +613,7 @@ it.
 | `sign_up(identifier, password) -> Result<AccountId>` | 0.8 | P0 | `hash_password` and `create_account` in one call and its own commit; in a transaction, hash first and use `create_account` |
 | `sign_in(identifier, password, spec) -> Result<SignIn>` | 0.1 | P0 | check and issue in one call |
 | `verify_password(identifier, password) -> Result<PasswordCheck>` | 0.3 | P1 | check only; ten failures within fifteen minutes lock sign-in out for fifteen minutes (set per realm from `RealmPolicy`); see below |
-| `account(id) -> Result<Option<Account>>` | 0.4 | P0 | standing, created, roles; never the hash, never identifiers |
+| `account(id) -> Result<Option<Account>>` | 0.4 | P0 | standing, created, roles; never the hash, never identifiers; since 0.9.55 `Corrupt` when the account's data key slot is damaged (before, `None`): a loop over accounts should skip and report such an account |
 | `standing(account) -> Result<Option<Standing>>` | 0.3 | P0 | the read a request makes when a session's `recheck_at` has passed |
 | `set_standing(account, Standing, by: Option<AccountId>) -> Result<()>` | 0.3 | P0 | a ban, suspension, or lock-out set here ends every session at once; `by` names who set it |
 | `set_password(account, &HashedPassword) -> Result<()>` | 0.4 | P1 | ends the account's other sessions |
@@ -642,7 +643,8 @@ stops.
 
 Since 0.9.55 wrong second-factor codes also have a count of their own, per
 account, that only an accepted code clears; the right password does not, on
-any challenge. Ten wrong codes in a row lock the account out for the realm's
+any challenge. As many wrong codes in a row as the realm's lock-out allows
+(`lockout_failures`, ten by default) lock the account out for the realm's
 lock-out time, and thirty in a day lock it out until that day is over, however
 they were spread. Both are held in memory like the failure count; a lock-out
 they set is kept in the session checkpoint, as a lock-out of the account
@@ -865,6 +867,10 @@ The steps, each one safe to crash after:
 
 1. The new key is read from `keys`. A `Keys::file` that does not exist yet
    is created with a new random key; `Keys::secret` is never written.
+   Since 0.9.55 every slot of every realm's data key file is read too: a
+   damaged one fails the re-key with `Corrupt` before anything changes
+   (before, writes stopped after the switch). Restore that file from a
+   backup, then re-key.
 2. The key ring `auth/keyring` is written, sealed under the new key. It
    holds what the new key does not give: the keys that do not change and,
    for now, the previous encryption keys. From here only the new key opens

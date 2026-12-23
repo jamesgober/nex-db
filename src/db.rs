@@ -1739,6 +1739,9 @@ impl Database {
     ///   previous re-key has not finished yet (retry after a checkpoint),
     ///   or when called from inside a commit's closure.
     /// - [`Error::KeyUnavailable`] when the new key cannot be read.
+    /// - [`Error::Corrupt`] when a slot of a data key file is damaged,
+    ///   since 0.9.55: nothing has changed then. Restore the file from a
+    ///   backup, then re-key.
     /// - [`Error::Storage`] when a file cannot be written. After step 2
     ///   the re-key went through: open with the new key; the rest of it
     ///   finishes at the next checkpoints.

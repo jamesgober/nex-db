@@ -514,8 +514,48 @@ fn test_a_key_made_while_its_account_is_erased_does_not_land() {
     assert!(db.auth().account(ann).unwrap().is_none());
 }
 
-/// Sixteen rotations within the hour keep the first token, so its reuse
-/// is still found; the seventeenth waits.
+/// A key revoked, or a device bound, in a commit that an erasure of the
+/// account lands before stores nothing: the commit runs again and finds no
+/// key or no account.
+#[test]
+fn test_nothing_is_written_for_an_account_erased_meanwhile() {
+    let t = TempDir::new("erased-meanwhile");
+    let db = Database::open(&t.0).unwrap();
+    let bob = db.auth().sign_up("bob@example.com", PASSWORD).unwrap();
+    let key = db
+        .auth()
+        .create_api_key(bob, &["posts:write"], None)
+        .unwrap();
+    let mut first = true;
+    let revoked = db.commit(|tx| {
+        let done = tx.auth().revoke_api_key(key.id())?;
+        if std::mem::take(&mut first) {
+            db.auth().erase_account(bob)?;
+        }
+        Ok(done)
+    });
+    assert!(!revoked.unwrap(), "the revocation landed after the erasure");
+    assert!(db.auth().api_keys(bob).unwrap().is_empty());
+    #[cfg(feature = "device")]
+    {
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let signer = crypt_io::sign::Ed25519SigningKey::from_seed(&[3; 32]).unwrap();
+        let device = nex_db::DeviceKey::ed25519(&signer.public_key()).unwrap();
+        let mut first = true;
+        let bound = db.commit(|tx| {
+            let id = tx.auth().bind_device(ann, &device)?;
+            if std::mem::take(&mut first) {
+                db.auth().erase_account(ann)?;
+            }
+            Ok(id)
+        });
+        assert!(bound.is_err(), "the device landed after the erasure");
+        assert!(db.auth().devices(ann).unwrap().is_empty());
+    }
+}
+
+/// Sixty-four rotations within the hour keep the first token, so its reuse
+/// is still found; the sixty-fifth waits.
 #[test]
 fn test_quick_rotations_keep_reuse_visible() {
     let t = TempDir::new("rotations");
@@ -527,7 +567,7 @@ fn test_quick_rotations_keep_reuse_visible() {
     let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
     let first = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
     let mut current = db.auth().rotate(&first).unwrap();
-    for _ in 1..16 {
+    for _ in 1..64 {
         current = db.auth().rotate(&current).unwrap();
     }
     assert!(matches!(
@@ -675,6 +715,59 @@ fn test_reset_requests_leave_other_tokens_in_place() {
 }
 
 /// One account that lists its own sessions until its budget is used up
+/// A lock-out by wrong passwords, reached through one of an account's two
+/// identifiers, ends with a new password at once, for that identifier and
+/// the other, also when the lock-out was read back from a checkpoint after
+/// a clean restart, and stays ended after the next one.
+#[test]
+fn test_a_new_password_ends_an_identifiers_lock_out() {
+    let t = TempDir::new("reset-lockout");
+    let open = || Database::open(&t.0).unwrap();
+    let new = "a brand new password";
+    for restart in [false, true] {
+        let _ = std::fs::remove_dir_all(&t.0);
+        let mut db = open();
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        db.auth().add_identifier(ann, "ann@example.org").unwrap();
+        for _ in 0..10 {
+            let _ = db
+                .auth()
+                .verify_password("ann@example.com", "wrong")
+                .unwrap();
+        }
+        assert!(locked(
+            &db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap()
+        ));
+        if restart {
+            drop(db);
+            db = open();
+            assert!(locked(
+                &db.auth()
+                    .verify_password("ann@example.com", PASSWORD)
+                    .unwrap()
+            ));
+        }
+        let hashed = db.auth().hash_password(new).unwrap();
+        db.auth().set_password(ann, &hashed).unwrap();
+        for identifier in ["ann@example.com", "ann@example.org"] {
+            assert_eq!(
+                db.auth().verify_password(identifier, new).unwrap(),
+                PasswordCheck::Verified(ann),
+                "{identifier}, restart {restart}"
+            );
+        }
+        drop(db);
+        let db = open();
+        assert_eq!(
+            db.auth().verify_password("ann@example.com", new).unwrap(),
+            PasswordCheck::Verified(ann),
+            "after the next restart, restart {restart}"
+        );
+    }
+}
+
 /// leaves every other account's listings working.
 #[test]
 fn test_one_accounts_listings_leave_anothers() {
@@ -726,4 +819,48 @@ fn test_a_damaged_key_slot_fails_the_read() {
                 .is_err()
         );
     }
+}
+
+/// A re-key with one damaged data key slot fails before it changes
+/// anything: writes go on, the other accounts sign in, and the database
+/// opens again with the key it had.
+#[test]
+fn test_a_rekey_refuses_a_damaged_key_slot_and_changes_nothing() {
+    let t = TempDir::new("rekey-slot");
+    {
+        let db = Database::open(&t.0).unwrap();
+        for who in ["ann@example.com", "bob@example.com", "cy@example.com"] {
+            let _ = db.auth().sign_up(who, PASSWORD).unwrap();
+        }
+    }
+    let path = t.0.join("auth").join("account-keys");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[16] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let Ok(db) = Database::open(&t.0) else {
+        return;
+    };
+    let mut key = [9u8; 32];
+    assert!(matches!(
+        db.rekey(nex_db::Keys::secret(&mut key)),
+        Err(nex_db::Error::Corrupt { .. })
+    ));
+    assert_eq!(db.key_status().unwrap().generation(), 0);
+    db.compact().unwrap();
+    assert_eq!(db.health(), nex_db::Health::Ready);
+    let _ = db.auth().sign_up("dan@example.com", PASSWORD).unwrap();
+    assert!(matches!(
+        db.auth()
+            .verify_password("bob@example.com", PASSWORD)
+            .unwrap(),
+        PasswordCheck::Verified(_)
+    ));
+    drop(db);
+    let db = Database::open(&t.0).unwrap();
+    assert!(matches!(
+        db.auth()
+            .verify_password("dan@example.com", PASSWORD)
+            .unwrap(),
+        PasswordCheck::Verified(_)
+    ));
 }

@@ -1881,7 +1881,7 @@ fn test_device_bound_sessions_while_split() {
 }
 
 /// Rotations through the auth process are capped as in one process: the
-/// seventeenth within the hour waits and leaves the current token working,
+/// sixty-fifth within the hour waits and leaves the current token working,
 /// and a replaced token presented after its successor was used revokes the
 /// session there too.
 fn test_rotations_stay_bounded_while_split() {
@@ -1889,7 +1889,7 @@ fn test_rotations_stay_bounded_while_split() {
     let db = split(&t.at("db"));
     let _ = sign_up(&db, "ann@example.com");
     let mut tokens = vec![token_of(sign_in(&db, "ann@example.com"))];
-    for _ in 0..16 {
+    for _ in 0..64 {
         let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
         tokens.push(next);
     }

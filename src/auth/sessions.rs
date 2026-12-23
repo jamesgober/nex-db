@@ -76,7 +76,11 @@ pub(crate) const ROTATED_KEPT: usize = 2;
 pub(crate) const ROTATED_RECENT_MS: u64 = 60 * 60 * 1000;
 /// The most replaced tokens one session keeps, recent ones included: a
 /// rotation that would go past it while they are all recent is refused.
-pub(crate) const MAX_ROTATED_KEPT: usize = 16;
+/// A page that proves its device every four minutes rotates 15 times an
+/// hour; this leaves room for four such pages on one session. Cost: up to
+/// this many tombstones per rotating session, each one entry of the table
+/// (about 170 bytes), all counted against `max_sessions`.
+pub(crate) const MAX_ROTATED_KEPT: usize = 64;
 /// How long after a rotation the token it replaced may still be presented
 /// without counting as reuse: a request sent before the rotation, still in
 /// flight.
@@ -93,12 +97,16 @@ const TICK_MS: u64 = 1000;
 /// would otherwise stop writes, and the open after them.
 const ROOM: usize = 4;
 /// Tombstones one account keeps at most, as a share of the table: a new one
-/// past it removes the account's oldest, whose token then reads as never
+/// past it removes the account's oldest that is not a token a live session
+/// keeps from its rotations (those are bounded by [`MAX_ROTATED_KEPT`] per
+/// session already), or else its oldest; that token then reads as never
 /// issued. One account that signs in and out without end then cannot fill
-/// the table every account shares.
+/// the table every account shares, nor push out the replaced token whose
+/// reuse would show that someone else holds a copy.
 const ENDED_SHARE: usize = 64;
-/// The bounds of that share: at least this many tombstones per account...
-const MIN_ENDED: usize = 16;
+/// The bounds of that share: at least this many tombstones per account
+/// (one session's rotations kept, twice over)...
+const MIN_ENDED: usize = 2 * MAX_ROTATED_KEPT;
 /// ...and at most this many.
 const MAX_ENDED: usize = 1_000;
 
@@ -408,9 +416,19 @@ impl SessionTable {
         let places = w.ended.entry(account).or_default();
         places.push_back((at.to_u64(), digest));
         let mut gone = Vec::new();
-        while places.len() > self.max_ended {
-            if let Some(oldest) = places.pop_front() {
-                gone.push(oldest);
+        if places.len() > self.max_ended {
+            // Past the share: the oldest that no rotation link keeps goes
+            // first. Scans the account's tombstones (at most `MAX_ENDED`)
+            // only when it is past its share.
+            let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
+            while places.len() > self.max_ended {
+                let pick = places
+                    .iter()
+                    .position(|(_, d)| !links.next.contains_key(d))
+                    .unwrap_or(0);
+                if let Some(oldest) = places.remove(pick) {
+                    gone.push(oldest);
+                }
             }
         }
         for (place, digest) in gone {
@@ -1318,17 +1336,19 @@ mod tests {
             rotate(&table, n, n + 1, u64::from(n) * 1000);
         }
         let current = digest(MAX_ROTATED_KEPT as u8 + 1);
+        // A second after the last rotation.
+        let now = (MAX_ROTATED_KEPT as u64 + 1) * 1000;
         assert_eq!(table.len(), 1 + MAX_ROTATED_KEPT);
-        assert_eq!(table.recent_rotations(&current, 20_000), MAX_ROTATED_KEPT);
-        // The first token, rotated away 15 rotations ago, still leads to
-        // the session: its reuse is found.
+        assert_eq!(table.recent_rotations(&current, now), MAX_ROTATED_KEPT);
+        // The first token, rotated away as many rotations ago as a session
+        // keeps, still leads to the session: its reuse is found.
         assert_eq!(
-            table.reuse_of(&digest(1), 20_000).map(|r| r.current),
+            table.reuse_of(&digest(1), now).map(|r| r.current),
             Some(current)
         );
         // An hour on, they no longer count as recent, and the next rotation
         // keeps only the last two.
-        let later = 20_000 + ROTATED_RECENT_MS;
+        let later = now + ROTATED_RECENT_MS;
         assert_eq!(table.recent_rotations(&current, later), 0);
         let next = MAX_ROTATED_KEPT as u8 + 1;
         rotate(&table, next, next + 1, later);

@@ -16,21 +16,26 @@ A security release. Sign-in gains limits on second-factor guessing and closes ra
 - Restores apply the new removals (roles, passkeys, devices, recovery codes) only to changes made by 0.9.55 or later. A restore to a point from before the upgrade gives back what an earlier version removed after that point: check those by hand after such a restore, and take a new backup after upgrading.
 - Split auth: the auth messages are now protocol 4. An application and an auth program of 0.9.55 or later work together; with `AuthMode::separate_process()` the two always match. An auth program deployed apart (`AuthMode::separate_process_program`) must match exactly: stop the application, replace both with 0.9.55 builds, then start it.
 - An account that is banned, suspended, or locked out with `set_standing` now answers every password as a wrong one, the right one too. An application that told such a person why they could not sign in must tell them some other way: by mail, or through `standing` read for a session they still have.
+- An application that checks the password and issues its own session should move from `verify_password` and `issue_session` to `verify_password_marked` and `AuthTx::issue_session_marked`: only the marked pair closes the race below for it.
+- A page already private keeps the visibility its old addresses' redirects had before the upgrade: call `set_visibility` again for each private page that has moved.
+- `account(id)` answers `Corrupt` for an account whose data key slot is damaged, where it answered `None` before. An application's own loop over accounts that stops at the first error should skip such an account (`Err(Error::Corrupt { .. })`) and report it, so one damaged account does not stop the rest. Sign-in for other accounts, listings, backups, and replicas carry on as before.
 - Answers that change: see Changed. `ApiKeyCheck` gains `Blocked`; it is `#[non_exhaustive]`, so a match on it already has a catch-all arm, which now treats a blocked account's key as it treats any key that is not `Valid`.
 
 ### Fixed
 
-- **Second-factor codes could be guessed without end by someone who held the password.** The right password cleared the failure count the wrong codes added to, on every new challenge. Wrong codes now have a count of their own per account that only an accepted code or a new password clears: ten in a row, or thirty in a day, lock the account out. Such a lock-out ends no session and stops no API key (`dev/PLAN.md` D-234).
+- **Limits on guessing second-factor codes could be avoided by someone who had the password.** Wrong codes now have a count of their own per account that only an accepted code or a new password clears: as many in a row as the realm's lock-out allows (`RealmPolicy::lockout_failures`, ten by default), or thirty in a day, lock the account out. Such a lock-out ends no session and stops no API key (`dev/PLAN.md` D-234).
 - **A session could outlive a password change or a sign-out everywhere that landed while `sign_in` checked the password.** `sign_in` now issues the session or challenge only while the password hash and the sign-out epoch it read still stand, and answers `Failed` otherwise. `verify_password_marked` and `AuthTx::issue_session_marked` give the same to an application that issues its own sessions (`dev/PLAN.md` D-235).
 - **A database could stop opening once its session table filled.** A commit could be acknowledged and then find no room when applied, at commit or at open. Every entry is now checked against `max_sessions` before it commits, and an applied entry never fails for lack of room. One account keeps at most a sixty-fourth of `max_sessions` in revoked entries, so one account cannot fill the table. A rotation refused for room leaves the token it was given working (`dev/PLAN.md` D-236).
 - **A restore to an earlier point gave back roles, passkeys, devices, and recovery codes taken away after it.** They are now applied again at the first open, as revocations and erasures were; a role given later is never given back (`dev/PLAN.md` D-237).
-- **An API key kept working while its account was suspended or banned,** and a key or passkey made while the account was erased could land after the erasure. A key check now answers `Blocked` for a suspended or banned account, and making a key or passkey conflicts with an erasure. A lock-out does not stop a key: other people's wrong passwords can cause one (`dev/PLAN.md` D-238).
-- **Rotating a copied token quickly hid its reuse.** Three quick rotations made the owner's token read as never issued. A session now keeps every token it replaced in the last hour, up to 16; a seventeenth rotation within the hour waits, and leaves the current token working (`dev/PLAN.md` D-239).
+- **An API key kept working while its account was suspended or banned,** and a key, passkey, or device written for an account in a commit that an erasure landed before could be stored after the erasure. A key check now answers `Blocked` for a suspended or banned account, and making or revoking a key, adding or using a passkey, and binding or removing a device conflict with an erasure. A lock-out does not stop a key: other people's wrong passwords can cause one (`dev/PLAN.md` D-238).
+- **A copied token's reuse could be hidden by rotating it.** A session now keeps every token it replaced in the last hour, up to 64; a sixty-fifth rotation within the hour waits, and leaves the current token working. An account's own ended sessions no longer push out the tokens its sessions keep (`dev/PLAN.md` D-239).
 - **A lock-out told that two identifiers name one account, and a ban answered every password.** See Changed (`dev/PLAN.md` D-240).
 - Password-reset tokens could evict an account's pending email verification. The 16 live single-use tokens of an account are now counted per purpose (`dev/PLAN.md` D-241).
 - **One account could use up the realm's listing budget, and every account's listings then answered `Busy` for the rest of the minute.** The budget now holds per account, and as many accounts as it has items may be listed in a minute (`dev/PLAN.md` D-242).
 - A page made private kept answering `Public` at an address it had moved from: the redirect there kept the visibility the page had when it moved. `set_visibility` now changes the entity's redirects too (`dev/PLAN.md` D-243).
 - A damaged slot in the data key file made its account read as if it did not exist, with no error. A sealed account record whose data key is missing now fails with `Corrupt` (`dev/PLAN.md` D-244).
+- A re-key with one damaged slot in a data key file switched the keys and then failed to seal that slot again, so every later checkpoint failed and writes stopped (also in 0.9.54 and earlier). A re-key now reads every slot first and changes nothing when one is damaged (`dev/PLAN.md` D-246).
+- A build without the `passkey` feature that opened a restored database dropped the removal of a passkey for good. Such an open now fails, and says to open the database first with a build that has the feature (`dev/PLAN.md` D-247).
 - A restore followed a link planted in a backup, and a manifest path that Windows reads as a device (`NUL`) or as another name (`keys.`) lost a file without an error. A restore now refuses links in the backup, and such paths fail its checks (`dev/PLAN.md` D-245).
 
 ### Added
@@ -42,10 +47,12 @@ A security release. Sign-in gains limits on second-factor guessing and closes ra
 
 - A lock-out by wrong passwords answers `LockedOut` only for the identifier whose failures reached it; the account's other identifiers answer `Failed`, still without a password check. A lock-out by wrong codes answers `LockedOut` for every identifier.
 - A ban, a suspension, or a lock-out set with `set_standing` answers `Failed` to every password, the right one too, without checking it, and counts as a failure. `standing` still reads it.
-- A new password, set by a reset or by an administrator, ends the account's lock-outs.
+- A new password, set by a reset or by an administrator, ends the account's lock-outs, those of each of its identifiers too.
 - `sign_in` can answer `Failed` to the right password when a password change, a sign-out everywhere, a ban, or an erasure lands while it runs.
-- `rotate` fails with `Busy` when the session table is full, and with `Busy { what: "session rotation" }` on a seventeenth rotation of one session within an hour; the token it was given still works.
-- Past an account's cap on revoked entries, its oldest revoked token reads as `Unknown` instead of `Revoked`.
+- `rotate` fails with `Busy` when the session table is full, and with `Busy { what: "session rotation" }` on a sixty-fifth rotation of one session within an hour; the token it was given still works, so a caller can go on with it.
+- Past an account's cap on revoked entries (at least 128), its oldest revoked token that no session keeps from its rotations reads as `Unknown` instead of `Revoked`.
+- `account(id)` and the calls that read an account record answer `Corrupt` when the account's data key slot is damaged.
+- `rekey` fails with `Corrupt` when a data key slot is damaged, before it changes anything.
 - `RealmPolicy::listing_budget` is items a minute per account listed, and also how many accounts may be listed a minute.
 - `docs/API.md`: split auth is not yet ready for production use; an idempotency key should name the account it acts for; `serve_auth_process` does not belong in a program that runs with raised privileges.
 
@@ -56,11 +63,12 @@ A security release. Sign-in gains limits on second-factor guessing and closes ra
 - A full session table refuses an issue, a rotation, a token, and a decoy before they commit, and the refused rotation's token still works; the database reopens after the table filled; an account signing in and out without end keeps its revoked entries within its cap.
 - Restores to a point before a role was taken, a passkey or device removed, or a recovery code used keep them removed, and give back no role granted later.
 - A key of a suspended account answers `Blocked` and works again when the suspension ends; a ban stops it; a lock-out does not; a key made while its account is erased does not land.
-- Sixteen quick rotations keep the first token as reuse; the seventeenth waits and the current token still works.
+- A new password ends the lock-out of the identifier that reached it, and of the account's other identifier, at once and across a clean restart.
+- Sixty-four quick rotations keep the first token as reuse; the sixty-fifth waits and the current token still works.
 - Another identifier of a locked-out account answers `Failed`; a banned, suspended, or locked account answers `Failed` to every password.
 - Reset tokens leave a pending email verification in place.
 - One account's listings leave another's within the budget; a walk over every account still stops at the budget.
-- A redirect follows its page's visibility; a damaged key slot fails the read; manifest paths that name a device or end in a dot or space, and links in a backup, are refused.
+- A redirect follows its page's visibility; a damaged key slot fails the read, and a re-key refuses it and changes nothing; manifest paths that name a device or end in a dot or space, and links in a backup, are refused.
 
 ## [0.9.54] - 2026-12-23
 

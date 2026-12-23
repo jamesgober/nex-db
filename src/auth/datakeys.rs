@@ -388,6 +388,44 @@ impl DataKeys {
         Ok(())
     }
 
+    /// Open every slot under the file key it is sealed under, and fail
+    /// with [`Error::Corrupt`] (at the slot's number) at the first that
+    /// does not open: a re-key checks this before it switches the key
+    /// ring, since a slot it cannot seal again after the switch would stop
+    /// every later checkpoint. Cost: one read of the file and one AEAD
+    /// open per account (an estimated 1 to 2 s at 1,000,000 accounts,
+    /// once per re-key).
+    pub(crate) fn check(&self) -> Result<()> {
+        let mut inner = self.lock();
+        let mut bytes = Vec::new();
+        let file = inner.file(&self.path)?;
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut bytes))
+            .map_err(io("reading the data key file"))?;
+        let bytes = Zeroizing::new(bytes);
+        let keys = self.keys();
+        let key = keys.of(inner.generation)?;
+        let body = bytes
+            .get(HEADER..)
+            .ok_or_else(|| Error::corrupt("the data key file", 0))?;
+        for (n, slot) in body.chunks_exact(SLOT).enumerate() {
+            if slot.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let opened = Crypt::xchacha20_poly1305()
+                .decrypt_with_aad(&key[..], &slot[24..24 + SEALED], &slot[..16])
+                .map(Zeroizing::new);
+            if opened.is_err() {
+                return Err(Error::corrupt(
+                    "a slot of the data key file (damaged; restore the file from a backup before a re-key)",
+                    n as u64,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The key of `account`, or `None` when it has none (an account from
     /// before 0.5, or one erased).
     pub(crate) fn get(&self, account: AccountId) -> Result<Option<Zeroizing<[u8; 32]>>> {

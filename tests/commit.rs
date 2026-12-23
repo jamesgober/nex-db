@@ -518,8 +518,8 @@ impl Observer for Events {
 }
 
 /// A session rotated on every request (as after each device proof) holds
-/// itself and the tokens it replaced in the last hour, at most 16: the
-/// seventeenth rotation within the hour waits, also after a reopen; a
+/// itself and the tokens it replaced in the last hour, at most 64: the
+/// sixty-fifth rotation within the hour waits, also after a reopen; a
 /// replaced token presented after its successor was used revokes the
 /// session.
 #[test]
@@ -548,28 +548,28 @@ fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
         .unwrap();
     let mut tokens = vec![db.auth().issue_session(ann, SessionSpec::web()).unwrap()];
     let base = db.memory().sessions();
-    for n in 0..16 {
+    for n in 0..64 {
         let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
         tokens.push(next);
-        assert!(db.memory().sessions() <= base + 16, "after {n} rotations");
+        assert!(db.memory().sessions() <= base + 64, "after {n} rotations");
     }
     assert!(busy(&db, tokens.last().unwrap()));
-    assert_eq!(db.memory().sessions(), base + 16);
+    assert_eq!(db.memory().sessions(), base + 64);
     drop(db);
 
     // The links of rotations a checkpoint holds are not saved, so after a
     // reopen the tokens replaced before the close stay until their day is
     // out, refused but no longer linked, and the next rotations count
-    // afresh: at most 16 more per session per restart.
+    // afresh: at most 64 more per session per restart.
     let db = open();
-    assert!(db.memory().sessions() <= base + 16);
-    for _ in 0..16 {
+    assert!(db.memory().sessions() <= base + 64);
+    for _ in 0..64 {
         let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
         tokens.push(next);
-        assert!(db.memory().sessions() <= base + 32);
+        assert!(db.memory().sessions() <= base + 128);
     }
     assert!(busy(&db, tokens.last().unwrap()));
-    assert!(db.memory().sessions() <= base + 32);
+    assert!(db.memory().sessions() <= base + 128);
 
     let n = tokens.len();
     let current = &tokens[n - 1];

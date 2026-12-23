@@ -1419,6 +1419,12 @@ impl AuthEngine {
         Ok(())
     }
 
+    /// Fail with [`Error::Corrupt`] when a slot of the data key file does
+    /// not open: checked before a re-key switches the keys.
+    pub(crate) fn check_data_keys(&self) -> Result<()> {
+        self.unsealed()?.keys.check()
+    }
+
     /// True when nothing this realm holds or may read again is under the
     /// retiring keys: a pass sealed the store again after the last change
     /// under them, the store is flushed past it, the log below `floor` (the
@@ -1768,6 +1774,23 @@ impl AuthEngine {
             )),
             None => Ok(None),
         }
+    }
+
+    /// The throttle keys of every identifier of `account`, from its stored
+    /// record and from `value`, the record about to replace it. A record
+    /// that cannot be read adds none: its account cannot sign in until it
+    /// can, and one that is erased later has nothing left to lock out.
+    fn identifier_throttles(&self, account: AccountId, key: &[u8], value: &[u8]) -> Vec<[u8; 16]> {
+        let mut keys = Vec::new();
+        let stored = self.accounts.get(key).ok().flatten();
+        for bytes in [stored.as_deref(), Some(value)].into_iter().flatten() {
+            if let Ok(Some(record)) = self.decode_account(account, key, bytes) {
+                keys.extend(record.all_identifiers().map(throttle_key));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// [`load_account`](Self::load_account), with a record whose data key
@@ -3560,20 +3583,28 @@ impl AuthEngine {
                 } = op
                 {
                     let key = account_key(self.collection, *account);
-                    self.versions
-                        .record(&key, seq, Some(value), || Ok(self.accounts.get(&key)?))?;
-                    batch.put(key, *value);
                     // A password set (by a reset, or by an administrator)
                     // ends the account's lock-outs, by wrong codes too: else
                     // someone who has the old password could keep the owner
                     // out for the day whatever the owner does. A lock-out
                     // by codes restored after a restart is one by failures,
-                    // so both counts go. Several changes in one commit may
-                    // hold a password too.
+                    // so both counts go, and so does the count of each of
+                    // the account's identifiers (a lock-out by wrong
+                    // passwords is held for the identifier that reached it
+                    // too, and a checkpoint keeps both). Several changes in
+                    // one commit may hold a password too. Read before the
+                    // record is replaced, so both its old and its new
+                    // identifiers are cleared.
                     if *what == UPDATE_PASSWORD || *what == UPDATE_SEVERAL {
                         self.clear_code_failures(*account.as_bytes());
                         self.clear_failures(*account.as_bytes());
+                        for by in self.identifier_throttles(*account, &key, value) {
+                            self.clear_failures(by);
+                        }
                     }
+                    self.versions
+                        .record(&key, seq, Some(value), || Ok(self.accounts.get(&key)?))?;
+                    batch.put(key, *value);
                 }
                 if let Op::EraseAccount {
                     account,
@@ -5901,8 +5932,16 @@ impl LocalTx<'_, '_> {
     }
 
     /// Whether `mark` still stands: the account's epoch and credential are
-    /// those its check read. Both are noted as reads, so a change that
-    /// lands before this work commits makes it run again.
+    /// those its check read. This sees a change that landed before it ran.
+    /// A change landing after it, before this work's commit applies, is
+    /// not seen here: the reads are noted, but noted reads are checked
+    /// only in a serializable commit. The epoch closes that gap instead:
+    /// what is staged here carries the mark's epoch, and the session table
+    /// takes an entry of an earlier epoch than its account's as ended.
+    /// Every change of the stored hash raises the epoch (`set_password`,
+    /// and a restore applying a later password again), and so do a ban, a
+    /// suspension, a sign-out everywhere, and an erasure; no change of the
+    /// credential leaves the epoch as it was.
     fn mark_stands(&mut self, mark: &PasswordMark) -> Result<bool> {
         if self.epoch(mark.account) != mark.epoch {
             return Ok(false);
@@ -6613,6 +6652,9 @@ impl LocalTx<'_, '_> {
         self.staged.writes.push(epoch_key(&account));
         self.staged.writes.push(recovery_conflict(&account));
         self.staged.writes.push(totp_conflict(&account));
+        // What binding or removing a device writes: one landing after
+        // this erasure runs again and finds no account.
+        self.staged.writes.push(device_conflict(&account, None));
         for digest in &identifiers {
             self.staged.writes.push(identifier_key(collection, digest));
             let _ = self.staged.removed.insert(*digest);
@@ -6744,6 +6786,20 @@ impl LocalTx<'_, '_> {
                     if engine.passkey_record(&digest)?.is_some() {
                         let _ = self.remove_passkey(account, passkey_id(&digest))?;
                     }
+                }
+                // A build without passkeys cannot remove one again, and
+                // the removals it would apply are dropped once this pass
+                // is over: refuse the open rather than give the passkey
+                // back for good.
+                #[cfg(not(feature = "passkey"))]
+                Op::PutPasskey {
+                    what: PASSKEY_REMOVED,
+                    ..
+                } => {
+                    return Err(Error::invalid(
+                        "restore",
+                        "the restored database removes a passkey again: open it first with a build that has the passkey feature",
+                    ));
                 }
                 // A recovery code used (or replaced) later works no more:
                 // the codes left are those both sets hold. A code made
@@ -7365,6 +7421,12 @@ impl LocalTx<'_, '_> {
             .keys()?
             .seal_file(&passkey_key(engine.collection, &digest), &record.encode())?;
         self.staged.writes.push(passkey_conflict(&digest));
+        // An erasure writes the account record: a passkey written back
+        // (added, or used to sign in) for an account an erasure removes
+        // first runs again, and finds no account or no passkey.
+        self.staged
+            .writes
+            .push(account_key(engine.collection, record.account));
         self.staged.ops.push(StagedOp::PutPasskey {
             digest,
             account: record.account,
@@ -7621,6 +7683,12 @@ impl LocalTx<'_, '_> {
             .keys()?
             .seal_file(&api_key_key(engine.collection, &digest), &record.encode()?)?;
         self.staged.writes.push(api_key_conflict(&record.id));
+        // As for a passkey: a key made or revoked for an account an
+        // erasure removes first runs again, and finds no account or no
+        // key.
+        self.staged
+            .writes
+            .push(account_key(engine.collection, record.account));
         self.staged.ops.push(StagedOp::PutKey {
             id: record.id,
             digest,

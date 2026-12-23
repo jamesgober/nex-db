@@ -1799,15 +1799,25 @@ fn main() {
     if nex_db::serve_auth_process().unwrap() {
         return;
     }
-    // `cargo test -- name` runs the tests whose names hold `name`.
-    let filters: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
+    // `cargo test -- name` runs the tests whose names hold `name`, and
+    // `--skip name` leaves out those whose names hold it, as libtest does.
+    let mut filters: Vec<String> = Vec::new();
+    let mut skips: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--skip" {
+            skips.extend(args.next());
+        } else if !arg.starts_with('-') {
+            filters.push(arg);
+        }
+    }
     let mut failed = Vec::new();
     let mut ran = 0;
     for (name, test) in TESTS {
         if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
+            continue;
+        }
+        if skips.iter().any(|f| name.contains(f.as_str())) {
             continue;
         }
         ran += 1;

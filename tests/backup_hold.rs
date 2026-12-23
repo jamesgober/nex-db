@@ -9,7 +9,8 @@
 //! no step of the hold growing with size. The limit and the sizes are the
 //! same as when it ran among them.
 //!
-//! The figures are printed on every run.
+//! The figures are printed on every run, with the hold split by step
+//! (`BackupInfo::held_steps`, 0.9.54).
 
 use std::path::{Path, PathBuf};
 
@@ -81,6 +82,7 @@ fn first_backup_under_writes(
     std::time::Duration,
     std::time::Duration,
     nex_db::Position,
+    nex_db::HoldSteps,
 ) {
     use std::{
         sync::atomic::{AtomicBool, Ordering},
@@ -116,7 +118,13 @@ fn first_backup_under_writes(
             .map(|(_, w)| *w)
             .max()
             .unwrap_or_default();
-        (until - from, info.held(), during, info.position())
+        (
+            until - from,
+            info.held(),
+            during,
+            info.position(),
+            info.held_steps(),
+        )
     })
 }
 
@@ -127,14 +135,39 @@ fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
     let t = TempDir::new("flat");
     let db = open(&t.at("live"));
     seed_pages(&db, 0, 300);
-    let (took_1, held_1, during_1, at_1) = first_backup_under_writes(&db, &t.at("one"));
+    let (took_1, held_1, during_1, at_1, steps_1) = first_backup_under_writes(&db, &t.at("one"));
     seed_pages(&db, 300, 2700);
-    let (took_10, held_10, during_10, at_10) = first_backup_under_writes(&db, &t.at("ten"));
+    let (took_10, held_10, during_10, at_10, steps_10) =
+        first_backup_under_writes(&db, &t.at("ten"));
     println!(
         "first backup at 1x (4.8 MiB of pages): took {took_1:?}, held {held_1:?}, longest \
          commit wait {during_1:?}; at 10x: took {took_10:?}, held {held_10:?}, longest commit \
          wait {during_10:?}"
     );
+    for (size, steps) in [("1x", steps_1), ("10x", steps_10)] {
+        println!(
+            "held at {size}: base {:?}, freeze {:?}, checks {:?}, log tail {:?}, sync {:?}, \
+             keys {:?}, copy {:?}",
+            steps.base(),
+            steps.freeze(),
+            steps.checks(),
+            steps.log_tail(),
+            steps.sync(),
+            steps.keys(),
+            steps.copy()
+        );
+    }
+    for (steps, held) in [(steps_1, held_1), (steps_10, held_10)] {
+        let sum = steps.base()
+            + steps.freeze()
+            + steps.checks()
+            + steps.log_tail()
+            + steps.sync()
+            + steps.keys()
+            + steps.copy();
+        assert!(sum <= held, "{steps:?} {held:?}");
+        assert_eq!(steps.copy(), std::time::Duration::ZERO, "{steps:?}");
+    }
     let slack = std::time::Duration::from_millis(150);
     assert!(held_10 <= held_1 * 3 + slack, "{held_1:?} {held_10:?}");
     assert!(held_10 < took_10 / 2, "{held_10:?} {took_10:?}");

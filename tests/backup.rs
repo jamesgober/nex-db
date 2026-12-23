@@ -682,6 +682,14 @@ fn test_a_later_backup_holds_writes_only_for_the_new_records() {
         stop.store(true, Ordering::Release);
         let waits = writer.join().unwrap();
         assert!(info.incremental());
+        // A later backup has no base to fix and copies no store with
+        // writes held; its steps add up to no more than its hold.
+        let steps = info.held_steps();
+        assert_eq!(steps.base() + steps.copy(), Duration::ZERO);
+        assert!(
+            steps.freeze() + steps.checks() + steps.log_tail() + steps.sync() + steps.keys()
+                <= info.held()
+        );
         let overlaps = |started: Instant, wait: Duration| started <= to && started + wait >= from;
         let longest = |keep: bool| {
             waits

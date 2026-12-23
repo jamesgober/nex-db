@@ -1965,8 +1965,14 @@ content is copied as stored. The root key is in the backup only for a
 database whose key lives in its own directory (`BackupInfo::holds_key()`);
 the key ring of a re-keyed database is copied, and a backup and a re-key
 wait for each other.
-`BackupInfo` also gives `position()`, `base()`, `incremental()`, and since
-0.9.52 `held()`. A first backup 0.9.52 writes has manifest format 2 (its log
+`BackupInfo` also gives `position()`, `base()`, `incremental()`, since
+0.9.52 `held()`, and since 0.9.54 `held_steps()`: how the hold divides
+between fixing a first backup's base, the commits in flight finishing, the
+key and seal checks, adding the last log records, syncing the backup's log,
+copying the engines' key files, and, for a first backup that copied every
+store with writes held, that copy. On a busy disk the sync is the step that
+stretches: it waits for the disk like any write. The steps are for finding
+out where the hold goes; how it is split may change between versions. A first backup 0.9.52 writes has manifest format 2 (its log
 starts below its base): earlier versions refuse to restore it or add to it.
 Backups earlier versions wrote restore and take later backups as before.
 

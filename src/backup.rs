@@ -204,6 +204,7 @@ pub struct BackupInfo {
     incremental: bool,
     holds_key: bool,
     held: Duration,
+    steps: HoldSteps,
 }
 
 impl BackupInfo {
@@ -240,6 +241,95 @@ impl BackupInfo {
     #[must_use]
     pub const fn held(&self) -> Duration {
         self.held
+    }
+
+    /// How [`held`](Self::held) divides between the backup's steps
+    /// (0.9.54).
+    #[must_use]
+    pub const fn held_steps(&self) -> HoldSteps {
+        self.steps
+    }
+}
+
+/// How long commits waited for each step of a backup (0.9.54), from
+/// [`BackupInfo::held_steps`]. A step the backup did not take is zero. The
+/// steps add up to [`BackupInfo::held`] but for the moment writes take to
+/// go on again.
+///
+/// The steps are for finding out where a backup's hold goes. How the hold
+/// is split may change between versions: a step can be added or divided,
+/// so read the ones you need by name and do not rely on their sum.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HoldSteps {
+    base: Duration,
+    freeze: Duration,
+    checks: Duration,
+    log_tail: Duration,
+    sync: Duration,
+    keys: Duration,
+    copy: Duration,
+}
+
+impl HoldSteps {
+    /// A first backup fixing its base: the commits in flight finish and
+    /// each store starts its copy.
+    #[must_use]
+    pub const fn base(&self) -> Duration {
+        self.base
+    }
+
+    /// The commits in flight finishing before the last log records are
+    /// added.
+    #[must_use]
+    pub const fn freeze(&self) -> Duration {
+        self.freeze
+    }
+
+    /// Checking that the key files, and for a first backup the seal, are
+    /// as they were when the backup started.
+    #[must_use]
+    pub const fn checks(&self) -> Duration {
+        self.checks
+    }
+
+    /// Adding the last log records to the backup's log.
+    #[must_use]
+    pub const fn log_tail(&self) -> Duration {
+        self.log_tail
+    }
+
+    /// Syncing the backup's log.
+    #[must_use]
+    pub const fn sync(&self) -> Duration {
+        self.sync
+    }
+
+    /// Copying the engines' key files, and the whole store of an engine
+    /// created after the base.
+    #[must_use]
+    pub const fn keys(&self) -> Duration {
+        self.keys
+    }
+
+    /// A first backup that copied every store with writes held: all of
+    /// that copy. Zero for a backup that copied the stores while writes
+    /// went on.
+    #[must_use]
+    pub const fn copy(&self) -> Duration {
+        self.copy
+    }
+}
+
+/// The time since the last lap, for [`HoldSteps`].
+struct Lap(Instant);
+
+impl Lap {
+    fn take(&mut self) -> Duration {
+        let now = Instant::now();
+        let took = now - self.0;
+        self.0 = now;
+        took
     }
 }
 
@@ -591,14 +681,20 @@ pub(crate) fn backup(
     crash_point!();
     before_tail();
     let held = Instant::now();
+    let mut lap = Lap(held);
+    let mut steps = HoldSteps::default();
     let frozen = core.freeze()?;
+    steps.freeze = lap.take();
     let last = frozen.last();
     same_keys(to, &key_check)?;
+    steps.checks = lap.take();
     // The live log must still hold the archive's last record, the same
     // bytes, so nothing between them is missing. Only the commits made
     // since it was copied are left to append.
     append_tail(&frozen, &archive, &tail, sealed)?;
+    steps.log_tail = lap.take();
     archive.sync()?;
+    steps.sync = lap.take();
     let mut sink = Sink {
         root,
         base: to.join(BASE),
@@ -616,6 +712,7 @@ pub(crate) fn backup(
     if let Some(err) = failed {
         return Err(err);
     }
+    steps.keys = lap.take();
     let next = Manifest {
         base: manifest.base,
         from: manifest.from,
@@ -634,6 +731,7 @@ pub(crate) fn backup(
         incremental: true,
         holds_key: manifest.holds_key,
         held,
+        steps,
     })
 }
 
@@ -789,6 +887,10 @@ fn first_backup(
         drop(frozen);
         (base, started.elapsed())
     };
+    let mut steps = HoldSteps {
+        base: held,
+        ..HoldSteps::default()
+    };
     let dumps = EndDumps { engines, token };
     crash_point!();
     // 3. Each store as at the base, while writes go on.
@@ -843,14 +945,19 @@ fn first_backup(
     // 5. The last records, with writes held.
     span!("bk.5.tail");
     let started = Instant::now();
+    let mut lap = Lap(started);
     let frozen = core.freeze()?;
+    steps.freeze = lap.take();
     let last = frozen.last();
     same_keys(to, key_check)?;
     if engines.seal_turn() != turn || sealed_mark(root).is_some() != sealed.is_some() {
         return Err(sealed_changed());
     }
+    steps.checks = lap.take();
     append_tail(&frozen, &archive, &tail, false)?;
+    steps.log_tail = lap.take();
     archive.sync()?;
+    steps.sync = lap.take();
     let mut failed = None;
     engines.each(&mut |engine| {
         if failed.is_some() {
@@ -872,6 +979,7 @@ fn first_backup(
     if let Some(err) = failed {
         return Err(err);
     }
+    steps.keys = lap.take();
     let base = if whole.is_empty() { base } else { last };
     drop(frozen);
     held += started.elapsed();
@@ -893,6 +1001,7 @@ fn first_backup(
         incremental: false,
         holds_key,
         held,
+        steps,
     })
 }
 
@@ -1010,6 +1119,10 @@ fn frozen_first(
         incremental: false,
         holds_key,
         held,
+        steps: HoldSteps {
+            copy: held,
+            ..HoldSteps::default()
+        },
     })
 }
 
@@ -2072,6 +2185,10 @@ mod tests {
         TEST_CAP.with(|cap| cap.set(None));
         let last = during.iter().map(|(seq, _)| *seq).max().unwrap();
         assert!(info.base().get() >= last, "the base came after the writes");
+        // All of the hold was the copy.
+        let steps = info.held_steps();
+        assert_eq!(steps.copy(), info.held());
+        assert_eq!(steps.base() + steps.freeze() + steps.keys(), Duration::ZERO);
         let manifest = fs::read(to.join(MANIFEST)).unwrap();
         assert_eq!(manifest[8..10], FORMAT.to_le_bytes());
         changes.extend(during.iter().cloned());

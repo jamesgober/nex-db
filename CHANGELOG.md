@@ -8,7 +8,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [0.9.54] - 2026-12-23
 
-A session issued inside a commit can give its id there, so the application can store a record of the session in the same commit.
+A session issued inside a commit can give its id there, so the application can store a record of the session in the same commit. A backup also says how long writes waited for each of its steps.
 
 ### Upgrading
 
@@ -18,10 +18,12 @@ A session issued inside a commit can give its id there, so the application can s
 ### Added
 
 - `AuthTx::issue_session_with_id(account, spec) -> Result<(Token, SessionId)>`: as `issue_session`, and also the session's id, the one `Auth::sessions` lists, `validate` returns, and `revoke_session` takes (`dev/PLAN.md` D-228). `issue_session` is unchanged. The id is derived from the token's digest under a key of its own, as before, so it cannot be turned into the token.
+- `BackupInfo::held_steps() -> HoldSteps`: how long commits waited for each step of a backup (the base, the commits in flight finishing, the checks, the last log records, the sync, the key files, a copy made with writes held). They add up to `held()` but for the moment writes take to go on again. They are for finding out where the hold goes; the split may change between versions, and `HoldSteps` is `#[non_exhaustive]` (`dev/PLAN.md` D-229).
 
 ### Tests
 
 - A session issued with its id is recorded in the same commit; the id matches what `validate` and `sessions` give and revokes the session; two in one commit get two ids; a refused issue lands nothing. The same through the auth process, and after the database reopens embedded.
+- A backup's steps add up to no more than its hold; a later backup has no base or copy step; a first backup that copied with writes held has all of its hold in the copy. The test that a first backup holds writes the same at ten times the size prints the hold by step on every run.
 - A peer of 0.9.53 (auth messages 2) is refused in the hello both ways, with an error naming both sides' messages and versions; the database is left unlocked and opens split at once.
 
 ## [0.9.53] - 2026-12-23

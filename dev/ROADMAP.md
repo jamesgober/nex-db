@@ -225,6 +225,7 @@ Before any 1.0 release candidate (`PLAN.md` D-043):
 - [x] An account takes its roles and standing in the commit that creates it, so a sign-up is one commit (D-223).
 - [x] A restore before an erasure gives the account nothing back (D-224); a backup of a sealed database restores sealed (D-225); a missing log tail fails the backup, a failed first backup removes what it wrote, a later backup pins the log, and pacing stops past half the cap (D-226).
 - [x] A session issued in a commit gives its id there, so a record of it lands in the same commit (D-228).
+- [x] A backup says how long writes waited for each of its steps; the ten-times hold test prints it on every run (D-229).
 - The security and edge-case review run again.
 - [x] A kill child with a second writer, so the kill test reaches checkpoint races too, its catch rate for the planted `checkpoint_not_durable` bug measured over several CI runs. Its leg counts again once it catches the plant in at least 9 of 10 runs within its time budget (D-211): four writers caught it in 15 of 15 runs, each within its first 130 iterations, and the leg counts.
 - A power-cut test that reaches checkpoint races without thousands of acknowledged commits: an outage build with one hold point that pauses a checkpoint while a commit is numbered but not yet applied, and a `dm-log-writes` mark only there. The planted `checkpoint_not_durable` bug then runs under the power-cut test as well (D-211).

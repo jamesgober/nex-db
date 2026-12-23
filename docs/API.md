@@ -1902,8 +1902,12 @@ key, the first time the key is written during the copy, and memory for the
 values kept, at most 64 MiB for the whole backup. Past that the backup
 starts again and copies every store with writes waiting, as a first backup
 did before 0.9.52; so does the part of a split auth engine, whose stores
-are in its own process. A checkpoint during the copy runs, and keeps the
-log records the copy still needs. `BackupInfo::held()` says how long
+are in its own process, and a store another first backup is copying at
+the same time (a store takes one copy at a time): such a store is copied
+in the backup's last step, with writes waiting. Since 0.9.53 the copy
+writes at up to 128 MiB/s while writes go on, and at full speed once the
+values kept pass half of the 64 MiB. A checkpoint during the copy runs, and
+keeps the log records the copy still needs. `BackupInfo::held()` says how long
 writes waited. Each later backup into the same directory
 adds the commits made since, so a restore can reach any commit from the
 first backup to the last. Since 0.9.36 it copies the commits already made
@@ -1933,12 +1937,32 @@ wait for each other.
 starts below its base): earlier versions refuse to restore it or add to it.
 Backups earlier versions wrote restore and take later backups as before.
 
+While a first backup copies, the database keeps every log record from
+where the backup started, so the log grows with the commits made
+meanwhile. Back up to another disk than the database's, or check first that
+the backup's disk has room for the whole database: a commit that meets a
+full disk stops writes. Since 0.9.53 a first backup that fails removes what
+it wrote, so the directory takes a backup again, and a later backup keeps
+the log from its archive's last commit for as long as it runs, so a
+checkpoint meanwhile does not make it fail.
+
+A backup of a sealed database restores to a database that opens sealed;
+unseal it as the original (0.9.53; earlier backups taken sealed, after a
+checkpoint, restore to a database that does not open). A first backup
+fails when the database is sealed or unsealed while it runs: take it again.
+A later backup into a directory whose first backup was taken sealed fails
+once auth changes were committed since: back up into a new directory.
+
 `restore` builds a new database in an empty directory, opened with the same
 key source. `At(time)` restores the commits up to the last one before the
 first commit made after `time`. Revocations survive a restore: sessions
 ended, sign-outs everywhere, blocking standings, password changes, revoked
-API keys, and erasures committed after the restore point are applied again,
-in one commit, when the restored database first opens.
+API keys, removed identifiers (0.9.53), and erasures committed after the
+restore point are applied again, in one commit, when the restored database
+first opens. Since 0.9.53 an erasure is applied again even when the restored
+stores still hold the account (erased after the restore point, or while a
+first backup copied): its sessions, API keys, single-use tokens, recovery
+codes, passkeys, and devices give no access, and its identifiers are free.
 
 ## Read replica
 

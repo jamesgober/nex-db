@@ -592,7 +592,7 @@ impl ListingWindow {
 
 /// The file whose presence in the auth directory means the database is
 /// sealed: it opens with no auth key until an operator unseals it.
-const SEALED_FILE: &str = "sealed";
+pub(crate) const SEALED_FILE: &str = "sealed";
 
 /// True when the database whose auth directory is `auth_dir` is sealed: the
 /// mark is there (read as [`fs::write_atomic`] files are, so a mark a crash
@@ -4966,10 +4966,9 @@ impl AuthTx<'_, '_> {
 
     /// Stage again what the auth section of commit `seq`, made after a
     /// restore point, took away: ended sessions, sign-outs everywhere,
-    /// erasures, revoked API keys, removed devices, and from a replaced
-    /// account record its
-    /// password and a standing that blocks. Everything else in it is left
-    /// out.
+    /// erasures, removed identifiers, revoked API keys, removed devices,
+    /// and from a replaced account record its password and a standing that
+    /// blocks. Everything else in it is left out.
     pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.reapply(seq, section),
@@ -6263,7 +6262,16 @@ impl LocalTx<'_, '_> {
                         at_ms,
                     });
                 }
-                Op::EraseAccount { account, .. } => self.erase_if_present(account)?,
+                Op::EraseAccount {
+                    account,
+                    identifiers,
+                    ..
+                } => self.erase_if_present(account, identifiers)?,
+                Op::SetIdentifier {
+                    digest,
+                    account: None,
+                    ..
+                } => self.unlink_if_present(digest)?,
                 Op::UpdateAccount { account, value, .. } => {
                     let key = account_key(engine.collection, account);
                     let (Some(later), Some(now)) = (
@@ -6309,11 +6317,77 @@ impl LocalTx<'_, '_> {
         Ok(())
     }
 
-    fn erase_if_present(&mut self, account: AccountId) -> Result<()> {
-        match self.record(account)? {
-            Some(_) => self.erase_account(account),
-            None => Ok(()),
+    /// Erase `account` again after a restore, when the restored stores
+    /// still hold it. Its record usually cannot be opened then: the erasure
+    /// destroyed its data key, and the restored key file (copied after the
+    /// erasure) no longer holds it. So whether it is there is decided by its
+    /// row, not its record, and its identifiers come from the logged
+    /// erasure. Staging the same operations as [`erase_account`](Self::erase_account)
+    /// removes everything that gave access: the record, identifiers,
+    /// passkeys, remembered devices, second factors, recovery codes, and API
+    /// keys, and the erased epoch ends every session.
+    fn erase_if_present(&mut self, account: AccountId, identifiers: Vec<[u8; 32]>) -> Result<()> {
+        if self.record(account)?.is_some() {
+            return self.erase_account(account);
         }
+        let engine = self.staged.engine;
+        let key = account_key(engine.collection, account);
+        if engine.accounts.get(&key)?.is_none() {
+            return Ok(());
+        }
+        let at_ms = now_ms();
+        let _ = self.staged.raised.insert(account, ERASED_EPOCH);
+        let collection = engine.collection;
+        self.staged.writes.push(key);
+        self.staged.writes.push(epoch_key(&account));
+        for digest in &identifiers {
+            self.staged.writes.push(identifier_key(collection, digest));
+            let _ = self.staged.removed.insert(*digest);
+        }
+        self.staged.ops.push(StagedOp::RaiseEpoch {
+            account,
+            epoch: ERASED_EPOCH,
+            at_ms,
+        });
+        self.staged.ops.push(StagedOp::EraseAccount {
+            account,
+            identifiers,
+            at_ms,
+        });
+        Ok(())
+    }
+
+    /// Take identifier `digest` off the account it points to after a
+    /// restore: it was removed after the restore point. Kept when it is the
+    /// only identifier the account had at the point (it had another by the
+    /// time it was removed). When the account's record cannot be opened
+    /// (an erasure later in the log destroyed its data key), only the index
+    /// entry goes, so the identifier is free again.
+    fn unlink_if_present(&mut self, digest: [u8; 32]) -> Result<()> {
+        let engine = self.staged.engine;
+        if self.staged.removed.contains(&digest) {
+            return Ok(());
+        }
+        let Some(owner) = engine.account_for(&digest)? else {
+            return Ok(());
+        };
+        if self.record(owner)?.is_some() {
+            return match self.remove_digest(owner, digest) {
+                Ok(_) | Err(Error::Invalid { .. }) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+        let _ = self.staged.identifiers.remove(&digest);
+        let _ = self.staged.removed.insert(digest);
+        self.staged
+            .writes
+            .push(identifier_key(engine.collection, &digest));
+        self.staged.ops.push(StagedOp::SetIdentifier {
+            digest,
+            account: None,
+            at_ms: now_ms(),
+        });
+        Ok(())
     }
 
     fn record(&self, account: AccountId) -> Result<Option<AccountRecord>> {

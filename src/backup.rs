@@ -27,7 +27,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -64,6 +67,35 @@ thread_local! {
     static TEST_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: first backups on this thread hold writes for all of it.
     pub(crate) static TEST_FROZEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: called by backups on this thread after the last copy
+    /// pass, just before writes are held for the log tail.
+    static TEST_BEFORE_TAIL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: run the hook set for this thread, if any.
+fn before_tail() {
+    #[cfg(test)]
+    {
+        let hook = TEST_BEFORE_TAIL.with(std::cell::RefCell::take);
+        if let Some(mut hook) = hook {
+            hook();
+            TEST_BEFORE_TAIL.with(|cell| *cell.borrow_mut() = Some(hook));
+        }
+    }
+}
+
+/// The archive's last record must be `last`, the commit the manifest is
+/// about to claim: a missing tail fails the backup instead of leaving one
+/// that holds less than it says. One record is read.
+fn ends_at(archive: &CommitLog, last: Seq) -> Result<()> {
+    match last_record(archive)? {
+        Some((seq, _)) if seq == last => Ok(()),
+        found => Err(Error::corrupt(
+            "the backup log (it does not end at the backup's last commit)",
+            found.map_or(0, |(seq, _)| seq),
+        )),
+    }
 }
 
 /// The most bytes per second a first backup writes its store dumps at
@@ -97,10 +129,15 @@ fn dump_rate() -> Option<u64> {
 }
 
 /// Keeps a stream of writes at or under a rate: after every MiB it sleeps
-/// until the bytes written so far are due at that rate.
+/// until the bytes written so far are due at that rate. It stops pacing
+/// for good once the backup's stores keep more than half their cap: a
+/// slower dump keeps more of what writes replace, and past the cap the
+/// backup copies again with writes held, which costs far more than the
+/// disk bandwidth pacing saves.
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 struct Pace {
     rate: Option<u64>,
+    kept: Option<Arc<Kept>>,
     began: Instant,
     bytes: u64,
     unchecked: u64,
@@ -108,9 +145,10 @@ struct Pace {
 
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 impl Pace {
-    fn new(rate: Option<u64>) -> Self {
+    fn new(rate: Option<u64>, kept: Option<Arc<Kept>>) -> Self {
         Self {
             rate,
+            kept,
             began: Instant::now(),
             bytes: 0,
             unchecked: 0,
@@ -125,6 +163,10 @@ impl Pace {
             return;
         }
         self.unchecked = 0;
+        if self.kept.as_ref().is_some_and(|kept| kept.past_half()) {
+            self.rate = None;
+            return;
+        }
         let due = Duration::from_secs_f64(self.bytes as f64 / rate as f64);
         if let Some(ahead) = due.checked_sub(self.began.elapsed()) {
             span!("bk.dump.pace");
@@ -368,6 +410,8 @@ pub(crate) struct Sink<'a> {
     keys_only: bool,
     /// The rate store dumps are written at: only while writes go on.
     rate: Option<u64>,
+    /// What the dumps keep, while they are paced.
+    kept: Option<Arc<Kept>>,
 }
 
 #[cfg(feature = "split-auth")]
@@ -381,6 +425,7 @@ impl<'a> Sink<'a> {
             items: Vec::new(),
             keys_only,
             rate: None,
+            kept: None,
         }
     }
 
@@ -443,7 +488,7 @@ impl BackupSink for Sink<'_> {
         let dump = CommitLog::open(&under(&self.base, &format!("{rel}.dump")))?;
         {
             span!("bk.dump.write");
-            let mut pace = Pace::new(self.rate);
+            let mut pace = Pace::new(self.rate, self.kept.clone());
             for (key, value) in pairs {
                 let pair = encode_pair(&key, &value)?;
                 dump.append(&pair)?;
@@ -500,7 +545,11 @@ pub(crate) fn backup(
     }
     let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
     let Some(manifest) = existing else {
-        return first_backup(core, engines, root, to, &key_check);
+        let result = first_backup(core, engines, root, to, &key_check);
+        if result.is_err() {
+            remove_first_backup(to);
+        }
+        return result;
     };
     // A later backup does most of its work before writes wait: it opens
     // the archive (the open reads and checks every record, flushes what it
@@ -509,6 +558,13 @@ pub(crate) fn backup(
     // then. Nothing else writes to the archive while the lock is held.
     let archive = CommitLog::open(&to.join(ARCHIVE))?;
     let (seq, bytes) = last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
+    // Keep the log from the archive's last record on: a checkpoint during
+    // the passes below cannot cut what the backup continues from. Taken
+    // with checkpoints held off; a log already past it fails below.
+    let _pin = {
+        let _checkpoints = core.hold_checkpoints();
+        core.pin_log(seq)
+    };
     let mut tail = Tail {
         seq,
         bytes,
@@ -521,17 +577,19 @@ pub(crate) fn backup(
     same_keys(to, &key_check)?;
     // A log that no longer holds the archive's last record fails here,
     // before writes wait.
-    copy_durable(core, &archive, &mut tail, durable)?;
+    let sealed = sealed_base(&manifest.items);
+    copy_durable(core, &archive, &mut tail, durable, sealed)?;
     // Catch up: each pass reads only the records since the last, so writes
     // wait below only for the few committed during the last pass.
     for _ in 0..2 {
         let durable = core.visible();
         same_keys(to, &key_check)?;
-        copy_durable(core, &archive, &mut tail, durable)?;
+        copy_durable(core, &archive, &mut tail, durable, sealed)?;
     }
     archive.sync()?;
     // A crash here leaves a backup that restores up to the commits copied.
     crash_point!();
+    before_tail();
     let held = Instant::now();
     let frozen = core.freeze()?;
     let last = frozen.last();
@@ -539,14 +597,16 @@ pub(crate) fn backup(
     // The live log must still hold the archive's last record, the same
     // bytes, so nothing between them is missing. Only the commits made
     // since it was copied are left to append.
-    append_tail(&frozen, &archive, &tail)?;
+    append_tail(&frozen, &archive, &tail, sealed)?;
     archive.sync()?;
+    ends_at(&archive, last.max(tail.seq))?;
     let mut sink = Sink {
         root,
         base: to.join(BASE),
         items: manifest.items,
         keys_only: true,
         rate: None,
+        kept: None,
     };
     let mut failed = None;
     engines.each(&mut |engine| {
@@ -577,8 +637,14 @@ pub(crate) fn backup(
 
 /// Append to `archive` the records of the frozen log after the archive's
 /// last one (`tail`), which the log must still hold with the same bytes.
-fn append_tail(frozen: &Frozen<'_>, archive: &CommitLog, tail: &Tail) -> Result<()> {
+fn append_tail(
+    frozen: &Frozen<'_>,
+    archive: &CommitLog,
+    tail: &Tail,
+    sealed_base: bool,
+) -> Result<()> {
     let mut found = false;
+    let mut refused = false;
     let mut scan = |at, record: &[u8]| {
         let seq = seq_of(record, at)?;
         if seq == tail.seq {
@@ -587,14 +653,22 @@ fn append_tail(frozen: &Frozen<'_>, archive: &CommitLog, tail: &Tail) -> Result<
             }
             found = true;
         } else if seq > tail.seq && found {
+            if sealed_base && touches_auth(record, at)? {
+                refused = true;
+                return Err(sealed_base_moved_on());
+            }
             archive.append(record)?;
         }
         Ok(())
     };
-    match tail.at {
-        Some(at) => frozen.records_from(at, &mut scan)?,
-        None => frozen.records(&mut scan)?,
+    let read = match tail.at {
+        Some(at) => frozen.records_from(at, &mut scan),
+        None => frozen.records(&mut scan),
+    };
+    if refused {
+        return Err(sealed_base_moved_on());
     }
+    read?;
     if !found {
         return Err(moved_past());
     }
@@ -659,10 +733,13 @@ fn first_backup(
         items: Vec::new(),
         keys_only: false,
         rate: None,
+        kept: None,
     };
     let key = root.join("auth").join(crate::core::keys::KEY_FILE);
     let holds_key = key.exists();
     // 1. The files checkpoints write, and the log pinned at its start.
+    let turn = engines.seal_turn();
+    let sealed = sealed_mark(root);
     let (from, pin) = {
         span!("bk.1.files");
         let _checkpoints = core.hold_checkpoints();
@@ -670,6 +747,13 @@ fn first_backup(
             .log_start()?
             .ok_or_else(|| Error::corrupt("the commit log (empty)", 0))?;
         let pin = core.pin_log(from);
+        // Sealed, the session checkpoint copied below is older than the
+        // log's start (checkpoints cut the log past it, since no session
+        // changes while sealed). The mark goes with it, so the restored
+        // database opens sealed and starts sessions from its store's mark.
+        if let Some(mark) = &sealed {
+            sink.file(mark)?;
+        }
         sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
         sink.file(key_check)?;
         sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
@@ -711,8 +795,10 @@ fn first_backup(
         if failed.is_none() {
             span!("bk.3.stores");
             sink.rate = dump_rate();
+            sink.kept = Some(Arc::clone(&kept));
             failed = engine.backup_stores(token, &mut sink).err();
             sink.rate = None;
+            sink.kept = None;
             // Its writes need keep nothing more.
             engine.end_dump(token);
             crash_point!();
@@ -744,21 +830,26 @@ fn first_backup(
     // committed during the last pass.
     for _ in 0..2 {
         span!("bk.4.catch_up");
-        copy_durable(core, &archive, &mut tail, core.visible())?;
+        copy_durable(core, &archive, &mut tail, core.visible(), false)?;
     }
     {
         span!("bk.4.sync");
         archive.sync()?;
     }
     crash_point!();
+    before_tail();
     // 5. The last records, with writes held.
     span!("bk.5.tail");
     let started = Instant::now();
     let frozen = core.freeze()?;
     let last = frozen.last();
     same_keys(to, key_check)?;
-    append_tail(&frozen, &archive, &tail)?;
+    if engines.seal_turn() != turn || sealed_mark(root).is_some() != sealed.is_some() {
+        return Err(sealed_changed());
+    }
+    append_tail(&frozen, &archive, &tail, false)?;
     archive.sync()?;
+    ends_at(&archive, last)?;
     let mut failed = None;
     engines.each(&mut |engine| {
         if failed.is_some() {
@@ -850,6 +941,8 @@ fn frozen_first(
     key_check: &Path,
 ) -> Result<BackupInfo> {
     let started = Instant::now();
+    let turn = engines.seal_turn();
+    let sealed = sealed_mark(root);
     let frozen = core.freeze()?;
     let last = frozen.last();
     frozen.checkpoint(engines)?;
@@ -859,7 +952,13 @@ fn frozen_first(
         items: Vec::new(),
         keys_only: false,
         rate: None,
+        kept: None,
     };
+    // As in `first_backup`: a checkpoint while sealed leaves the session
+    // checkpoint as the seal wrote it.
+    if let Some(mark) = &sealed {
+        sink.file(mark)?;
+    }
     sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
     sink.file(key_check)?;
     sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
@@ -887,6 +986,9 @@ fn frozen_first(
         Ok(())
     })?;
     archive.sync()?;
+    if engines.seal_turn() != turn || sealed_mark(root).is_some() != sealed.is_some() {
+        return Err(sealed_changed());
+    }
     let manifest = Manifest {
         base: last,
         from: last,
@@ -1012,7 +1114,13 @@ fn same_keys(to: &Path, key_check: &Path) -> Result<()> {
 /// A checkpoint that drops records while they are read ends the copy
 /// early: the backup finds the rest with writes held. A whole read that
 /// does not find the archive's last record fails: the log moved past it.
-fn copy_durable(core: &Core, archive: &CommitLog, tail: &mut Tail, durable: Seq) -> Result<()> {
+fn copy_durable(
+    core: &Core,
+    archive: &CommitLog,
+    tail: &mut Tail,
+    durable: Seq,
+    sealed_base: bool,
+) -> Result<()> {
     let mut found = false;
     let mut failed = None;
     let start = tail.at;
@@ -1026,6 +1134,10 @@ fn copy_durable(core: &Core, archive: &CommitLog, tail: &mut Tail, durable: Seq)
             found = true;
             tail.at = Some(at);
         } else if found && seq > tail.seq && seq <= durable {
+            if sealed_base && touches_auth(record, at)? {
+                failed = Some(sealed_base_moved_on());
+                return Err(sealed_base_moved_on());
+            }
             if let Err(err) = archive.append(record) {
                 failed = Some(err);
                 return Err(Error::corrupt("the backup log", at));
@@ -1053,6 +1165,61 @@ fn copy_durable(core: &Core, archive: &CommitLog, tail: &mut Tail, durable: Seq)
     }
 }
 
+/// The sealed mark of the database at `root` (or the copy a crash left
+/// under its next name, which the open also reads), when it is sealed.
+#[cfg(feature = "auth")]
+fn sealed_mark(root: &Path) -> Option<PathBuf> {
+    let auth = root.join("auth");
+    if !crate::auth::is_sealed(&auth) {
+        return None;
+    }
+    let mark = auth.join(crate::auth::SEALED_FILE);
+    Some(if mark.exists() {
+        mark
+    } else {
+        nfs::next_of(&mark)
+    })
+}
+
+#[cfg(not(feature = "auth"))]
+fn sealed_mark(_root: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// True when the backup items name a sealed mark: the base was taken while
+/// the database was sealed, and the restored database opens sealed.
+fn sealed_base(items: &[(u8, String)]) -> bool {
+    items.iter().any(|(_, rel)| rel.starts_with("auth/sealed"))
+}
+
+/// A backup that saw the database sealed or unsealed between its base and
+/// its end: its files and its log would disagree on what is sealed.
+fn sealed_changed() -> Error {
+    Error::invalid(
+        "backup",
+        "the database was sealed or unsealed while the backup ran; take it again",
+    )
+}
+
+/// True when `record` holds an auth section.
+fn touches_auth(record: &[u8], at: u64) -> Result<bool> {
+    Ok(record::decode(record, at)?
+        .sections
+        .iter()
+        .any(|section| section.engine == crate::engine::EngineId::AUTH))
+}
+
+/// A later backup into a directory whose base was taken sealed, of a commit
+/// with auth changes: the restored database opens sealed, and could not
+/// apply it.
+fn sealed_base_moved_on() -> Error {
+    Error::invalid(
+        "backup directory",
+        "its base was taken while the database was sealed and auth changes \
+         followed; back up into a new directory",
+    )
+}
+
 /// The error for a backup directory whose last commit the log no longer
 /// holds (a checkpoint dropped it).
 fn moved_past() -> Error {
@@ -1060,6 +1227,27 @@ fn moved_past() -> Error {
         "backup directory",
         "the log no longer holds the commits after this backup: back up into a new directory",
     )
+}
+
+/// Remove what a failed first backup wrote into `to`, which held nothing
+/// but its lock before (the backup checked): the manifest first, in any of
+/// its names (a failed directory sync can leave it written), so a crash
+/// here never leaves one naming files that are gone; then its base and its
+/// log. Best effort; the backup's own error is the one returned. A disk
+/// the backup filled is free again, and the next backup into `to` starts
+/// afresh.
+fn remove_first_backup(to: &Path) {
+    let manifest = to.join(MANIFEST);
+    for file in [
+        manifest.clone(),
+        nfs::next_of(&manifest),
+        manifest.with_extension("tmp"),
+    ] {
+        let _ = fs::remove_file(file);
+    }
+    for dir in [BASE, ARCHIVE] {
+        let _ = fs::remove_dir_all(to.join(dir));
+    }
 }
 
 /// True when `dir` holds anything but the lock file of a backup into it.
@@ -1652,6 +1840,177 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// An account erased while a first backup copies stays erased in a
+    /// restore to the backup's base, though the stores were copied as they
+    /// were before the erasure: the key file, copied at the end, no longer
+    /// holds the account's data key, and the restore applies the erasure
+    /// again from the log. Its session, API key, and identifier give
+    /// nothing back.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_an_erasure_during_a_first_backup_stays_in_a_restore_to_its_base() {
+        use crate::{ApiKeyCheck, SessionSpec, Validation};
+        let root = temp_dir();
+        let (db, changes) = seeded(&root, 300);
+        let password = "an erased account's password";
+        let ann = db.auth().sign_up("ann@example.com", password).unwrap();
+        let token = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let key = db
+            .auth()
+            .create_api_key(ann, &["posts:write"], None)
+            .unwrap();
+        let to = root.join("backup");
+        let erased = std::sync::atomic::AtomicU64::new(0);
+        let (info, _) = backup_while_writing(&db, &root, &to, 2, &changes, |n| {
+            if n == 1 {
+                db.auth().erase_account(ann).unwrap();
+                erased.store(db.position().get(), Ordering::Release);
+            }
+        });
+        let erased = erased.load(Ordering::Acquire);
+        assert!(info.base().get() < erased && erased <= info.position().get());
+        drop(db);
+        for point in [RestorePoint::Position(info.base()), RestorePoint::Latest] {
+            let into = root.join(format!("restored-{point:?}"));
+            let _ = restore(&to, &into, point).unwrap();
+            for _ in 0..2 {
+                let db = crate::Database::open(&into).unwrap();
+                assert!(db.auth().account(ann).unwrap().is_none(), "{point:?}");
+                assert!(
+                    !matches!(db.auth().validate(&token).unwrap(), Validation::Valid(_)),
+                    "{point:?}: the erased account's session is valid again"
+                );
+                assert!(
+                    !matches!(
+                        db.auth().validate_api_key(key.as_str()).unwrap(),
+                        ApiKeyCheck::Valid { .. }
+                    ),
+                    "{point:?}: the erased account's API key is valid again"
+                );
+            }
+            // The identifier is free again.
+            let db = crate::Database::open(&into).unwrap();
+            let _ = db.auth().sign_up("ann@example.com", password).unwrap();
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A seal or an unseal landing while a first backup copies fails the
+    /// backup: its files would disagree with its log on what is sealed.
+    /// The failed backup removes what it wrote, and one taken again into
+    /// the same directory works.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_seal_during_a_first_backup_fails_it() {
+        use std::sync::mpsc;
+        let root = temp_dir();
+        let (db, _) = seeded(&root, 300);
+        for (n, to) in ["sealed-during", "unsealed-during"].into_iter().enumerate() {
+            let to = root.join(to);
+            let (ask, asked) = mpsc::channel::<()>();
+            let (done, acked) = mpsc::channel::<()>();
+            let mut fired = false;
+            crate::engine::dump_hook::set(&root, move |_| {
+                if !fired {
+                    fired = true;
+                    let _ = ask.send(());
+                    let _ = acked.recv_timeout(Duration::from_secs(30));
+                }
+            });
+            let result = std::thread::scope(|scope| {
+                let db = &db;
+                let _ = scope.spawn(move || {
+                    if asked.recv().is_ok() {
+                        if n == 0 {
+                            db.seal().unwrap();
+                        } else {
+                            db.unseal().unwrap();
+                        }
+                        let _ = done.send(());
+                    }
+                });
+                let result = db.backup(&to);
+                crate::engine::dump_hook::clear(&root);
+                result
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Invalid {
+                        field: "backup",
+                        ..
+                    })
+                ),
+                "{n}: {result:?}"
+            );
+            // The failed backup took away what it wrote, so the directory
+            // takes a first backup again, and with nothing changing it
+            // works.
+            assert!(!holds_more_than_its_lock(&to).unwrap(), "{n}");
+            let info = db.backup(&to).unwrap();
+            assert!(!info.incremental());
+            verify(&to, &info).unwrap();
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Commits made after a backup's last copy pass, just before writes
+    /// are held for the log tail, are in the backup, first and later alike:
+    /// it reads back to the commit it names, and restores to it.
+    #[test]
+    fn test_commits_just_before_the_tail_are_in_the_backup() {
+        use std::sync::mpsc;
+        let root = temp_dir();
+        let (db, _) = seeded(&root, 100);
+        let to = root.join("backup");
+        for round in 0..2 {
+            let (ask, asked) = mpsc::channel::<()>();
+            let (done, acked) = mpsc::channel::<()>();
+            TEST_BEFORE_TAIL.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    ask.send(()).unwrap();
+                    acked.recv().unwrap();
+                }));
+            });
+            let info = std::thread::scope(|scope| {
+                let db = &db;
+                let _ = scope.spawn(move || {
+                    while asked.recv().is_ok() {
+                        for i in 0..3 {
+                            let _ = db
+                                .content()
+                                .put(crate::Entity::new("page").path(format!("/tail/{round}/{i}")))
+                                .unwrap();
+                        }
+                        let _ = done.send(());
+                    }
+                });
+                let info = db.backup(&to);
+                TEST_BEFORE_TAIL.with(|cell| drop(cell.borrow_mut().take()));
+                info.unwrap()
+            });
+            assert_eq!(info.incremental(), round == 1);
+            assert_eq!(info.position().get(), db.core().visible());
+            verify(&to, &info).unwrap();
+            let into = root.join(format!("restored-{round}"));
+            assert_eq!(
+                restore(&to, &into, RestorePoint::Latest).unwrap(),
+                info.position()
+            );
+            let restored = crate::Database::open(&into).unwrap();
+            assert!(
+                restored
+                    .content()
+                    .resolve(crate::DEFAULT_SITE, &format!("/tail/{round}/2"))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// A checkpoint landing while a first backup copies neither waits for
     /// it nor cuts the log records the backup still copies; the backup
     /// restores to its base and to every commit after, and once it is done
@@ -1801,6 +2160,82 @@ mod tests {
         assert_eq!(fs::read(to.join(MANIFEST)).unwrap(), manifest);
         drop(db);
         verify(&to, &first).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Pacing stops for good once the stores keep more than half their
+    /// cap: 4 MiB at 4 MiB/s takes about a second paced, while 8 MiB takes
+    /// a fraction of that once the kept values are past half the cap.
+    #[test]
+    fn test_pacing_stops_past_half_the_cap() {
+        let rate = Some(4 << 20);
+        let kept = Kept::new(1000);
+        let paced = Instant::now();
+        let mut pace = Pace::new(rate, Some(Arc::clone(&kept)));
+        for _ in 0..4 {
+            pace.wrote(1 << 20);
+        }
+        let paced = paced.elapsed();
+        assert!(paced >= Duration::from_millis(500), "{paced:?}");
+        kept.add(400);
+        assert!(!kept.past_half());
+        kept.add(101);
+        assert!(kept.past_half());
+        let unpaced = Instant::now();
+        let mut pace = Pace::new(rate, Some(kept));
+        for _ in 0..8 {
+            pace.wrote(1 << 20);
+        }
+        assert!(pace.rate.is_none());
+        let unpaced = unpaced.elapsed();
+        assert!(unpaced < Duration::from_millis(250), "{unpaced:?}");
+    }
+
+    /// A later backup keeps the log from the archive's last record on for
+    /// as long as it runs: a checkpoint between its copy passes and its
+    /// tail, one that would cut that record, leaves it, and the backup
+    /// holds every commit to the one it names.
+    #[test]
+    fn test_a_checkpoint_during_a_later_backup_keeps_its_place() {
+        use std::sync::mpsc;
+        let root = temp_dir();
+        let (db, changes) = seeded(&root, 20);
+        let to = root.join("backup");
+        let _ = db.backup(&to).unwrap();
+        let mut more = Vec::new();
+        job(&db, 1, &changes, &mut more);
+        let (ask, asked) = mpsc::channel::<()>();
+        let (done, acked) = mpsc::channel::<()>();
+        TEST_BEFORE_TAIL.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                ask.send(()).unwrap();
+                acked.recv().unwrap();
+            }));
+        });
+        let info = std::thread::scope(|scope| {
+            let (db, changes) = (&db, &changes);
+            let _ = scope.spawn(move || {
+                let mut more = Vec::new();
+                while asked.recv().is_ok() {
+                    job(db, 2, changes, &mut more);
+                    db.checkpoint_now().unwrap();
+                    job(db, 3, changes, &mut more);
+                    let _ = done.send(());
+                }
+            });
+            let info = db.backup(&to);
+            TEST_BEFORE_TAIL.with(|cell| drop(cell.borrow_mut().take()));
+            info
+        })
+        .unwrap();
+        assert!(info.incremental());
+        assert_eq!(info.position().get(), db.core().visible());
+        drop(db);
+        verify(&to, &info).unwrap();
+        assert_eq!(
+            restore(&to, root.join("restored"), RestorePoint::Latest).unwrap(),
+            info.position()
+        );
         let _ = fs::remove_dir_all(root);
     }
 

@@ -73,6 +73,18 @@ impl Kept {
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
+
+    /// Tests only: count `n` more bytes kept.
+    #[cfg(all(test, feature = "content"))]
+    pub(crate) fn add(&self, n: usize) {
+        let _ = self.bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// True once the stores keep more than half the cap, or stopped.
+    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
+    pub(crate) fn past_half(&self) -> bool {
+        self.over() || self.bytes.load(Ordering::Relaxed) > self.cap / 2
+    }
 }
 
 /// The error a dump returns once its stores kept more than the cap.
@@ -401,6 +413,79 @@ mod tests {
         assert!(!priors.runs(7));
         assert_eq!(kept.bytes(), 0);
         put(&lsm, &priors, "z", Some("after"));
+        drop(lsm);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Keys deleted since the base that sort after a page's last key are
+    /// added back to the page that ends the range, and only to it.
+    #[test]
+    fn test_keys_deleted_past_a_pages_end_are_added_back() {
+        let (dir, lsm) = store("tail");
+        let priors = Priors::default();
+        for (k, v) in [("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")] {
+            put(&lsm, &priors, k, Some(v));
+        }
+        let kept = Kept::new(1 << 20);
+        assert!(priors.begin(3, &kept));
+        put(&lsm, &priors, "c", None);
+        put(&lsm, &priors, "d", None);
+        let all = [("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        // One page to the end: a, b read, c and d added back after them.
+        let whole = priors.as_at_base(3, page(&lsm), None, None).unwrap();
+        assert_eq!(strs(&whole), all);
+        // A page through "c" adds back c, not d; the last page adds d.
+        let first = priors
+            .as_at_base(3, page(&lsm), None, Some(b"c".as_slice()))
+            .unwrap();
+        assert_eq!(strs(&first), all[..3]);
+        let last = priors
+            .as_at_base(3, Vec::new(), Some(b"c".as_slice()), None)
+            .unwrap();
+        assert_eq!(strs(&last), all[3..]);
+        priors.end(3);
+        drop(lsm);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A dump's start waits for a write already past its check: once it
+    /// returns, that write is in the store, so a page read later holds it
+    /// as the base held it, and nothing kept says otherwise.
+    #[test]
+    fn test_a_dump_start_waits_for_a_write_in_flight() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let (dir, lsm) = store("flight");
+        let priors = Priors::default();
+        put(&lsm, &priors, "a", Some("1"));
+        let written = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (inside, entered) = mpsc::channel::<()>();
+            let (lsm, priors, written) = (&lsm, &priors, &written);
+            let _ = scope.spawn(move || {
+                let mut batch = lsm_db::Batch::new();
+                batch.put("a", "2");
+                priors
+                    .write(lsm, [b"a".as_slice()], || {
+                        inside.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        lsm.write(batch)?;
+                        written.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            entered.recv().unwrap();
+            let kept = Kept::new(1 << 20);
+            assert!(priors.begin(5, &kept));
+            assert!(
+                written.load(Ordering::Acquire),
+                "the dump started before a write in flight ended"
+            );
+        });
+        let base = priors.as_at_base(5, page(&lsm), None, None).unwrap();
+        assert_eq!(strs(&base), [("a".to_owned(), "2".to_owned())]);
+        priors.end(5);
         drop(lsm);
         let _ = std::fs::remove_dir_all(dir);
     }

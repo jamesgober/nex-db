@@ -761,7 +761,7 @@ fn test_password_handles() {
 fn test_backup_and_restore_while_split() {
     let t = TempDir::new("backup");
     let (live, backup, restored) = (t.at("live"), t.at("backup"), t.at("restored"));
-    let (ann, token, info) = {
+    let (ann, token, cy, cy_token, cy_key, info) = {
         let db = split(&live);
         let ann = sign_up(&db, "ann@example.com");
         let token = token_of(sign_in(&db, "ann@example.com"));
@@ -769,12 +769,18 @@ fn test_backup_and_restore_while_split() {
         let first = db.backup(&backup).unwrap();
         assert!(!first.incremental() && first.holds_key());
         let _ = sign_up(&db, "bo@example.com");
+        let cy = sign_up(&db, "cy@example.com");
+        let cy_token = token_of(sign_in(&db, "cy@example.com"));
+        let cy_key = db.auth().create_api_key(cy, &["posts:read"], None).unwrap();
         let later = db.backup(&backup).unwrap();
         assert!(later.incremental());
-        // Taken away after the backup: stays taken away after a restore.
+        // Taken away after the backup: stays taken away after a restore,
+        // an erasure included, though the auth process's key file no
+        // longer holds the erased account's data key.
         assert!(db.auth().revoke(&token).unwrap());
+        db.auth().erase_account(cy).unwrap();
         let _ = db.backup(&backup).unwrap();
-        (ann, token, later)
+        (ann, token, cy, cy_token, cy_key, later)
     };
     let at = nex_db::restore(&backup, &restored, RestorePoint::Position(info.position())).unwrap();
     assert_eq!(at, info.position());
@@ -785,6 +791,13 @@ fn test_backup_and_restore_while_split() {
         SignIn::Success { .. }
     ));
     assert!(db.auth().validate(&token).unwrap().session().is_none());
+    assert!(db.auth().account(cy).unwrap().is_none());
+    assert!(db.auth().validate(&cy_token).unwrap().session().is_none());
+    assert_eq!(
+        db.auth().validate_api_key(cy_key.as_str()).unwrap(),
+        ApiKeyCheck::Unknown
+    );
+    let _ = sign_up(&db, "cy@example.com");
     assert!(db.auth_realm("staff").is_ok());
     drop(db);
     // The restored database opens embedded too.
@@ -1316,6 +1329,62 @@ fn test_seal_and_unseal_while_split() {
     ));
 }
 
+/// A backup of a sealed database, taken while split once checkpoints and a
+/// compaction have cut the log, restores to a database that opens sealed in either mode
+/// and gives its sessions back once unsealed.
+fn test_a_backup_taken_sealed_while_split_restores_sealed() {
+    let t = TempDir::new("sealed-backup");
+    let dir = t.at("db");
+    let db = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .checkpoint_every(16 * 1024)
+        .open()
+        .unwrap();
+    let _ = sign_up(&db, "ann@example.com");
+    let token = token_of(sign_in(&db, "ann@example.com"));
+    db.seal().unwrap();
+    let body = "x".repeat(2000);
+    for round in 0..3 {
+        for i in 0..40 {
+            let _ = db
+                .content()
+                .put(
+                    Entity::new("page")
+                        .field("body", body.as_str())
+                        .path(format!("/p{round}/{i}")),
+                )
+                .unwrap();
+        }
+    }
+    // Ordinary checkpoints have cut the log; a compaction cuts it again.
+    db.compact().unwrap();
+    let info = db.backup(t.at("backup")).unwrap();
+    drop(db);
+    let restored = t.at("restored");
+    assert_eq!(
+        nex_db::restore(t.at("backup"), &restored, nex_db::RestorePoint::Latest).unwrap(),
+        info.position()
+    );
+    {
+        let db = embedded(&restored);
+        assert!(db.is_sealed());
+        assert!(matches!(db.auth().validate(&token), Err(Error::Sealed)));
+    }
+    let db = split(&restored);
+    assert!(db.is_sealed());
+    db.unseal().unwrap();
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(
+        db.content()
+            .resolve(nex_db::DEFAULT_SITE, "/p2/39")
+            .unwrap()
+            .is_some()
+    );
+}
+
 fn test_rekey_while_split() {
     let t = TempDir::new("rekey");
     let dir = t.at("db");
@@ -1705,6 +1774,10 @@ const TESTS: &[Test] = &[
     (
         "the_auth_process_holds_the_listing_budget",
         test_the_auth_process_holds_the_listing_budget,
+    ),
+    (
+        "a_backup_taken_sealed_while_split_restores_sealed",
+        test_a_backup_taken_sealed_while_split_restores_sealed,
     ),
     ("rekey_while_split", test_rekey_while_split),
     (

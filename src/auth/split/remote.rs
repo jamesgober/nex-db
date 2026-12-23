@@ -590,6 +590,21 @@ impl<'db> RemoteStaged<'db> {
         )
     }
 
+    pub(crate) fn issue_session_with_id(
+        &mut self,
+        account: AccountId,
+        spec: SessionSpec,
+    ) -> Result<(Token, SessionId)> {
+        self.tx(
+            op::ISSUE_SESSION_WITH_ID,
+            |w| {
+                wire::put_account(w, account);
+                wire::put_spec(w, &spec)
+            },
+            |r| Ok((wire::get_token(r)?, SessionId(r.fixed()?))),
+        )
+    }
+
     fn single_use(
         &mut self,
         op: u16,

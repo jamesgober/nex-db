@@ -143,6 +143,45 @@ fn test_sign_up_across_engines_reopens_in_either_mode() {
     ));
 }
 
+/// A session issued with its id in a commit, through the auth process:
+/// the same id `validate` and `sessions` give, here and after the
+/// database reopens embedded.
+fn test_session_ids_on_issue_while_split() {
+    let t = TempDir::new("session-id");
+    let dir = t.at("db");
+    let (account, token, id) = {
+        let db = split(&dir);
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        let (account, token, id) = db
+            .commit(|tx| {
+                let account = tx.auth().create_account("ann@example.com", &hash)?;
+                let (token, id) = tx
+                    .auth()
+                    .issue_session_with_id(account, SessionSpec::web())?;
+                let _ = tx
+                    .content()
+                    .create(Entity::new("session").path(format!("/s/{id}")))?;
+                Ok((account, token, id))
+            })
+            .unwrap();
+        assert!(
+            matches!(db.auth().validate(&token).unwrap(), Validation::Valid(s) if s.id() == id)
+        );
+        let listed: Vec<_> = db
+            .auth()
+            .sessions(account)
+            .unwrap()
+            .iter()
+            .map(nex_db::SessionInfo::id)
+            .collect();
+        assert_eq!(listed, [id]);
+        (account, token, id)
+    };
+    let db = embedded(&dir);
+    assert!(matches!(db.auth().validate(&token).unwrap(), Validation::Valid(s) if s.id() == id));
+    assert!(db.auth().revoke_session(account, id).unwrap());
+}
+
 fn test_sessions_revoke_and_standing() {
     let t = TempDir::new("sessions");
     let db = split(&t.at("db"));
@@ -1706,6 +1745,10 @@ const TESTS: &[Test] = &[
     (
         "sign_up_across_engines_reopens_in_either_mode",
         test_sign_up_across_engines_reopens_in_either_mode,
+    ),
+    (
+        "session_ids_on_issue_while_split",
+        test_session_ids_on_issue_while_split,
     ),
     (
         "sessions_revoke_and_standing",

@@ -410,6 +410,70 @@ fn test_revoke_all_in_one_commit_with_a_new_session_keeps_only_the_new_one() {
     ));
 }
 
+/// A session issued in a commit gives its id there, so a record of it
+/// lands in the same commit: the id `sessions` lists, the one `validate`
+/// returns, and the one `revoke_session` takes.
+#[test]
+fn test_a_session_issued_with_its_id_is_recorded_in_the_same_commit() {
+    let dir = TempDir::new("session-id");
+    let db = Database::open(&dir.0).unwrap();
+    let password = db.auth().hash_password("pw").unwrap();
+    let (ann, token, id) = db
+        .commit(|tx| {
+            let ann = tx.auth().create_account("ann@example.com", &password)?;
+            let (token, id) = tx.auth().issue_session_with_id(ann, SessionSpec::web())?;
+            let rid = tx
+                .content()
+                .create(Entity::new("session").path(format!("/s/{id}")))?;
+            let _ = tx.content().publish(rid)?;
+            Ok((ann, token, id))
+        })
+        .unwrap();
+    let Validation::Valid(session) = db.auth().validate(&token).unwrap() else {
+        panic!("valid");
+    };
+    assert_eq!(session.id(), id);
+    assert_eq!(session.account(), ann);
+    let listed: Vec<_> = db
+        .auth()
+        .sessions(ann)
+        .unwrap()
+        .iter()
+        .map(nex_db::SessionInfo::id)
+        .collect();
+    assert_eq!(listed, [id]);
+    assert!(
+        db.content()
+            .resolve(nex_db::DEFAULT_SITE, &format!("/s/{id}"))
+            .unwrap()
+            .is_some()
+    );
+    // Two in one commit get two ids; an id is never the token.
+    let (a, b) = db
+        .commit(|tx| {
+            let a = tx.auth().issue_session_with_id(ann, SessionSpec::web())?;
+            let b = tx.auth().issue_session_with_id(ann, SessionSpec::web())?;
+            Ok((a, b))
+        })
+        .unwrap();
+    assert_ne!(a.1, b.1);
+    assert!(!a.0.as_str().contains(&a.1.to_string()));
+    assert!(db.auth().revoke_session(ann, id).unwrap());
+    assert!(!matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    // A refused issue gives nothing and the commit lands nothing.
+    db.auth()
+        .set_standing(ann, Standing::Banned { reason: 1 }, None)
+        .unwrap();
+    assert!(matches!(
+        db.commit(|tx| tx.auth().issue_session_with_id(ann, SessionSpec::web())),
+        Err(Error::Invalid { .. })
+    ));
+    assert!(db.auth().sessions(ann).unwrap().is_empty());
+}
+
 #[test]
 fn test_rotate_replaces_the_token_and_keeps_the_expiry() {
     let dir = TempDir::new("rotate");

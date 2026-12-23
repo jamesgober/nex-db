@@ -1079,6 +1079,7 @@ Inside `db.commit`, `tx.auth()` stages:
 |---|---|
 | `create_account(identifier, &HashedPassword) -> Result<AccountId>` | 0.1 |
 | `issue_session(account, spec) -> Result<Token>` | 0.1 |
+| `issue_session_with_id(account, spec) -> Result<(Token, SessionId)>` | 0.9.54 |
 | `revoke(token) -> Result<bool>` | 0.1 |
 | `plant_decoy() -> Result<Token>` | 0.7 |
 | `revoke_all`, `set_standing`, `rotate` | 0.3 |
@@ -1087,6 +1088,32 @@ Inside `db.commit`, `tx.auth()` stages:
 
 A token staged with `tx.auth().issue_session` is valid only once the commit
 returns `Ok`.
+
+`issue_session_with_id` returns the session's id with the token: the id
+`Auth::sessions` lists, `validate` returns, and `revoke_session` takes. A
+record of the session can then be stored under its id in the same commit.
+The id cannot be turned into the token.
+
+```rust
+use nex_db::{Entity, SessionSpec, Validation};
+
+# let dir = std::env::temp_dir().join(format!("nex-db-api-session-id-{}", std::process::id()));
+# let _ = std::fs::remove_dir_all(&dir);
+# let db = nex_db::open(&dir)?;
+# let password = db.auth().hash_password("pw")?;
+# let account = db.auth().create_account("di@example.com", &password)?;
+let (token, id) = db.commit(|tx| {
+    let (token, id) = tx.auth().issue_session_with_id(account, SessionSpec::web())?;
+    let _ = tx
+        .content()
+        .create(Entity::new("session").path(format!("/s/{id}")))?;
+    Ok((token, id))
+})?;
+assert!(matches!(db.auth().validate(&token)?, Validation::Valid(s) if s.id() == id));
+# drop(db);
+# let _ = std::fs::remove_dir_all(&dir);
+# Ok::<(), nex_db::Error>(())
+```
 
 Since 0.9.53 `assign_roles` and `set_standing` also act on an account
 created earlier in the same transaction: the account is created with the
@@ -1186,6 +1213,7 @@ process is the running program itself, so the two always match.
 |---|---|---|
 | 1 | 0.9.47 | the messages as of 0.9.47, unchanged from 0.9.46 |
 | 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget; audit export and its public key (two new messages) |
+| 3 | 0.9.54 | a session issued with its id (one new message) |
 
 ## The content engine
 

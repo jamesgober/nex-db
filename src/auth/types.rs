@@ -643,13 +643,17 @@ pub enum SignIn {
     },
     /// The identifier or the password is wrong.
     Failed,
-    /// The password matched, but the account may not sign in: it is locked
-    /// out after repeated failures, suspended, or banned. `until` is when it
+    /// Sign-in is locked out after repeated failures: wrong passwords
+    /// through this identifier, or wrong second-factor codes. No password
+    /// was checked, so every password answers the same. `until` is when it
     /// may sign in again; `None` means not without an administrator.
     ///
-    /// Only returned after the password matched: a wrong password on such
-    /// an account gives [`Failed`](SignIn::Failed), so only someone who knows
-    /// the password learns the account is locked.
+    /// Another identifier of the account answers [`Failed`](SignIn::Failed)
+    /// to a lock-out its own failures did not reach. A ban, a suspension,
+    /// or a lock-out set with `set_standing` answers `Failed` to every
+    /// password, the right one too: the application tells such a person by
+    /// other means. A passkey sign-in, which proves the passkey, answers
+    /// `LockedOut` for them.
     LockedOut {
         /// When the account may sign in again, if ever.
         until: Option<SystemTime>,
@@ -685,6 +689,34 @@ pub enum PasswordCheck {
         /// The account whose password matched.
         account: AccountId,
     },
+}
+
+/// What [`verify_password_marked`](crate::Auth::verify_password_marked)
+/// checked: the account, and marks of its credential and of its sessions'
+/// epoch as they were read for the check. Pass it to
+/// [`AuthTx::issue_session_marked`](crate::AuthTx::issue_session_marked),
+/// which issues a session only while both still stand: a password changed,
+/// or the account signed out everywhere, since the check gets none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PasswordMark {
+    pub(crate) account: AccountId,
+    pub(crate) epoch: u32,
+    pub(crate) credential: [u8; 16],
+}
+
+impl PasswordMark {
+    /// The account whose password matched.
+    pub fn account(&self) -> AccountId {
+        self.account
+    }
+}
+
+impl fmt::Debug for PasswordMark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordMark")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether an account may sign in.

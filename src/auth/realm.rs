@@ -96,15 +96,17 @@ impl RealmPolicy {
         self
     }
 
-    /// The admin listings of the realm ([`Auth::sessions`](crate::Auth::sessions),
-    /// [`Auth::api_keys`](crate::Auth::api_keys), and `Auth::passkeys`)
-    /// return at most `items` items a minute between them (at least 1). A
-    /// call once the minute's items are used up is refused with
-    /// [`Error::Busy`](crate::Error::Busy) and raises
+    /// The admin listings of one account ([`Auth::sessions`](crate::Auth::sessions),
+    /// [`Auth::api_keys`](crate::Auth::api_keys), `Auth::passkeys`, and
+    /// `Auth::devices`) return at most `items` items a minute between them
+    /// (at least 1), and at most `items` accounts may be listed a minute. A
+    /// call past either is refused with [`Error::Busy`](crate::Error::Busy)
+    /// and raises
     /// [`SecurityEvent::ListingBudgetExhausted`](crate::SecurityEvent::ListingBudgetExhausted);
-    /// a call that starts within the budget returns all its items. The
-    /// budget slows an application that is made to list every account's
-    /// sessions and keys. The default is 10,000.
+    /// a call that starts within the budget returns all its items. One
+    /// account that lists its own items often uses up only its own budget.
+    /// The budget slows an application that is made to list every
+    /// account's sessions and keys. The default is 10,000.
     pub fn listing_budget(mut self, items: u32) -> RealmPolicy {
         self.listing_budget = items.max(1);
         self

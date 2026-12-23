@@ -738,3 +738,60 @@ fn test_a_first_backup_takes_a_directory_holding_only_its_lock() {
     assert!(matches!(db.backup(&held), Err(Error::Locked)));
     drop(holder);
 }
+
+/// A restore to a point before a role was taken away, a passkey or device
+/// removed, or a recovery code used keeps each of them taken away, and
+/// gives back no role granted after the point. The other codes still work.
+#[cfg(all(feature = "passkey", feature = "device"))]
+#[test]
+fn test_removals_after_the_restore_point_stay_and_no_role_comes_back() {
+    use nex_db::Role;
+    let t = TempDir::new("removals");
+    let backup = t.at("backup");
+    let (point, ann, used, kept) = {
+        let db = open(&t.at("live"));
+        let admin = db
+            .auth()
+            .define_role(Role::new("admin").permission("site:admin"))
+            .unwrap();
+        let editor = db
+            .auth()
+            .define_role(Role::new("editor").permission("posts:edit"))
+            .unwrap();
+        let ann = sign_up(&db, "ann@example.com");
+        db.auth().assign_roles(ann, &[admin]).unwrap();
+        add_passkey(&db, ann);
+        let key = crypt_io::sign::Ed25519SigningKey::from_seed(&[3; 32]).unwrap();
+        let device = db
+            .auth()
+            .bind_device(ann, &nex_db::DeviceKey::ed25519(&key.public_key()).unwrap())
+            .unwrap();
+        let codes = db.auth().new_recovery_codes(ann).unwrap();
+        let mut each = codes.codes();
+        let used = each.next().unwrap().to_owned();
+        let kept = each.next().unwrap().to_owned();
+        let point = db.backup(&backup).unwrap().position();
+        // After the point: the admin role swapped for editor, the passkey
+        // and the device removed, a code used.
+        db.auth().assign_roles(ann, &[editor]).unwrap();
+        let passkey = db.auth().passkeys(ann).unwrap()[0].id();
+        assert!(db.auth().remove_passkey(ann, passkey).unwrap());
+        assert!(db.auth().remove_device(ann, device).unwrap());
+        assert!(db.auth().use_recovery_code(ann, &used).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        (point, ann, used, kept)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for _ in 0..2 {
+        let db = open(&into);
+        assert!(!db.auth().allowed(ann, "site:admin").unwrap());
+        assert!(!db.auth().allowed(ann, "posts:edit").unwrap());
+        assert!(db.auth().passkeys(ann).unwrap().is_empty());
+        assert!(db.auth().devices(ann).unwrap().is_empty());
+        assert!(!db.auth().use_recovery_code(ann, &used).unwrap());
+        drop(db);
+    }
+    let db = open(&into);
+    assert!(db.auth().use_recovery_code(ann, &kept).unwrap());
+}

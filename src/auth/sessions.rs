@@ -16,7 +16,7 @@
 //! it and the log after the checkpoint rebuilds the rest at open.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -69,6 +69,14 @@ const TOMBSTONE_MS: u64 = 24 * 60 * 60 * 1000;
 /// oldest, so a session holds at most this many plus itself however often
 /// it rotates.
 pub(crate) const ROTATED_KEPT: usize = 2;
+/// A token a rotation replaced less than this long ago is kept whatever
+/// [`ROTATED_KEPT`] says, so rotating a stolen token quickly never makes the
+/// owner's token read as never issued: presenting it is still found as
+/// reuse.
+pub(crate) const ROTATED_RECENT_MS: u64 = 60 * 60 * 1000;
+/// The most replaced tokens one session keeps, recent ones included: a
+/// rotation that would go past it while they are all recent is refused.
+pub(crate) const MAX_ROTATED_KEPT: usize = 16;
 /// How long after a rotation the token it replaced may still be presented
 /// without counting as reuse: a request sent before the rotation, still in
 /// flight.
@@ -78,6 +86,21 @@ const SHARDS: usize = 16;
 const BASE_SLOTS: usize = 512;
 /// The wheel's tick: a slot is reclaimed at most this long after its time.
 const TICK_MS: u64 = 1000;
+/// The table's room, as a multiple of the most entries it is meant to hold
+/// (`max_sessions`, which every call that adds an entry checks before it
+/// stages one). The room above it is allocated only as entries arrive. It
+/// keeps an apply from finding a shard full: an entry already in the log
+/// would otherwise stop writes, and the open after them.
+const ROOM: usize = 4;
+/// Tombstones one account keeps at most, as a share of the table: a new one
+/// past it removes the account's oldest, whose token then reads as never
+/// issued. One account that signs in and out without end then cannot fill
+/// the table every account shares.
+const ENDED_SHARE: usize = 64;
+/// The bounds of that share: at least this many tombstones per account...
+const MIN_ENDED: usize = 16;
+/// ...and at most this many.
+const MAX_ENDED: usize = 1_000;
 
 type Words = [u64; WORDS];
 type ExtWords = [u64; EXT];
@@ -102,6 +125,20 @@ pub(crate) struct Place(At);
 /// The table has no room for another entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Full;
+
+/// What an entry counts against in its account's caps: `None` for a
+/// session, and for a single-use token its purpose (a reset link, a sign-in
+/// challenge, ...), the first bytes of its payload, so one purpose's tokens
+/// never push out another's.
+pub(crate) fn class(session: &Session) -> Option<[u8; 4]> {
+    (session.idle_ms == SINGLE_USE_IDLE).then(|| {
+        let mut purpose = [0u8; 4];
+        let bytes = session.payload.as_bytes();
+        let n = bytes.len().min(4);
+        purpose[..n].copy_from_slice(&bytes[..n]);
+        purpose
+    })
+}
 
 /// Why a session older than its account's `epoch` ended.
 fn ended_by(epoch: u32) -> RevokeReason {
@@ -251,6 +288,11 @@ struct Writer {
     wheel: Wheel<u64>,
     /// Where each account's live sessions are.
     accounts: HashMap<AccountId, Vec<u64>>,
+    /// Where each account's tombstones are, oldest first, with their
+    /// digests (a place is reused once its entry is gone): those made in
+    /// this process. A checkpoint keeps no account with a tombstone, so the
+    /// ones it restores end by time alone.
+    ended: HashMap<AccountId, VecDeque<(u64, [u8; 32])>>,
 }
 
 impl Writer {
@@ -263,6 +305,16 @@ impl Writer {
             places.retain(|p| *p != at.to_u64());
             if places.is_empty() {
                 let _ = self.accounts.remove(&account);
+            }
+        }
+    }
+
+    /// The tombstone at `at` is gone.
+    fn forget_ended(&mut self, account: AccountId, at: At) {
+        if let Some(places) = self.ended.get_mut(&account) {
+            places.retain(|(p, _)| *p != at.to_u64());
+            if places.is_empty() {
+                let _ = self.ended.remove(&account);
             }
         }
     }
@@ -327,19 +379,48 @@ pub(crate) struct SessionTable {
     bindings: RwLock<HashMap<[u8; 32], Binding>>,
     /// Rotations, written under the writer's lock.
     links: RwLock<Links>,
+    /// Tombstones one account keeps at most.
+    max_ended: usize,
 }
 
 impl SessionTable {
     /// A table with room for `max` entries, its clock at `now_ms`.
     pub(crate) fn new(max: usize, now_ms: u64) -> Self {
         SessionTable {
-            table: Table::new(SHARDS, BASE_SLOTS, max),
+            table: Table::new(SHARDS, BASE_SLOTS, max.saturating_mul(ROOM)),
             writer: Mutex::new(Writer {
                 wheel: Wheel::new(TICK_MS, now_ms),
                 accounts: HashMap::new(),
+                ended: HashMap::new(),
             }),
             bindings: RwLock::new(HashMap::new()),
             links: RwLock::new(Links::default()),
+            max_ended: (max / ENDED_SHARE).clamp(MIN_ENDED, MAX_ENDED),
+        }
+    }
+
+    /// `account`'s session `digest` at `at` became a tombstone: past the
+    /// account's share, its oldest tombstones go.
+    fn note_ended(&self, w: &mut Writer, account: AccountId, at: At, digest: [u8; 32]) {
+        if account == AccountId::from_bytes([0; 16]) {
+            return;
+        }
+        let places = w.ended.entry(account).or_default();
+        places.push_back((at.to_u64(), digest));
+        let mut gone = Vec::new();
+        while places.len() > self.max_ended {
+            if let Some(oldest) = places.pop_front() {
+                gone.push(oldest);
+            }
+        }
+        for (place, digest) in gone {
+            let at = At::from_u64(place);
+            if let Some((found, entry)) = self.table.read_at(at) {
+                if found == digest && kind(&entry.words) == KIND_REVOKED {
+                    let _ = self.table.remove(at);
+                    self.links().unlink(&digest);
+                }
+            }
         }
     }
 
@@ -348,21 +429,28 @@ impl SessionTable {
     }
 
     /// Record that `new` replaced `old` at `at_ms`, a rotation, once both
-    /// are in the table. Only the [`ROTATED_KEPT`] tokens the session
-    /// replaced last stay: an older one's tombstone is removed, so its token
-    /// reads as never issued.
+    /// are in the table. The tokens the session replaced last stay: the
+    /// last [`ROTATED_KEPT`], and every one replaced within
+    /// [`ROTATED_RECENT_MS`] before this rotation (at most
+    /// [`MAX_ROTATED_KEPT`] in all). An older one's tombstone is removed, so
+    /// its token reads as never issued. Decided by the rotations' own times,
+    /// so a replay keeps the same ones.
     pub(crate) fn link(&self, old: [u8; 32], new: [u8; 32], at_ms: u64) {
-        let _w = self.writer();
+        let mut w = self.writer();
         let mut links = self.links();
         let _ = links.next.insert(old, (new, at_ms));
         let _ = links.prev.insert(new, old);
         // Walk back past the kept ones; drop the rest of the chain.
         let mut kept = new;
-        for _ in 0..ROTATED_KEPT {
-            match links.prev.get(&kept) {
-                Some(prev) => kept = *prev,
-                None => return,
+        let mut count = 0;
+        while let Some(prev) = links.prev.get(&kept).copied() {
+            let replaced_ms = links.next.get(&prev).map_or(0, |(_, at)| *at);
+            let recent = at_ms.saturating_sub(replaced_ms) < ROTATED_RECENT_MS;
+            if count >= MAX_ROTATED_KEPT || (count >= ROTATED_KEPT && !recent) {
+                break;
             }
+            kept = prev;
+            count += 1;
         }
         let mut gone = links.prev.remove(&kept);
         while let Some(digest) = gone {
@@ -370,6 +458,7 @@ impl SessionTable {
             gone = links.prev.remove(&digest);
             if let Some(found) = self.table.get(&digest) {
                 if kind(&found.words) == KIND_REVOKED {
+                    w.forget_ended(account_of(&found.words), found.at);
                     let _ = self.table.remove(found.at);
                 }
             }
@@ -382,7 +471,7 @@ impl SessionTable {
     pub(crate) fn reuse_of(&self, digest: &[u8; 32], now_ms: u64) -> Option<Reuse> {
         let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
         let (mut current, at_ms) = *links.next.get(digest)?;
-        for _ in 0..=ROTATED_KEPT {
+        for _ in 0..=MAX_ROTATED_KEPT {
             let found = self.table.get(&current)?;
             if kind(&found.words) == KIND_LIVE {
                 return Some(Reuse {
@@ -396,7 +485,26 @@ impl SessionTable {
         None
     }
 
-    /// How many rotations are linked: at most [`ROTATED_KEPT`] per live
+    /// How many of the tokens `digest`'s session replaced it keeps that a
+    /// rotation at `now_ms` would keep only because they are recent: the
+    /// next rotation is refused once they reach [`MAX_ROTATED_KEPT`].
+    pub(crate) fn recent_rotations(&self, digest: &[u8; 32], now_ms: u64) -> usize {
+        let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = *digest;
+        let mut count = 0;
+        while let Some(prev) = links.prev.get(&kept) {
+            let replaced_ms = links.next.get(prev).map_or(0, |(_, at)| *at);
+            if count >= MAX_ROTATED_KEPT || now_ms.saturating_sub(replaced_ms) >= ROTATED_RECENT_MS
+            {
+                break;
+            }
+            kept = *prev;
+            count += 1;
+        }
+        count
+    }
+
+    /// How many rotations are linked: at most [`MAX_ROTATED_KEPT`] per live
     /// session, plus those of sessions that ended since.
     #[cfg(test)]
     pub(crate) fn links_len(&self) -> usize {
@@ -549,6 +657,9 @@ impl SessionTable {
         match self.table.insert(&digest, &words, ext.as_ref(), seen) {
             Ok(at) => {
                 let _ = w.wheel.insert(deadline(&words, seen), at.to_u64());
+                if !live {
+                    self.note_ended(&mut w, session.account, at, digest);
+                }
                 if live {
                     w.index(session.account, at);
                     if let Some(bound) = session.bound {
@@ -622,7 +733,8 @@ impl SessionTable {
             }
             Some(found) => {
                 let account = account_of(&found.words);
-                if kind(&found.words) == KIND_LIVE {
+                let was_live = kind(&found.words) == KIND_LIVE;
+                if was_live {
                     w.unindex(account, found.at);
                     self.unbind(&digest, &found.words);
                 }
@@ -636,6 +748,9 @@ impl SessionTable {
                 let _ = w.wheel.insert(until, found.at.to_u64());
                 let words = encode_revoked(account, reason, until);
                 let _ = self.table.update(found.at, &words, None);
+                if was_live {
+                    self.note_ended(&mut w, account, found.at, digest);
+                }
                 Ok(())
             }
             None => self.put_tombstone(&mut w, digest, reason, now_ms.saturating_add(TOMBSTONE_MS)),
@@ -663,6 +778,7 @@ impl SessionTable {
                     let _ = self.table.update(at, &words, None);
                     let _ = w.wheel.insert(until, place);
                     self.unbind(&digest, &found.words);
+                    self.note_ended(&mut w, account, at, digest);
                 }
                 Some(Slot::Live(_)) => kept.push(place),
                 _ => {}
@@ -689,8 +805,10 @@ impl SessionTable {
             };
             let when = deadline(&found.words, found.aux);
             if when <= now_ms {
-                if kind(&found.words) == KIND_LIVE {
-                    w.unindex(account_of(&found.words), at);
+                match kind(&found.words) {
+                    KIND_LIVE => w.unindex(account_of(&found.words), at),
+                    KIND_REVOKED => w.forget_ended(account_of(&found.words), at),
+                    _ => {}
                 }
                 if self.table.remove(at) {
                     reclaimed += 1;
@@ -713,8 +831,12 @@ impl SessionTable {
 
     /// The live entries of `account` at `now_ms` (sessions and single-use
     /// tokens, before their expiry): each with its digest, when it was made,
-    /// and whether it is a single-use token. From the per-account index.
-    pub(crate) fn entries_of(&self, account: AccountId, now_ms: u64) -> Vec<([u8; 32], u64, bool)> {
+    /// and its [`class`]. From the per-account index.
+    pub(crate) fn entries_of(
+        &self,
+        account: AccountId,
+        now_ms: u64,
+    ) -> Vec<([u8; 32], u64, Option<[u8; 4]>)> {
         let w = self.writer();
         let Some(places) = w.accounts.get(&account) else {
             return Vec::new();
@@ -725,7 +847,7 @@ impl SessionTable {
                 let (digest, found) = self.table.read_at(At::from_u64(*place))?;
                 match decode(&found.words, found.ext.as_ref())? {
                     Slot::Live(s) if s.account == account && now_ms < s.expires_ms => {
-                        Some((digest, s.created_ms, s.idle_ms == SINGLE_USE_IDLE))
+                        Some((digest, s.created_ms, class(&s)))
                     }
                     _ => None,
                 }
@@ -813,6 +935,11 @@ impl SessionTable {
                 + w.accounts
                     .values()
                     .map(|places| places.capacity() * std::mem::size_of::<u64>())
+                    .sum::<usize>()
+                + map(&w.ended)
+                + w.ended
+                    .values()
+                    .map(|places| places.capacity() * std::mem::size_of::<(u64, [u8; 32])>())
                     .sum::<usize>()
         };
         let bindings = map(&self.bindings());
@@ -1162,8 +1289,9 @@ mod tests {
     fn test_rotations_keep_a_constant_number_of_entries() {
         let table = table();
         table.insert(digest(1), session(), 0).unwrap();
+        // An hour apart: only the last two replaced are kept.
         for n in 1..60u8 {
-            rotate(&table, n, n + 1, u64::from(n) * 1000);
+            rotate(&table, n, n + 1, u64::from(n) * ROTATED_RECENT_MS);
             assert!(table.len() <= 1 + ROTATED_KEPT, "{} after {n}", table.len());
             assert!(table.links_len() <= ROTATED_KEPT);
         }
@@ -1177,6 +1305,34 @@ mod tests {
         }
         assert_eq!(table.get(&digest(57)), None);
         assert!(matches!(table.get(&digest(60)), Some(Slot::Live(_))));
+    }
+
+    /// Rotations a second apart keep every token they replaced in the last
+    /// hour, up to the most a session keeps; an hour later the old ones go
+    /// with the next rotation.
+    #[test]
+    fn test_quick_rotations_keep_the_tokens_they_replaced() {
+        let table = table();
+        table.insert(digest(1), session(), 0).unwrap();
+        for n in 1..=MAX_ROTATED_KEPT as u8 {
+            rotate(&table, n, n + 1, u64::from(n) * 1000);
+        }
+        let current = digest(MAX_ROTATED_KEPT as u8 + 1);
+        assert_eq!(table.len(), 1 + MAX_ROTATED_KEPT);
+        assert_eq!(table.recent_rotations(&current, 20_000), MAX_ROTATED_KEPT);
+        // The first token, rotated away 15 rotations ago, still leads to
+        // the session: its reuse is found.
+        assert_eq!(
+            table.reuse_of(&digest(1), 20_000).map(|r| r.current),
+            Some(current)
+        );
+        // An hour on, they no longer count as recent, and the next rotation
+        // keeps only the last two.
+        let later = 20_000 + ROTATED_RECENT_MS;
+        assert_eq!(table.recent_rotations(&current, later), 0);
+        let next = MAX_ROTATED_KEPT as u8 + 1;
+        rotate(&table, next, next + 1, later);
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
     }
 
     #[test]
@@ -1309,12 +1465,14 @@ mod tests {
     fn test_memory_follows_the_most_entries_held() {
         let table = table();
         let empty = table.memory();
-        let long = Session {
+        // One account each, so no account's cap on tombstones applies.
+        let long = |n: u64| Session {
             expires_ms: 30 * TOMBSTONE_MS,
+            account: AccountId::from_bytes(wide(n)[..16].try_into().unwrap()),
             ..session()
         };
         for n in 0..5_000u64 {
-            table.insert(wide(n), long, 0).unwrap();
+            table.insert(wide(n), long(n), 0).unwrap();
         }
         let full = table.memory();
         // At least a cell, an index slot, and a timer per entry.
@@ -1326,15 +1484,16 @@ mod tests {
         let revoked = table.memory();
         assert!(revoked >= full, "{revoked} < {full}");
         // Reclaimed, the cells stay allocated (a list of the free ones
-        // grows, a few bytes each), and new entries reuse them.
+        // grows, a few bytes each), and new entries reuse them. The
+        // accounts' queues of tombstones go with them.
         assert_eq!(table.reclaim(500 + TOMBSTONE_MS + TICK_MS), 5_000);
         let reclaimed = table.memory();
         assert!(
-            reclaimed >= revoked && reclaimed <= revoked + 5_000 * 16,
-            "{reclaimed}"
+            reclaimed >= full && reclaimed <= revoked + 5_000 * 16,
+            "{reclaimed} against {full} and {revoked}"
         );
         for n in 5_000..10_000u64 {
-            table.insert(wide(n), long, 0).unwrap();
+            table.insert(wide(n), long(n), 0).unwrap();
         }
         let again = table.memory();
         assert!(again <= reclaimed + reclaimed / 10, "{again} > {reclaimed}");

@@ -53,8 +53,8 @@ use self::{
     sessions::{EpochTable, SessionTable, Slot},
     token::Token,
     types::{
-        HashedPassword, PasswordCheck, Payload, Purpose, RevokeReason, Session, SessionId,
-        SessionSpec, SignIn, Standing, Validation, ms_of, time_of,
+        HashedPassword, PasswordCheck, PasswordMark, Payload, Purpose, RevokeReason, Session,
+        SessionId, SessionSpec, SignIn, Standing, Validation, ms_of, time_of,
     },
 };
 use crate::{
@@ -170,8 +170,9 @@ const MAX_DEVICES: usize = 32;
 
 /// Most live sessions one account holds; a new one evicts the oldest.
 const MAX_SESSIONS_PER_ACCOUNT: usize = 1_000;
-/// Most live single-use tokens and challenges one account holds; a new one
-/// evicts the oldest.
+/// Most live single-use tokens one account holds for each purpose (reset
+/// links, sign-in challenges, ...); a new one evicts the oldest of its
+/// purpose.
 const MAX_SINGLE_USE_PER_ACCOUNT: usize = 16;
 /// Most open passkey sign-in challenges (they name no account); a new one
 /// evicts the oldest.
@@ -211,6 +212,17 @@ const MAX_ACCOUNT_ROLES: usize = 16;
 /// When it fills, the oldest windows that hold no lock-out go first, then
 /// the oldest of all: counting never stops for a new one.
 const MAX_COUNTED: usize = 100_000;
+
+/// Wrong second-factor codes one account may give in [`CODE_DAY_MS`]:
+/// past it the account is locked out until that day is over, however the
+/// codes were spread. Bounds slow guessing: at 30 a day, finding one of the
+/// three codes valid at a time takes about 30 years on average.
+#[cfg(feature = "totp")]
+const MAX_WRONG_CODES_PER_DAY: u32 = 30;
+
+/// The period [`MAX_WRONG_CODES_PER_DAY`] counts over.
+#[cfg(feature = "totp")]
+const CODE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const OP_REVOKE_SESSION: u8 = 3;
 
 /// Revoke reasons in the log.
@@ -553,11 +565,15 @@ pub(crate) fn lock_auth(auth_dir: &Path) -> Result<fs::DirLock> {
 /// What [`Error::Busy`] names when a realm's listing budget is used up.
 pub(crate) const LISTING_BUDGET: &str = "the admin listing budget";
 
-/// The items admin listings returned in one minute (`now_ms / 60,000`).
+/// The items admin listings returned in one minute (`now_ms / 60,000`),
+/// per account listed. The budget holds for each account, so one account
+/// listing its own items again and again uses up only its own; and as many
+/// accounts as the budget may be listed in the minute, so a walk over every
+/// account is slowed as before.
 #[derive(Debug, Default)]
 struct ListingWindow {
     minute: u64,
-    used: u64,
+    used: HashMap<AccountId, u64>,
 }
 
 impl ListingWindow {
@@ -565,28 +581,32 @@ impl ListingWindow {
     fn at(&mut self, minute: u64) {
         if self.minute != minute {
             self.minute = minute;
-            self.used = 0;
+            self.used.clear();
+            self.used.shrink_to(64);
         }
     }
 
-    /// Whether a listing may run in `minute` under `budget` items. The
-    /// listing that crosses the budget runs whole; the next is refused.
-    fn allowed(&mut self, minute: u64, budget: u64) -> bool {
+    /// Whether a listing of `account` may run in `minute` under `budget`
+    /// items. The listing that crosses the budget runs whole; the next is
+    /// refused.
+    fn allowed(&mut self, minute: u64, account: AccountId, budget: u64) -> bool {
         self.at(minute);
-        self.used < budget
+        match self.used.get(&account) {
+            Some(used) => *used < budget,
+            None => u64::try_from(self.used.len()).unwrap_or(u64::MAX) < budget,
+        }
     }
 
-    /// Count `items` a listing returned in `minute`; an empty one counts one.
-    /// A listing that started in a minute the window has moved past is not
-    /// counted again in the new one.
-    fn charge(&mut self, minute: u64, items: usize) {
+    /// Count `items` a listing of `account` returned in `minute`; an empty
+    /// one counts one. A listing that started in a minute the window has
+    /// moved past is not counted again in the new one.
+    fn charge(&mut self, minute: u64, account: AccountId, items: usize) {
         if minute < self.minute {
             return;
         }
         self.at(minute);
-        self.used = self
-            .used
-            .saturating_add(u64::try_from(items.max(1)).unwrap_or(u64::MAX));
+        let used = self.used.entry(account).or_insert(0);
+        *used = used.saturating_add(u64::try_from(items.max(1)).unwrap_or(u64::MAX));
     }
 }
 
@@ -1049,6 +1069,10 @@ pub(crate) struct AuthEngine {
     /// account's id, or the keyed digest of an identifier that names none,
     /// so a known and an unknown identifier lock out alike.
     failures: Mutex<HashMap<[u8; 16], Throttle>>,
+    /// Wrong second-factor codes, by account id: a count of its own that
+    /// only an accepted code clears (a password never does, so a password
+    /// cannot buy more guesses), and a count per day.
+    code_failures: Mutex<HashMap<[u8; 16], CodeThrottle>>,
     conflicts: ConflictTable,
     /// Password hashes in progress, bounded by `max_hashing`.
     hashing: AtomicUsize,
@@ -1142,6 +1166,7 @@ impl AuthEngine {
             epochs: EpochTable::new(),
             versions: Versions::new(),
             failures: Mutex::new(HashMap::new()),
+            code_failures: Mutex::new(HashMap::new()),
             conflicts: ConflictTable::new(),
             hashing: AtomicUsize::new(0),
             max_hashing,
@@ -1204,9 +1229,10 @@ impl AuthEngine {
                     ),
                     other => (other, 0),
                 };
-                self.sessions
-                    .restore(digest, slot, time, epoch, now_ms())
-                    .map_err(|_| table_full())?;
+                // Never keeps the database closed: past the table's room
+                // (a checkpoint from a larger `max_sessions`), an entry is
+                // left out and its token reads as never issued.
+                let _ = self.sessions.restore(digest, slot, time, epoch, now_ms());
             }
             if self.sealing.load(Ordering::Acquire) {
                 // Unsealing an engine opened sealed: it starts at the
@@ -1723,7 +1749,31 @@ impl AuthEngine {
     }
 
     /// The account's record, sealed or (from 0.1 and 0.2) plain.
+    ///
+    /// A sealed record whose data key is missing is an error: an erasure
+    /// removes the record before it destroys the key, so the record is
+    /// still there only when the key file is damaged (a slot that names
+    /// another account, say). A second read of the record tells that from
+    /// an erasure that landed while this read ran.
     fn load_account(&self, account: AccountId) -> Result<Option<AccountRecord>> {
+        let key = account_key(self.collection, account);
+        let Some(value) = self.accounts.get(&key)? else {
+            return Ok(None);
+        };
+        match self.decode_account(account, &key, &value)? {
+            Some(record) => Ok(Some(record)),
+            None if self.accounts.get(&key)?.is_some() => Err(Error::corrupt(
+                "an account record whose data key is missing (the data key file is damaged)",
+                0,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// [`load_account`](Self::load_account), with a record whose data key
+    /// is missing read as gone: while the commits after a restore point
+    /// are applied again, before an erasure among them removes the record.
+    fn load_account_or_erased(&self, account: AccountId) -> Result<Option<AccountRecord>> {
         let key = account_key(self.collection, account);
         let Some(value) = self.accounts.get(&key)? else {
             return Ok(None);
@@ -2126,14 +2176,89 @@ impl AuthEngine {
         None
     }
 
-    /// When `key`'s lock-out ends, if it is locked out at `now`.
+    /// Count a wrong second-factor code for `account` at `now`: on the
+    /// realm's `lockout_failures`-th wrong code since the last accepted one
+    /// (across challenges and sign-ins), lock the account out for the
+    /// realm's lock-out time; past [`MAX_WRONG_CODES_PER_DAY`] in a day,
+    /// until that day is over. Returns when a lock-out ends.
+    #[cfg(feature = "totp")]
+    fn count_code_failure(&self, account: [u8; 16], now: u64) -> Option<u64> {
+        let realm = self.realm();
+        let mut codes = self
+            .code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if codes.len() >= MAX_COUNTED && !codes.contains_key(&account) {
+            codes.retain(|_, t| t.live(now));
+            if codes.len() >= MAX_COUNTED {
+                let oldest = codes
+                    .iter()
+                    .min_by_key(|(_, t)| (t.until > now, t.day_start))
+                    .map(|(k, _)| *k);
+                if let Some(oldest) = oldest {
+                    let _ = codes.remove(&oldest);
+                }
+            }
+        }
+        let entry = codes.entry(account).or_insert(CodeThrottle {
+            count: 0,
+            day_start: now,
+            day_count: 0,
+            until: 0,
+        });
+        if now.saturating_sub(entry.day_start) >= CODE_DAY_MS {
+            entry.day_start = now;
+            entry.day_count = 0;
+        }
+        entry.count = entry.count.saturating_add(1);
+        entry.day_count = entry.day_count.saturating_add(1);
+        if entry.count >= realm.lockout_failures {
+            entry.count = 0;
+            entry.until = entry.until.max(now.saturating_add(realm.lockout_ms));
+        }
+        if entry.day_count >= MAX_WRONG_CODES_PER_DAY {
+            entry.until = entry.until.max(entry.day_start.saturating_add(CODE_DAY_MS));
+        }
+        (entry.until > now).then_some(entry.until)
+    }
+
+    /// When `account`'s lock-out by wrong codes ends, if it is locked out.
+    fn code_locked_until(&self, account: [u8; 16], now: u64) -> Option<u64> {
+        self.code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&account)
+            .map(|t| t.until)
+            .filter(|&until| until > now)
+    }
+
+    /// An accepted code: the account's count of wrong codes starts again.
+    fn clear_code_failures(&self, account: [u8; 16]) {
+        let _ = self
+            .code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&account);
+    }
+
+    /// When `key`'s lock-out ends, if it is locked out at `now`: by
+    /// failures (passwords and codes), or by wrong codes alone.
     fn locked_until(&self, key: [u8; 16], now: u64) -> Option<u64> {
-        self.failures
+        let by_failures = self
+            .failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
             .map(|t| t.until)
-            .filter(|&until| until > now)
+            .filter(|&until| until > now);
+        let by_codes = self
+            .code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .map(|t| t.until)
+            .filter(|&until| until > now);
+        by_failures.max(by_codes)
     }
 
     fn clear_failures(&self, key: [u8; 16]) {
@@ -2145,14 +2270,28 @@ impl AuthEngine {
     }
 
     /// The lock-outs in force at `now`, for the session checkpoint.
+    /// A lock-out by wrong codes is saved as one by failures, which locks
+    /// the same: the counts themselves start again after a restart.
     fn lockouts(&self, now: u64) -> Vec<([u8; 16], u64)> {
-        self.failures
+        let mut held: HashMap<[u8; 16], u64> = self
+            .failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, t)| t.until > now)
             .map(|(k, t)| (*k, t.until))
-            .collect()
+            .collect();
+        for (k, t) in self
+            .code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, t)| t.until > now)
+        {
+            let until = held.entry(*k).or_insert(0);
+            *until = (*until).max(t.until);
+        }
+        held.into_iter().collect()
     }
 
     /// Take a password-hashing slot, or fail with [`Error::Busy`].
@@ -2349,7 +2488,7 @@ impl AuthEngine {
     /// The devices of `account`, oldest first.
     #[cfg(feature = "device")]
     fn device_list(&self, account: AccountId) -> Result<Vec<device::DeviceInfo>> {
-        let minute = self.listing_allowed(now_ms())?;
+        let minute = self.listing_allowed(account, now_ms())?;
         let mut out = Vec::new();
         for id in self.devices_of(account)? {
             if let Some(record) = self.device_record(account, &id)? {
@@ -2361,7 +2500,7 @@ impl AuthEngine {
             }
         }
         out.sort_by_key(|d| (d.created_ms, d.id));
-        self.listed(minute, out.len());
+        self.listed(account, minute, out.len());
         Ok(out)
     }
 
@@ -2384,22 +2523,34 @@ impl AuthEngine {
             .ok()
             .map(|normalized| self.identifier_digest(&normalized))
             .transpose()?;
+        // The epoch is read before the record: a password change raises it
+        // in the commit that writes the new hash, so a record read after
+        // it is never older than the epoch. An issue then requires both
+        // unchanged.
         let found = match &digest {
             Some(digest) => match self.account_for(digest)? {
-                Some(account) => self.load_account(account)?.map(|record| (account, record)),
+                Some(account) => {
+                    let epoch = self.epochs.get(account);
+                    self.load_account(account)?
+                        .map(|record| (account, epoch, record))
+                }
                 None => None,
             },
             None => None,
         };
-        // The throttle key: the account, or the identifier that names none,
-        // so both lock out after the same failures and answer alike.
-        let key = match (&found, &digest) {
-            (Some((account, _)), _) => *account.as_bytes(),
-            (None, Some(digest)) => throttle_key(digest),
-            (None, None) => throttle_key(&mac::blake3_keyed(
+        // The identifier's own throttle key: part of its keyed digest.
+        let by = match &digest {
+            Some(digest) => throttle_key(digest),
+            None => throttle_key(&mac::blake3_keyed(
                 &self.unsealed()?.identifier_key,
                 identifier.as_bytes(),
             )),
+        };
+        // The throttle key: the account, or the identifier that names none,
+        // so both lock out after the same failures and answer alike.
+        let key = match &found {
+            Some((account, ..)) => *account.as_bytes(),
+            None => by,
         };
         let _slot = self.hashing_slot()?;
         // Built before the lookup result is used, so the first sign-in of a
@@ -2407,36 +2558,72 @@ impl AuthEngine {
         // not.
         let dummy = self.dummy_hash()?;
         let now = now_ms();
-        // Locked out, by failures or by the account's standing: no password
-        // is checked, and every password answers the same, after the same
-        // work as a check. A guess during a lock-out learns nothing.
-        let blocked = self
-            .locked_until(key, now)
-            .map(|until| Some(time_of(until)))
-            .or_else(|| {
-                found
-                    .as_ref()
-                    .and_then(|(_, record)| record.standing.blocked_until(now))
-            });
-        if let Some(until) = blocked {
+        // Locked out by failures (or wrong codes): no password is checked,
+        // and every password answers the same, after the same work as a
+        // check. A guess during a lock-out learns nothing. The lock-out is
+        // shown only to the identifier that reached it itself (or to every
+        // one for wrong codes, which needed the password): another
+        // identifier of the account answers as any wrong password, so a
+        // lock-out never tells that two identifiers are one account.
+        let locked = self.locked_until(key, now);
+        let own = if by == key {
+            locked
+        } else {
+            self.locked_until(by, now)
+                .max(self.code_locked_until(key, now))
+        };
+        if locked.or(own).is_some() {
             let _ = kdf::argon2_check_with_policy(dummy, password.as_bytes(), &CHECK_POLICY);
-            return Ok(Checked::Blocked(until));
+            return Ok(match own {
+                Some(until) => Checked::Blocked(Some(time_of(until))),
+                None => Checked::Quiet { by },
+            });
         }
         match found {
-            Some((account, record)) => {
+            // A standing that takes access away (locked out by an
+            // administrator, suspended, banned): no password is checked, and
+            // every password answers as a wrong one, the right one too, so a
+            // guess never learns that it was right. The application tells
+            // the person some other way.
+            Some((account, _, ref record)) if record.standing.blocked_until(now).is_some() => {
+                let _ = kdf::argon2_check_with_policy(dummy, password.as_bytes(), &CHECK_POLICY);
+                Ok(Checked::Wrong {
+                    account: Some(account),
+                    key,
+                    by,
+                    barred: true,
+                })
+            }
+            Some((account, epoch, record)) => {
                 match kdf::argon2_check_with_policy(&record.phc, password.as_bytes(), &CHECK_POLICY)
                 {
-                    Ok(()) => Ok(Checked::Verified(account)),
+                    Ok(()) => {
+                        if by != key {
+                            self.clear_failures(by);
+                        }
+                        Ok(Checked::Verified(PasswordMark {
+                            account,
+                            epoch,
+                            credential: credential_mark(&record.phc),
+                        }))
+                    }
                     Err(crypt_io::Error::AuthenticationFailed) => Ok(Checked::Wrong {
                         account: Some(account),
                         key,
+                        by,
+                        barred: false,
                     }),
                     Err(_) => Err(Error::corrupt("a stored password hash", 0)),
                 }
             }
             None => {
                 let _ = kdf::argon2_check_with_policy(dummy, password.as_bytes(), &CHECK_POLICY);
-                Ok(Checked::Wrong { account: None, key })
+                Ok(Checked::Wrong {
+                    account: None,
+                    key,
+                    by,
+                    barred: false,
+                })
             }
         }
     }
@@ -2482,7 +2669,7 @@ impl AuthEngine {
     /// Refuse an admin listing once the minute's listing budget is used up.
     /// Returns the minute (of `now`, in ms) to count the listing in, or
     /// `None` when the realm has no limit.
-    fn listing_allowed(&self, now: u64) -> Result<Option<u64>> {
+    fn listing_allowed(&self, account: AccountId, now: u64) -> Result<Option<u64>> {
         let budget = u64::from(
             self.realm
                 .read()
@@ -2494,7 +2681,7 @@ impl AuthEngine {
         }
         let minute = now / 60_000;
         let mut listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
-        if listed.allowed(minute, budget) {
+        if listed.allowed(minute, account, budget) {
             Ok(Some(minute))
         } else {
             Err(Error::Busy {
@@ -2503,20 +2690,21 @@ impl AuthEngine {
         }
     }
 
-    /// Count `items` (at least one) an admin listing returned in `minute`.
-    fn listed(&self, minute: Option<u64>, items: usize) {
+    /// Count `items` (at least one) an admin listing of `account` returned
+    /// in `minute`.
+    fn listed(&self, account: AccountId, minute: Option<u64>, items: usize) {
         if let Some(minute) = minute {
             self.listed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .charge(minute, items);
+                .charge(minute, account, items);
         }
     }
 
     /// The live sessions of `account`, newest first.
     fn session_list(&self, account: AccountId) -> Result<Vec<types::SessionInfo>> {
         let now = now_ms();
-        let minute = self.listing_allowed(now)?;
+        let minute = self.listing_allowed(account, now)?;
         let epoch = self.epochs.get(account);
         let unsealed = self.unsealed()?;
         let mut out: Vec<types::SessionInfo> = self
@@ -2532,7 +2720,7 @@ impl AuthEngine {
             })
             .collect();
         out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
-        self.listed(minute, out.len());
+        self.listed(account, minute, out.len());
         Ok(out)
     }
 
@@ -2541,8 +2729,29 @@ impl AuthEngine {
         let Some(random) = token::parse(text) else {
             return Ok(keys::ApiKeyCheck::Malformed);
         };
+        let now = now_ms();
         Ok(match self.api_key_record(&self.api_key_digest(&random)?)? {
-            Some(record) => record.check(now_ms()),
+            Some(record) => match record.check(now) {
+                // A live key acts for its account only while an
+                // administrator has not taken the account's access away
+                // (suspended or banned) and it is not erased: one read of the
+                // account record. A lock-out does not stop it: other
+                // people's wrong passwords cause one, and they must not be
+                // able to stop the account's programs.
+                keys::ApiKeyCheck::Valid { account, .. } => match self.load_account(account)? {
+                    None => keys::ApiKeyCheck::Revoked,
+                    Some(stored)
+                        if matches!(
+                            stored.standing.at(now),
+                            Standing::Suspended { .. } | Standing::Banned { .. }
+                        ) =>
+                    {
+                        keys::ApiKeyCheck::Blocked
+                    }
+                    Some(_) => record.check(now),
+                },
+                other => other,
+            },
             None => keys::ApiKeyCheck::Unknown,
         })
     }
@@ -2552,7 +2761,7 @@ impl AuthEngine {
     /// (an estimated 1 to 2 us per stored key), which a settings page can
     /// afford.
     fn api_key_list(&self, account: AccountId) -> Result<Vec<keys::ApiKeyInfo>> {
-        let minute = self.listing_allowed(now_ms())?;
+        let minute = self.listing_allowed(account, now_ms())?;
         let start = store_key(self.collection, b'k', b"");
         let mut out = Vec::new();
         let unsealed = self.unsealed()?;
@@ -2563,14 +2772,14 @@ impl AuthEngine {
             }
         }
         out.sort_by_key(|k| (k.created_ms, k.id));
-        self.listed(minute, out.len());
+        self.listed(account, minute, out.len());
         Ok(out)
     }
 
     /// The passkeys of `account`, oldest first.
     #[cfg(feature = "passkey")]
     fn passkey_list(&self, account: AccountId) -> Result<Vec<passkey::PasskeyInfo>> {
-        let minute = self.listing_allowed(now_ms())?;
+        let minute = self.listing_allowed(account, now_ms())?;
         let mut out = Vec::new();
         for digest in self.passkeys_of(account)? {
             if let Some(record) = self.passkey_record(&digest)? {
@@ -2582,7 +2791,7 @@ impl AuthEngine {
             }
         }
         out.sort_by_key(|p| (p.created_ms, p.id));
-        self.listed(minute, out.len());
+        self.listed(account, minute, out.len());
         Ok(out)
     }
 }
@@ -3343,11 +3552,28 @@ impl AuthEngine {
                         digest,
                     );
                 }
-                if let Op::UpdateAccount { account, value, .. } = op {
+                if let Op::UpdateAccount {
+                    account,
+                    what,
+                    value,
+                    ..
+                } = op
+                {
                     let key = account_key(self.collection, *account);
                     self.versions
                         .record(&key, seq, Some(value), || Ok(self.accounts.get(&key)?))?;
                     batch.put(key, *value);
+                    // A password set (by a reset, or by an administrator)
+                    // ends the account's lock-outs, by wrong codes too: else
+                    // someone who has the old password could keep the owner
+                    // out for the day whatever the owner does. A lock-out
+                    // by codes restored after a restart is one by failures,
+                    // so both counts go. Several changes in one commit may
+                    // hold a password too.
+                    if *what == UPDATE_PASSWORD || *what == UPDATE_SEVERAL {
+                        self.clear_code_failures(*account.as_bytes());
+                        self.clear_failures(*account.as_bytes());
+                    }
                 }
                 if let Op::EraseAccount {
                     account,
@@ -3449,9 +3675,13 @@ impl AuthEngine {
                         id: self.session_id(&digest)?,
                         ..session
                     };
-                    self.sessions
-                        .insert(digest, session, epoch)
-                        .map_err(|_| table_full())?;
+                    // Never fails the apply: the record is in the log, and
+                    // a failure here would stop writes and then the open.
+                    // Every call that stages an entry checks the table's
+                    // room first, and the table has several times that;
+                    // past even that, the session is dropped and its token
+                    // reads as never issued.
+                    let _ = self.sessions.insert(digest, session, epoch);
                     if session.idle_ms != sessions::SINGLE_USE_IDLE {
                         if let Some(at) = replaced.iter().position(|(a, ..)| *a == session.account)
                         {
@@ -3470,10 +3700,10 @@ impl AuthEngine {
                     }
                 }
                 Op::EvictSession { digest, .. } => self.sessions.evict(digest),
+                // As for an issue: a decoy with no room is left out, and
+                // reads as any token never issued.
                 Op::PlantDecoy { digest, .. } => {
-                    self.sessions
-                        .plant_decoy(digest)
-                        .map_err(|_| table_full())?;
+                    let _ = self.sessions.plant_decoy(digest);
                 }
                 Op::RevokeSession {
                     digest,
@@ -3490,9 +3720,10 @@ impl AuthEngine {
                             }
                         }
                     }
-                    self.sessions
-                        .revoke(digest, reason, at_ms)
-                        .map_err(|_| table_full())?;
+                    // Fails only for a token not in the table, whose
+                    // tombstone found no room: it already reads as never
+                    // issued.
+                    let _ = self.sessions.revoke(digest, reason, at_ms);
                 }
                 Op::RaiseEpoch {
                     account,
@@ -3847,6 +4078,10 @@ pub(crate) struct AuthStaged<'e> {
     raised: HashMap<AccountId, u32>,
     /// Account records this work replaced, by account.
     updated: HashMap<AccountId, AccountRecord>,
+    /// The commits after a restore point being applied again: a record
+    /// whose data key a later erasure destroyed reads as gone, as the
+    /// erasure will leave it.
+    replaying: bool,
     /// Identifiers this work removed.
     removed: HashSet<[u8; 32]>,
     /// The role policy as this work left it.
@@ -3884,6 +4119,7 @@ impl<'e> AuthStaged<'e> {
             issued: HashSet::new(),
             raised: HashMap::new(),
             updated: HashMap::new(),
+            replaying: false,
             removed: HashSet::new(),
             policy: None,
             serializable: false,
@@ -3935,7 +4171,8 @@ impl Staged for AuthStaged<'_> {
         self.ops.is_empty()
     }
 
-    /// A revocation takes effect ahead of ordinary commits.
+    /// A commit that takes access away: a restore to an earlier point
+    /// applies it again (`reapply`), so what it removed stays removed.
     fn priority(&self) -> bool {
         self.ops.iter().any(|op| {
             matches!(
@@ -3945,6 +4182,15 @@ impl Staged for AuthStaged<'_> {
                     | StagedOp::EraseAccount { .. }
                     | StagedOp::UpdateAccount { .. }
                     | StagedOp::PutKey { revoked: true, .. }
+                    | StagedOp::PutRecovery { .. }
+                    | StagedOp::PutPasskey {
+                        what: PASSKEY_REMOVED,
+                        ..
+                    }
+                    | StagedOp::PutDevice {
+                        what: DEVICE_REMOVED,
+                        ..
+                    }
             )
         })
     }
@@ -4404,15 +4650,25 @@ fn decode_standing(code: u8, until: u64, reason: u32) -> Result<Standing> {
 
 /// What checking a password found, before failures are counted.
 pub(crate) enum Checked {
-    Verified(AccountId),
+    /// The password matched: the account, and the marks of what the check
+    /// read, for an issue that must find them unchanged.
+    Verified(PasswordMark),
     /// Wrong password (with the account when the identifier exists), or an
-    /// unknown identifier; `key` is what its failure counts against.
+    /// unknown identifier; `key` is what its failure counts against, and
+    /// `by` the identifier's own count (the same key for one that names no
+    /// account). `barred`: the account's standing takes access away, and
+    /// no password was checked.
     Wrong {
         account: Option<AccountId>,
         key: [u8; 16],
+        by: [u8; 16],
+        barred: bool,
     },
-    /// Locked out, by failures or by the account's standing, until then: no
-    /// password was checked.
+    /// Locked out, but not by this identifier's own failures: no password
+    /// was checked, and the answer is that of a wrong password, counted
+    /// against the identifier's own count `by` as for one nobody has.
+    Quiet { by: [u8; 16] },
+    /// Locked out by failures until then: no password was checked.
     Blocked(Option<SystemTime>),
 }
 
@@ -4433,11 +4689,49 @@ impl Throttle {
     }
 }
 
+/// The wrong second-factor codes of one account. Without `totp` no code is
+/// counted, and only lock-outs read back from a checkpoint are held.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "totp"), allow(dead_code))]
+struct CodeThrottle {
+    /// Wrong codes since the last accepted one (or the last lock-out).
+    count: u32,
+    /// The day [`day_count`](Self::day_count) counts, from its first wrong
+    /// code.
+    day_start: u64,
+    day_count: u32,
+    /// When the lock-out ends; 0 for none.
+    until: u64,
+}
+
+#[cfg(feature = "totp")]
+impl CodeThrottle {
+    /// Still meaningful at `now`: a day still counting or a lock-out in
+    /// force. A count since the last accepted code is kept while its day
+    /// is, so a password never resets it.
+    fn live(&self, now: u64) -> bool {
+        now.saturating_sub(self.day_start) < CODE_DAY_MS || self.until > now
+    }
+}
+
 /// Whether `session`, last used at `seen`, is still in time at `now`: before
 /// its absolute expiry and within its idle limit. The one rule `validate` and
 /// `rotate` share.
 fn in_time(session: &Session, seen: u64, now: u64) -> bool {
     now < session.expires_ms && (session.idle_ms == 0 || now.saturating_sub(seen) < session.idle_ms)
+}
+
+/// The mark of a stored credential: whether it is still the one a check
+/// read. A digest of the stored hash under its own label, never the hash.
+fn credential_mark(phc: &str) -> [u8; 16] {
+    let mut input = Vec::with_capacity(32 + phc.len());
+    input.extend_from_slice(b"nex-db credential mark");
+    input.extend_from_slice(phc.as_bytes());
+    let digest = crypt_io::hash::blake3(&input);
+    crypt_io::wipe(&mut input);
+    let mut mark = [0u8; 16];
+    mark.copy_from_slice(&digest[..16]);
+    mark
 }
 
 /// The throttle key of an identifier that names no account: part of its
@@ -4788,6 +5082,40 @@ impl AuthTx<'_, '_> {
         }
     }
 
+    /// As [`issue_session`](Self::issue_session), for a password checked
+    /// with [`Auth::verify_password_marked`](crate::Auth::verify_password_marked):
+    /// a session only while the account's credential and its epoch are
+    /// those the check read. `None` when either changed since (the
+    /// password was set again, or the account was signed out everywhere,
+    /// banned, or erased): treat it as a failed sign-in. For an account
+    /// with a second factor, call it only once the code checked.
+    ///
+    /// # Errors
+    ///
+    /// As [`issue_session`](Self::issue_session).
+    pub fn issue_session_marked(
+        &mut self,
+        mark: &PasswordMark,
+        spec: SessionSpec,
+    ) -> Result<Option<Token>> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.issue_session_marked(mark, spec),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.issue_session_marked(mark, spec),
+        }
+    }
+
+    /// Stage a second-factor challenge for the account of `mark`, a
+    /// single-use token only `verify_totp` redeems, only while `mark` still
+    /// stands: `None` when it does not.
+    pub(crate) fn stage_challenge_marked(&mut self, mark: &PasswordMark) -> Result<Option<Token>> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.stage_challenge_marked(mark),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.stage_challenge_marked(mark),
+        }
+    }
+
     /// Mark a re-key in this realm's log. See [`Database::rekey`](crate::Database::rekey).
     pub(crate) fn mark_rekeyed(&mut self) -> Result<()> {
         match &mut *self.part {
@@ -4850,16 +5178,6 @@ impl AuthTx<'_, '_> {
             AuthPart::Local(staged) => LocalTx { staged }.stage_single_use(purpose, account, ttl),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.stage_single_use(purpose, account, ttl),
-        }
-    }
-
-    /// Stage a second-factor challenge for `account`: a single-use token
-    /// only `verify_totp` redeems.
-    pub(crate) fn stage_challenge(&mut self, account: AccountId) -> Result<Token> {
-        match &mut *self.part {
-            AuthPart::Local(staged) => LocalTx { staged }.stage_challenge(account),
-            #[cfg(feature = "split-auth")]
-            AuthPart::Remote(remote) => remote.stage_challenge(account),
         }
     }
 
@@ -5582,6 +5900,36 @@ impl LocalTx<'_, '_> {
             .map(|(token, _)| token)
     }
 
+    /// Whether `mark` still stands: the account's epoch and credential are
+    /// those its check read. Both are noted as reads, so a change that
+    /// lands before this work commits makes it run again.
+    fn mark_stands(&mut self, mark: &PasswordMark) -> Result<bool> {
+        if self.epoch(mark.account) != mark.epoch {
+            return Ok(false);
+        }
+        Ok(self
+            .record(mark.account)?
+            .is_some_and(|record| credential_mark(&record.phc) == mark.credential))
+    }
+
+    fn issue_session_marked(
+        &mut self,
+        mark: &PasswordMark,
+        spec: SessionSpec,
+    ) -> Result<Option<Token>> {
+        if !self.mark_stands(mark)? {
+            return Ok(None);
+        }
+        self.issue_session(mark.account, spec).map(Some)
+    }
+
+    fn stage_challenge_marked(&mut self, mark: &PasswordMark) -> Result<Option<Token>> {
+        if !self.mark_stands(mark)? {
+            return Ok(None);
+        }
+        self.stage_challenge(mark.account).map(Some)
+    }
+
     fn issue_session_with_id(
         &mut self,
         account: AccountId,
@@ -6031,10 +6379,12 @@ impl LocalTx<'_, '_> {
             // Takes no slot.
             return;
         }
-        let single_use = session.idle_ms == sessions::SINGLE_USE_IDLE;
+        // Each purpose of single-use token has a cap of its own: reset
+        // links asked for by anyone never end a sign-in waiting for its code.
+        let class = sessions::class(session);
         let cap = if session.account == AccountId::from_bytes([0; 16]) {
             MAX_OPEN_CHALLENGES
-        } else if single_use {
+        } else if class.is_some() {
             MAX_SINGLE_USE_PER_ACCOUNT
         } else {
             MAX_SESSIONS_PER_ACCOUNT
@@ -6047,7 +6397,7 @@ impl LocalTx<'_, '_> {
             .filter(|op| {
                 matches!(op, StagedOp::IssueSession { session: s, .. }
                     if s.account == session.account
-                        && (s.idle_ms == sessions::SINGLE_USE_IDLE) == single_use
+                        && sessions::class(s) == class
                         && s.expires_ms > s.created_ms)
             })
             .count();
@@ -6060,7 +6410,7 @@ impl LocalTx<'_, '_> {
             .entries_of(session.account, session.created_ms)
             .into_iter()
             .filter(|(digest, _, kind)| {
-                *kind == single_use
+                *kind == class
                     && !self.staged.ops.iter().any(|op| {
                         matches!(op, StagedOp::EvictSession { digest: d, .. }
                             | StagedOp::RevokeSession { digest: d, .. } if d == digest)
@@ -6148,6 +6498,19 @@ impl LocalTx<'_, '_> {
         let Some((digest, session)) = session else {
             return Err(Error::invalid("token", "names no valid session"));
         };
+        // A rotation adds an entry, as an issue does (the token it replaces
+        // stays as a tombstone): the same room is checked.
+        if engine.sessions.len() + self.staged.issued.len() >= engine.max_sessions {
+            return Err(table_full());
+        }
+        // Every token replaced in the last hour is kept, so reuse of one is
+        // found however quickly a copy was rotated; past the most a session
+        // keeps, it waits until the oldest is an hour old.
+        if engine.sessions.recent_rotations(&digest, now) >= sessions::MAX_ROTATED_KEPT {
+            return Err(Error::Busy {
+                what: "session rotation",
+            });
+        }
         if let Some(bound) = session.bound {
             // As for an issue: a removal of the device conflicts.
             self.staged
@@ -6270,6 +6633,7 @@ impl LocalTx<'_, '_> {
 
     fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
         let engine = self.staged.engine;
+        self.staged.replaying = true;
         let plain;
         let body = match (section.format, section.flags) {
             (FORMAT_PLAIN, 0) => section.body,
@@ -6327,7 +6691,16 @@ impl LocalTx<'_, '_> {
                     let blocks = later.standing.blocked_until(now_ms()).is_some()
                         && later.standing != now.standing;
                     let password = later.phc != now.phc;
-                    if blocks || password {
+                    // Roles the account lost later stay lost; a role it
+                    // gained later is never given back.
+                    let roles: Vec<RoleId> = now
+                        .roles
+                        .iter()
+                        .copied()
+                        .filter(|role| later.roles.contains(role))
+                        .collect();
+                    let demoted = roles.len() != now.roles.len();
+                    if blocks || password || demoted {
                         self.update_record(account, UPDATE_SEVERAL, |record| {
                             if blocks {
                                 record.standing = later.standing;
@@ -6335,8 +6708,13 @@ impl LocalTx<'_, '_> {
                             if password {
                                 record.phc = later.phc.clone();
                             }
+                            if demoted {
+                                record.roles = roles;
+                            }
                             Ok(())
                         })?;
+                    }
+                    if blocks || password {
                         let _ = self.revoke_all(account)?;
                     }
                 }
@@ -6354,6 +6732,35 @@ impl LocalTx<'_, '_> {
                     ..
                 } => {
                     let _ = self.remove_device(account, device)?;
+                }
+                // So does a passkey.
+                #[cfg(feature = "passkey")]
+                Op::PutPasskey {
+                    digest,
+                    account,
+                    what: PASSKEY_REMOVED,
+                    ..
+                } => {
+                    if engine.passkey_record(&digest)?.is_some() {
+                        let _ = self.remove_passkey(account, passkey_id(&digest))?;
+                    }
+                }
+                // A recovery code used (or replaced) later works no more:
+                // the codes left are those both sets hold. A code made
+                // later is never given back.
+                Op::PutRecovery { account, value, .. } => {
+                    let key = recovery_key(engine.collection, account);
+                    let later = match engine.open_private(account, &key, value)? {
+                        Some(plain) => recovery::decode(&plain)?,
+                        None => Vec::new(),
+                    };
+                    let now = engine.recovery_digests(account)?;
+                    let kept: Vec<[u8; 32]> =
+                        now.iter().copied().filter(|d| later.contains(d)).collect();
+                    if kept.len() != now.len() {
+                        self.staged.note(recovery_conflict(&account));
+                        self.stage_recovery(account, &kept, true)?;
+                    }
                 }
                 _ => {}
             }
@@ -6456,7 +6863,11 @@ impl LocalTx<'_, '_> {
         {
             self.staged
                 .note(account_key(self.staged.engine.collection, account));
-            self.staged.engine.load_account(account)
+            if self.staged.replaying {
+                self.staged.engine.load_account_or_erased(account)
+            } else {
+                self.staged.engine.load_account(account)
+            }
         }
     }
 
@@ -6749,7 +7160,10 @@ impl LocalTx<'_, '_> {
         }
         let Some(step) = record.accept(code, now / 1000) else {
             if confirmed {
+                // On the shared lock-out, and on a count of wrong codes of
+                // its own that no password clears.
                 let _ = engine.count_failure(key, now);
+                let _ = engine.count_code_failure(key, now);
             }
             // Concurrent uses of one code conflict on the record.
             self.staged.writes.push(totp_conflict(&account));
@@ -6757,6 +7171,7 @@ impl LocalTx<'_, '_> {
         };
         if confirmed {
             engine.clear_failures(key);
+            engine.clear_code_failures(key);
         }
         let next = totp::TotpRecord {
             secret: record.secret.clone(),
@@ -6887,6 +7302,17 @@ impl LocalTx<'_, '_> {
         if self.redeem_passkey_challenge(&challenge, PASSKEY_REGISTRATION_PAYLOAD) != Some(account)
         {
             return Err(bad("challenge unknown, used, or expired"));
+        }
+        // As for an API key: an erasure landing first makes this run again.
+        if !self.staged.accounts.contains(&account)
+            && !{
+                self.staged
+                    .writes
+                    .push(account_key(engine.collection, account));
+                engine.account_exists(account)
+            }?
+        {
+            return Err(Error::invalid("account", "no such account"));
         }
         let digest = engine.passkey_digest(credential_id)?;
         self.staged.note(passkey_conflict(&digest));
@@ -7024,10 +7450,14 @@ impl LocalTx<'_, '_> {
         };
         let digest = engine.single_use_digest(&random)?;
         self.staged.note(session_key(&digest));
+        // A challenge from an earlier epoch is dead: one staged just before
+        // a password change or a sign-out everywhere, whose commit applied
+        // after it, gives no session.
         let account = match engine.sessions.get(&digest) {
             Some(Slot::Live(session))
                 if now_ms() < session.expires_ms
-                    && session.payload.as_bytes() == CHALLENGE_PAYLOAD =>
+                    && session.payload.as_bytes() == CHALLENGE_PAYLOAD
+                    && session.epoch == self.epoch(session.account) =>
             {
                 session.account
             }
@@ -7126,7 +7556,18 @@ impl LocalTx<'_, '_> {
         expiry: Option<SystemTime>,
     ) -> Result<keys::ApiKey> {
         let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        // An erasure writes the account record's key: counted as a write
+        // here too, so an erasure landing first makes this run again (every
+        // commit checks its writes; a read is checked only in a serializable
+        // one), and then find no account.
+        if !self.staged.accounts.contains(&account)
+            && !{
+                self.staged
+                    .writes
+                    .push(account_key(engine.collection, account));
+                engine.account_exists(account)
+            }?
+        {
             return Err(Error::invalid("account", "no such account"));
         }
         let scopes = keys::check_scopes(scopes)?;
@@ -7730,19 +8171,38 @@ impl Auth<'_> {
     /// - [`Error::Busy`] when the hashing slots are full.
     /// - The errors of [`Database::commit`] when issuing the session.
     pub fn sign_in(&self, identifier: &str, password: &str, spec: SessionSpec) -> Result<SignIn> {
-        match self.verify_password(identifier, password)? {
-            PasswordCheck::Verified(account) => {
-                let token = self.issue_session(account, spec)?;
-                Ok(SignIn::Success { account, token })
+        let (check, mark) = self.verify_password_marked(identifier, password)?;
+        // The session or challenge is staged only while the credential and
+        // epoch the check read still stand: a password changed, or the
+        // account signed out everywhere, while the check ran gets neither.
+        let changed = |account: AccountId| -> Result<SignIn> {
+            self.db.observers().security(SecurityEvent::SignInFailed {
+                account: Some(account),
+            });
+            Ok(SignIn::Failed)
+        };
+        match (check, mark) {
+            (PasswordCheck::Verified(account), Some(mark)) => {
+                let token = self.db.commit(|tx| {
+                    tx.auth_of(self.engine.collection())
+                        .issue_session_marked(&mark, spec)
+                })?;
+                match token {
+                    Some(token) => Ok(SignIn::Success { account, token }),
+                    None => changed(account),
+                }
             }
-            PasswordCheck::NeedsSecondFactor { account } => {
+            (PasswordCheck::NeedsSecondFactor { account }, Some(mark)) => {
                 let challenge = self.db.commit(|tx| {
                     tx.auth_of(self.engine.collection())
-                        .stage_challenge(account)
+                        .stage_challenge_marked(&mark)
                 })?;
-                Ok(SignIn::NeedsSecondFactor { challenge })
+                match challenge {
+                    Some(challenge) => Ok(SignIn::NeedsSecondFactor { challenge }),
+                    None => changed(account),
+                }
             }
-            PasswordCheck::LockedOut { until } => Ok(SignIn::LockedOut { until }),
+            (PasswordCheck::LockedOut { until }, _) => Ok(SignIn::LockedOut { until }),
             _ => Ok(SignIn::Failed),
         }
     }
@@ -8133,31 +8593,73 @@ impl Auth<'_> {
     /// - [`Error::Busy`] when the hashing slots are full.
     /// - The errors of [`Database::commit`] when a lock-out is written.
     pub fn verify_password(&self, identifier: &str, password: &str) -> Result<PasswordCheck> {
+        self.verify_password_marked(identifier, password)
+            .map(|(check, _)| check)
+    }
+
+    /// As [`verify_password`](Self::verify_password), and when the password
+    /// matched, the mark of what was checked: give it to
+    /// [`AuthTx::issue_session_marked`] to issue the session, which then
+    /// finds the credential and the account's epoch unchanged or issues
+    /// none. An application that issues its own sessions after a password
+    /// check uses this pair, so a password changed (or a sign-out
+    /// everywhere) while the check ran cannot leave a session behind.
+    ///
+    /// # Errors
+    ///
+    /// As [`verify_password`](Self::verify_password).
+    pub fn verify_password_marked(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordCheck, Option<PasswordMark>)> {
         let engine = self.engine();
         match engine.check(identifier, password)? {
-            Checked::Verified(account) => {
+            Checked::Verified(mark) => {
+                let account = mark.account;
                 engine.clear_failures(*account.as_bytes())?;
                 if engine.needs_second_factor(account)? {
-                    return Ok(PasswordCheck::NeedsSecondFactor { account });
+                    return Ok((PasswordCheck::NeedsSecondFactor { account }, Some(mark)));
                 }
-                Ok(PasswordCheck::Verified(account))
+                Ok((PasswordCheck::Verified(account), Some(mark)))
             }
             Checked::Blocked(until) => {
                 self.db.observers().security(SecurityEvent::SignInBlocked);
-                Ok(PasswordCheck::LockedOut { until })
+                Ok((PasswordCheck::LockedOut { until }, None))
             }
-            Checked::Wrong { account, key } => {
+            Checked::Wrong {
+                account,
+                key,
+                by,
+                barred,
+            } => {
                 let observers = self.db.observers();
-                observers.security(SecurityEvent::SignInFailed { account });
+                observers.security(if barred {
+                    SecurityEvent::SignInBlocked
+                } else {
+                    SecurityEvent::SignInFailed { account }
+                });
                 // Counted in memory, for a known and an unknown identifier
                 // alike: no commit, so the failure that locks out costs no
-                // more than any other, and no session ends.
-                if engine.count_failure(key, now_ms())?.is_some() {
+                // more than any other, and no session ends. Against the
+                // account, and the identifier's own count beside it.
+                let now = now_ms();
+                if engine.count_failure(key, now)?.is_some() {
                     if let Some(account) = account {
                         observers.security(SecurityEvent::LockedOut { account });
                     }
                 }
-                Ok(PasswordCheck::Failed)
+                if by != key {
+                    let _ = engine.count_failure(by, now)?;
+                }
+                Ok((PasswordCheck::Failed, None))
+            }
+            Checked::Quiet { by } => {
+                self.db.observers().security(SecurityEvent::SignInBlocked);
+                // Counted as for an identifier nobody has, so this one
+                // locks out after the same failures as such one would.
+                let _ = engine.count_failure(by, now_ms())?;
+                Ok((PasswordCheck::Failed, None))
             }
         }
     }
@@ -8783,29 +9285,47 @@ mod tests {
 
     #[test]
     fn test_a_listing_window_refuses_at_its_budget_and_resets_each_minute() {
+        let ann = AccountId::from_bytes([1; 16]);
+        let bob = AccountId::from_bytes([2; 16]);
         let mut window = ListingWindow::default();
-        assert!(window.allowed(7, 3));
-        window.charge(7, 0);
-        assert!(window.allowed(7, 3));
-        window.charge(7, 5);
+        assert!(window.allowed(7, ann, 3));
+        window.charge(7, ann, 0);
+        assert!(window.allowed(7, ann, 3));
+        window.charge(7, ann, 5);
         // Six counted (an empty listing is one): over the budget.
-        assert!(!window.allowed(7, 3));
-        assert!(!window.allowed(7, 6));
-        assert!(window.allowed(7, 7));
+        assert!(!window.allowed(7, ann, 3));
+        assert!(!window.allowed(7, ann, 6));
+        assert!(window.allowed(7, ann, 7));
+        // Another account has a budget of its own.
+        assert!(window.allowed(7, bob, 3));
         // The next minute starts from nothing.
-        assert!(window.allowed(8, 3));
-        window.charge(8, 2);
-        assert!(window.allowed(8, 3));
-        window.charge(8, 1);
-        assert!(!window.allowed(8, 3));
+        assert!(window.allowed(8, ann, 3));
+        window.charge(8, ann, 2);
+        assert!(window.allowed(8, ann, 3));
+        window.charge(8, ann, 1);
+        assert!(!window.allowed(8, ann, 3));
         // A listing that started in minute 7 and ends in minute 8 does not
         // reset minute 8's count.
-        window.charge(7, 1);
-        assert!(!window.allowed(8, 3));
+        window.charge(7, ann, 1);
+        assert!(!window.allowed(8, ann, 3));
         // A clock that goes back starts a new window too.
-        assert!(window.allowed(5, 3));
-        window.charge(5, usize::MAX);
-        assert!(!window.allowed(5, u64::MAX));
+        assert!(window.allowed(5, ann, 3));
+        window.charge(5, ann, usize::MAX);
+        assert!(!window.allowed(5, ann, u64::MAX));
+    }
+
+    #[test]
+    fn test_a_listing_window_lets_in_as_many_accounts_as_its_budget() {
+        let mut window = ListingWindow::default();
+        for n in 0..3u8 {
+            let account = AccountId::from_bytes([n; 16]);
+            assert!(window.allowed(7, account, 3));
+            window.charge(7, account, 1);
+        }
+        assert!(!window.allowed(7, AccountId::from_bytes([9; 16]), 3));
+        // An account already listed this minute still has its own budget.
+        assert!(window.allowed(7, AccountId::from_bytes([0; 16]), 3));
+        assert!(window.allowed(8, AccountId::from_bytes([9; 16]), 3));
     }
 
     #[test]

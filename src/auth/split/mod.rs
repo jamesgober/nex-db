@@ -44,7 +44,7 @@ pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 /// Raised only when a message changes: its layout, a new message either
 /// side may send, or what one means. Each raise is listed in
 /// `docs/API.md` (Split auth).
-pub(crate) const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 4;
 
 /// The nex-db version this program was built with: sent with the protocol
 /// so an error can name both sides' versions. Never compared.
@@ -175,7 +175,7 @@ pub(crate) mod op {
     pub(crate) const ISSUE_SESSION: u16 = 51;
     pub(crate) const SINGLE_USE_TOKEN: u16 = 52;
     pub(crate) const STAGE_SINGLE_USE: u16 = 53;
-    pub(crate) const STAGE_CHALLENGE: u16 = 54;
+    // 54 staged a challenge without a mark, up to protocol 3.
     pub(crate) const REDEEM: u16 = 55;
     pub(crate) const REVOKE_ALL: u16 = 56;
     pub(crate) const ROTATE: u16 = 57;
@@ -226,6 +226,10 @@ pub(crate) mod op {
     /// As `ISSUE_SESSION`, and the session's id follows the token in the
     /// reply (protocol 3).
     pub(crate) const ISSUE_SESSION_WITH_ID: u16 = 95;
+    /// A session, or a second-factor challenge, only while a password mark
+    /// stands; `CHECK` replies with the mark (protocol 4).
+    pub(crate) const ISSUE_SESSION_MARKED: u16 = 96;
+    pub(crate) const STAGE_CHALLENGE_MARKED: u16 = 97;
 
     /// True for a transaction operation.
     pub(crate) fn is_tx(op: u16) -> bool {

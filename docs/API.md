@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.53" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.53", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.55", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -210,7 +210,7 @@ From 0.3 the builder configures what `open` takes by default:
 | `.auth(AuthMode::embedded())`, `AuthMode::separate_process()`, `AuthMode::separate_process_program(path)` (feature `split-auth`) | 0.5 | embedded |
 | `.max_snapshot_age(Duration)` | fixed at the default through 1.0 (D-207) | 60 s |
 | `.checkpoint_every(bytes)`: log written between checkpoints, which bound the log and the time an open takes; since 0.9.50 a checkpoint runs on the database's own thread (`nex-db-checkpoint`), not on the commit that crosses the mark, unless the log is four marks past the last one | 0.3 | 64 MiB |
-| `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy`; since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest) | 0.3 | 1,000,000 |
+| `.max_sessions(n)`: sessions and revocations held at once (a revocation a day at most, since 0.9.37); past it `issue_session` fails with `Busy` (and since 0.9.55 `rotate`); since 0.8 one account holds at most 1,000 live sessions and 16 live single-use tokens (a new one evicts its oldest; since 0.9.55, 16 for each purpose); since 0.9.55 one account keeps at most a sixty-fourth of it in revocations (at least 16, at most 1,000; a new one removes its oldest) | 0.3 | 1,000,000 |
 | `.commit_queue(n)`, `.hashing_slots(n)` | fixed at the defaults through 1.0 (D-207) | 4,096; one per CPU |
 | `.idempotency_window(Duration)`: how long an idempotency key of `commit_with` is kept; at least 1 second | 0.9.29 | 24 hours |
 | `.memory_budget(bytes)`: one figure for the caches and write buffers, split across the realms and spaces this process hosts (below); at least 4 MiB | 0.9.11 | 64 MiB |
@@ -324,12 +324,16 @@ A database holds up to 15 realms and 15 spaces besides the defaults; names
 are 1 to 64 ASCII letters, digits, `-`, or `_`.
 
 The listing budget bounds the admin listings of a realm: `sessions`,
-`api_keys`, and `passkeys` together may return `.listing_budget(items)`
-items a minute (default 10,000; an empty listing counts one). The listing
-that crosses the budget is answered whole; after it, every admin listing of
-the realm returns `Error::Busy { what: "the admin listing budget" }` until
-the next minute, and each refusal raises
-`SecurityEvent::ListingBudgetExhausted`. `.unlimited_listings()` removes the
+`api_keys`, `passkeys`, and `devices` of one account together may return
+`.listing_budget(items)` items a minute (default 10,000; an empty listing
+counts one), and as many accounts as that may be listed in a minute. Since
+0.9.55 the budget holds per account: before, one budget counted every
+account's listings, so one account that listed its own items often enough
+made every account's listings wait. The listing that crosses the budget is
+answered whole; after it, that account's listings, or a listing of an
+account not yet listed in the minute once the minute's accounts are used
+up, return `Error::Busy { what: "the admin listing budget" }` until the next
+minute, and each refusal raises `SecurityEvent::ListingBudgetExhausted`. `.unlimited_listings()` removes the
 limit. Sign-in, session checks, and `account(id)` are not listings and are
 never refused by it. The count is kept in memory by the process that hosts
 the realm (the auth process with split auth), so it starts again at a
@@ -433,6 +437,10 @@ commit that used it; a new one returns `Committed::New(value)`.
 - The key (1 to 128 bytes, such as a request id) is recorded in the same log
   record as the commit's writes, so both land or neither does. Only a BLAKE3
   digest of it is stored.
+- Keys are one space for the whole database. Put in the key what the request
+  acts for, such as the account and the request id: a key one user can
+  choose must never match a request of another user's, which would then
+  answer `Duplicate` and commit nothing.
 - Two commits racing with one key: one commits; the other conflicts, runs
   again, and finds the key used.
 - A closure that fails or stages nothing records no key.
@@ -520,6 +528,15 @@ session's absolute expiry, past its idle limit and counted against
 random and a revocation is always applied after the issue it ends, so no
 replay, restore, or replica can bring the session back once the entry is gone.
 
+Since 0.9.55 one account keeps at most a sixty-fourth of `max_sessions` in
+revoked entries (at least 16, at most 1,000): past it, its oldest revoked
+entry goes, and that token reads as `Unknown`. One account that signs in and
+out without end then cannot fill the table every account shares. An entry
+already in the log never fails to apply for lack of room: every call that
+adds an entry checks `max_sessions` first, and the table has room for four
+times that, allocated only as entries arrive; a checkpoint from a larger
+`max_sessions` opens with the entries past the room left out.
+
 `Session` gives `account()`, `created_at()`, `expires_at()`, from 0.3
 `idle_limit()`, `recheck_at()`, and `payload() -> &[u8]`, and from 0.9 `id()`:
 the `SessionInfo::id()` that `sessions(account)` lists for it, to mark "this
@@ -542,7 +559,7 @@ opaque to nex-db.
 | `issue_session(account, spec) -> Result<Token>` | 0.1 | P0 | durable; since 0.9 refused (`Invalid`, `reason = "may not sign in"`) for an account whose standing blocks sign-in now (locked out, suspended, banned), a standing changed earlier in the same transaction included |
 | `revoke(token) -> Result<bool>` | 0.1 | P0 | takes effect ahead of ordinary commits; `false` when the token names no session or one already revoked; on a decoy (0.8), `false`, `SecurityEvent::DecoyPresented`, and the decoy stays planted |
 | `retire_decoy(token) -> Result<bool>` | 0.8 | defence | removes a planted decoy; `false` when the token is not one; also in a transaction |
-| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below) |
+| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below); since 0.9.55 it also keeps every token it replaced in the last hour, up to 16, so a copy rotated quickly never makes the owner's token read as `Unknown`, and a seventeenth rotation within the hour fails with `Busy { what: "session rotation" }`; since 0.9.55 a full table fails it with `Busy`, as for an issue |
 | `revoke_all(account) -> Result<u32>` | 0.3 | P0 | signs the account out everywhere; returns how many sessions ended |
 | `sessions(account) -> Result<Vec<SessionInfo>>` | 0.4 | P2 | newest first; `SessionInfo`: `id()`, `created_at()`, `expires_at()`, `last_used_at()`, `idle_limit()`; never tokens or digests; single-use tokens are not listed |
 | `revoke_session(account, SessionId) -> Result<bool>` | 0.4 | P2 | for "sign out that device"; a `SessionId` (32 hex digits as text) is a keyed digest of the session's digest: random to anyone without the keys and no way to the token; also in a transaction |
@@ -604,9 +621,9 @@ it.
 
 `SignIn` (non-exhaustive): `Success { account, token }` and `Failed` (0.1);
 `LockedOut { until: Option<SystemTime> }` (0.3) and
-`NeedsSecondFactor { challenge }` (0.4.1). `LockedOut` covers a lock-out, a
-suspension, and a ban; `until` is `None` when only an administrator can lift
-it.
+`NeedsSecondFactor { challenge }` (0.4.1). `LockedOut` covers a lock-out, and
+before 0.9.55 a suspension and a ban too (see below); `until` is `None` when
+only an administrator can lift it.
 
 Since 0.8, while sign-in is locked out no password is checked: every password
 answers `LockedOut`, after the same work as a check, so a guess made during a
@@ -623,11 +640,59 @@ checks (`verify_totp`, `check_totp`) count toward the same lock-out. When the
 failure table holds 100,000 live windows, the oldest go first; counting never
 stops.
 
+Since 0.9.55 wrong second-factor codes also have a count of their own, per
+account, that only an accepted code clears; the right password does not, on
+any challenge. Ten wrong codes in a row lock the account out for the realm's
+lock-out time, and thirty in a day lock it out until that day is over, however
+they were spread. Both are held in memory like the failure count; a lock-out
+they set is kept in the session checkpoint, as a lock-out of the account
+(after a restart it answers as below for a lock-out by wrong passwords).
+
+Since 0.9.55 a lock-out by wrong passwords answers `LockedOut` only for the
+identifier whose failures reached it; another identifier of the same account
+answers `Failed`, still without a password check, so a lock-out never shows
+that two identifiers are one account. A lock-out by wrong codes answers
+`LockedOut` for every identifier.
+
+Since 0.9.55 a standing that takes access away (a ban, a suspension, a
+lock-out set with `set_standing`) answers `Failed` to every password, the
+right one too, and no password is checked (the same work runs, so it costs what a
+check costs). Telling it to the right password would tell a guesser that
+the password is right. It counts as a failure, as a wrong password does, so
+the account locks out after the same failures as any other. An application
+that wants to tell a banned or suspended person why they cannot sign in does
+so another way: by mail, or by reading `standing(account)` for a session
+they still have. `standing`, `account`, and the `SignInBlocked` event still
+show it. A passkey sign-in, which proves the passkey, still answers
+`LockedOut`.
+
+Since 0.9.55 a new password, set by `set_password` after a reset or by an
+administrator, ends the account's lock-outs, by wrong codes too, so someone
+who holds the old password cannot keep the owner out once the owner has a
+new one. A lock-out by wrong codes, like one by wrong passwords, ends no
+session and stops no API key.
+
+Since 0.9.55 `sign_in` issues the session, or the second-factor challenge,
+only while the account's password hash and its sign-out epoch are those its
+check read: a password changed, or a sign-out everywhere, a ban, or an
+erasure, landing while the check runs (about 30 ms) gives `Failed`. An
+application that checks the password itself and issues its own session uses
+`verify_password_marked` and `AuthTx::issue_session_marked` for the same.
+
 `PasswordCheck` is `SignIn` without the session: `Verified(AccountId)`, `Failed`,
 `LockedOut { until }`, `NeedsSecondFactor { account }` (0.4.1: the password
 matched and the account has TOTP on; it is not signed in until
 `check_totp` accepts a code; a wrong code counts as a failure, and while the
 account is locked out `check_totp` answers `false` for every code).
+
+`verify_password_marked(identifier, password) -> Result<(PasswordCheck,
+Option<PasswordMark>)>` (0.9.55) is `verify_password` with a `PasswordMark` when
+the password matched. `AuthTx::issue_session_marked(&mark, spec) ->
+Result<Option<Token>>` issues the session only while the mark stands, and
+gives `None` when the password was set again or the account was signed out
+everywhere (a ban and an erasure do that too) since the check: treat `None`
+as a failed sign-in. `PasswordMark::account()` names the account; the mark
+holds no secret and prints none.
 
 An account with TOTP on never signs in on its password alone, in any build:
 one without the `totp` feature answers `NeedsSecondFactor` too, and cannot
@@ -648,7 +713,7 @@ every session of the account in the same commit.
 | `verify_totp(challenge, code, spec) -> Result<SignIn>` (0.4.1, feature `totp`) | P1 | completes `SignIn::NeedsSecondFactor`: the challenge is a single-use token that lasts five minutes; a wrong code counts toward lock-out and leaves the challenge for another try; a code works once (one step of drift either way) |
 | `check_totp(account, code) -> Result<bool>` (0.4.1, feature `totp`; also in a transaction) | P1 | after `PasswordCheck::NeedsSecondFactor`, for an application that issues its own sessions; since 0.8 a wrong code counts toward the account's lock-out, and while it is locked out every code answers `false` |
 | `new_recovery_codes(account) -> Result<RecoveryCodes>` (tx) | P1 | ten codes, `xxxxx-xxxxx` (Crockford base32, 50 bits each); replaces any earlier codes; shown once (`codes()`); stored as keyed digests |
-| `use_recovery_code(account, code) -> Result<bool>` (tx) | P1 | `true` once per code; dashes, spaces, and case ignored; two uses at once give `true` to one |
+| `use_recovery_code(account, code) -> Result<bool>` (tx) | P1 | `true` once per code; dashes, spaces, and case ignored; two uses at once give `true` to one; since 0.9.55 a use stays a use after a restore to an earlier point |
 | `passkey_registration(account) -> Result<PasskeyChallenge>`, `add_passkey(account, &RelyingParty, &PasskeyRegistration) -> Result<PasskeyId>` (0.4.1, feature `passkey`; also in a transaction) | P2 | the challenge's bytes go to `navigator.credentials.create` (`as_bytes()`, `to_base64url()`), the account's id as the user id; checks the client data (type, challenge, origin, not cross-origin), the RP ID hash, user presence (and verification with `RelyingParty::require_user_verification`), and that the key is `ES256`, `EdDSA`, or `RS256`; attestation is not checked; `PasskeyRegistration::new(client_data_json, authenticator_data)` |
 | `passkey_sign_in() -> Result<PasskeyChallenge>`, `verify_passkey(&RelyingParty, &PasskeyAssertion, spec) -> Result<SignIn>` (0.4.1, feature `passkey`) | P2 | a sign-in of its own (no password, no TOTP); the same checks, the signature, and a rising signature counter (an authenticator that keeps it at zero is allowed); `PasskeyAssertion::new(credential_id, client_data_json, authenticator_data, signature)`; challenges work once, within five minutes |
 | `passkeys(account) -> Result<Vec<PasskeyInfo>>`, `remove_passkey(account, PasskeyId) -> Result<bool>` (0.4.1, feature `passkey`) | P2 | `PasskeyInfo`: `id()`, `created_at()`, `last_used_at()` |
@@ -657,7 +722,7 @@ every session of the account in the same commit.
 | `redeem(token, purpose) -> Result<Option<AccountId>>` | P1 | works once, for the purpose it was issued for; two redeems at once give the account to one; also in a transaction |
 | `create_api_key(account, scopes: &[&str], expiry: Option<SystemTime>) -> Result<ApiKey>` | P1 | the key text (`as_str()`) is shown once; `id()` to revoke it; at most 32 scopes of 1 to 64 bytes without spaces, stored and returned as given; also in a transaction |
 | `api_keys(account) -> Result<Vec<ApiKeyInfo>>` (0.9) | P1 | oldest first, revoked and expired keys included; `ApiKeyInfo`: `id()`, `created_at()`, `expires_at()`, `revoked_at()`, `scopes()`; never the text, which is not stored (only a keyed BLAKE3 digest of it is); reads every key record of the realm (an estimated 1 to 2 us each) |
-| `validate_api_key(text) -> Result<ApiKeyCheck>`, `revoke_api_key(id) -> Result<bool>` | P1 | `ApiKeyCheck` (non-exhaustive): `Valid { account, id, scopes }`, `Expired`, `Revoked`, `Unknown`, `Malformed`; one read of the account store; a session token is never a key, nor a key a session |
+| `validate_api_key(text) -> Result<ApiKeyCheck>`, `revoke_api_key(id) -> Result<bool>` | P1 | `ApiKeyCheck` (non-exhaustive): `Valid { account, id, scopes }`, `Expired`, `Revoked`, `Unknown`, `Malformed`, and since 0.9.55 `Blocked`: a live key whose account is suspended or banned, which works again once the standing lifts; a key of an account that no longer exists answers `Revoked`; a lock-out does not stop a key, whether by failed sign-ins, by wrong codes, or set with `set_standing`, since other people's wrong passwords can cause one and must not be able to stop an account's programs; two reads of the account store (one before 0.9.55); a session token is never a key, nor a key a session; since 0.9.55 an API key or a passkey made while its account is erased lands with the erasure's commit refused or not at all |
 | `define_role(Role) -> Result<RoleId>`, `assign_roles(account, &[RoleId])`, `roles(account)`, `role(id)`, `role_named(name)` | P1 | `Role::new(name).permission(p).inherits(id)`, read back with `permissions()` and `inherited()`; `RoleId::get()` and `RoleId::from_u32` store an id as a number; a role inherits only roles already defined; roles are never removed; at most 256 per realm and 16 per account |
 | `allowed(account, permission) -> Result<bool>` | P1 | checks the account's roles against the current policy |
 | `link_external(account, provider, subject)`, `unlink_external(account, provider, subject) -> Result<bool>` (also in a transaction), `find_external(provider, subject) -> Result<Option<AccountId>>` (0.9.28) | P2 | OAuth and OpenID Connect sign-in: the application checks the provider's token, then finds the account by the subject (`sub`) it vouched for; `provider` is the application's own name for it (1 to 64 printable ASCII bytes), `subject` 1 to 255 bytes, both compared exactly; stored only as a keyed digest like an identifier, in a domain no identifier reaches, and counted among the account's five identifiers; an identity is linked to one account and a second link is refused, never moved (`AlreadyExists { what: "external identity" }`); an email address is no part of an identity; link and unlink raise `SecurityEvent::ExternalLinked`/`ExternalUnlinked` once the commit lands; a found account's standing still decides whether it gets a session; an account keeps at least one identifier or identity; nothing lists them; erasing the account frees them |
@@ -1124,6 +1189,8 @@ still refused with `Invalid`.
 
 ### Split auth (0.5)
 
+Split auth is not yet ready for production use.
+
 With the `split-auth` feature, `Database::builder(dir).auth(AuthMode::separate_process())`
 runs the auth engines in a process of their own, started from the running
 program (or from `AuthMode::separate_process_program(path)`, which must
@@ -1151,6 +1218,11 @@ restricted, `ReadProcessMemory` on Windows) and can drive every auth operation
 over the channel. Running the auth process as another user, with its key file
 readable by that user only, would add protection against a compromised
 application; nex-db does not do that itself.
+
+`serve_auth_process` does not belong in a program that runs with raised
+privileges (setuid or setgid, or started by a service with rights the user
+does not have): the auth process takes its instructions from the process
+that started it.
 
 | Call | Since | Grade |
 |---|---|---|
@@ -1214,6 +1286,7 @@ process is the running program itself, so the two always match.
 | 1 | 0.9.47 | the messages as of 0.9.47, unchanged from 0.9.46 |
 | 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget; audit export and its public key (two new messages) |
 | 3 | 0.9.54 | a session issued with its id (one new message) |
+| 4 | 0.9.55 | a password check's reply carries its mark and the identifier's own failure count; a session or challenge issued only while a mark stands (two new messages); an API key check can answer `Blocked` |
 
 When the number changes, an auth program deployed apart from the
 application (`AuthMode::separate_process_program`) is upgraded with it, as
@@ -1998,10 +2071,24 @@ first commit made after `time`. Revocations survive a restore: sessions
 ended, sign-outs everywhere, blocking standings, password changes, revoked
 API keys, removed identifiers (0.9.53), and erasures committed after the
 restore point are applied again, in one commit, when the restored database
-first opens. Since 0.9.53 an erasure is applied again even when the restored
+first opens. Since 0.9.55 so are roles taken away (a role given later is
+never given back), passkeys and devices removed, and recovery codes used or
+replaced (the codes left are those both the restored and the later set
+hold). This holds for changes made by 0.9.55 or later: a commit from an
+earlier version that removed one is not applied again, so after a restore to
+a point from before the upgrade, check the restored accounts' roles,
+passkeys, devices, and recovery codes by hand. Since 0.9.53 an erasure is applied again even when the restored
 stores still hold the account (erased after the restore point, or while a
 first backup copied): its sessions, API keys, single-use tokens, recovery
 codes, passkeys, and devices give no access, and its identifiers are free.
+
+Since 0.9.55 `restore` reads only what the backup holds: a link (a junction
+on Windows) below the backup's directory, on a path it reads or inside a
+directory it reads, is refused with `Error::Invalid` before anything is read
+or written; the backup's directory itself may be a link. A manifest path
+with a part that ends in a dot or a space, or that Windows reads as a device
+(`CON`, `NUL`, `COM1`, ...), fails the backup's checks. nex-db writes no such
+path.
 
 ## Read replica
 

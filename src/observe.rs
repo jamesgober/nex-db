@@ -326,9 +326,10 @@ pub enum SecurityEvent {
     Sealed,
     /// The database was unsealed (`Database::unseal`).
     Unsealed,
-    /// An admin listing was refused because its realm's listing budget
-    /// for the minute is used up (`RealmPolicy::listing_budget`):
-    /// something may be listing every account.
+    /// An admin listing was refused because the realm's listing budget
+    /// for the minute is used up (`RealmPolicy::listing_budget`), for the
+    /// account listed or for the accounts the minute may list: something
+    /// may be listing every account.
     ListingBudgetExhausted,
     /// The database was re-keyed (`Database::rekey`).
     Rekeyed,

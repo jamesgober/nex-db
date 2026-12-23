@@ -551,7 +551,8 @@ impl nex_db::Observer for Exhausted {
 
 /// A compromised application walks every account and lists its sessions
 /// and API keys, to copy them out through ordinary typed calls. The realm's
-/// listing budget stops the walk within the minute, every refusal raises an
+/// listing budget, which lets as many accounts be listed a minute as it
+/// has items, stops the walk within the minute, every refusal raises an
 /// event, and sign-in and session checks keep working for everyone else.
 #[test]
 fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
@@ -611,10 +612,10 @@ fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
             }
         }
     }
-    // The walk got the budget, at most one listing over it, and then
-    // nothing: 19 of the 100 accounts (the first has two sessions).
-    assert!((20..=21).contains(&listed), "listed {listed}");
-    assert_eq!(answered, 19);
+    // The walk got as many accounts as the budget, both listings of each
+    // (the first has two sessions), and then nothing.
+    assert_eq!(listed, 41);
+    assert_eq!(answered, 40);
     assert_eq!(refused, 200 - answered);
     assert_eq!(hits.load(Ordering::Relaxed), refused);
     assert!(matches!(

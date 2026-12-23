@@ -26,8 +26,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-latest]
-        toolchain: ["1.85", stable]
+        # The runner and toolchain where the test fails: one job.
+        os: [macos-15-intel]
+        toolchain: ["1.85"]
     env:
       RUSTFLAGS: "-D warnings --cfg nex_measure"
     steps:

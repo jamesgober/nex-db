@@ -264,6 +264,11 @@ name = "backup"
 required-features = ["auth", "content"]
 
 [[test]]
+name = "backup_hold"
+harness = false
+required-features = ["auth", "content"]
+
+[[test]]
 name = "soak"
 required-features = ["auth", "content"]
 

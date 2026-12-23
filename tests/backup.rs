@@ -404,6 +404,132 @@ fn test_a_restore_before_an_erasure_gives_the_account_nothing_back() {
     let _ = sign_up(&db, "bo.old@example.com");
 }
 
+/// An identifier an erased account took after the restore point frees
+/// nothing that another account holds at the point. There, `bo` has only
+/// that identifier; after the point `bo` adds another and drops it, `ann`
+/// takes it, and `ann` is erased. The restore keeps it on `bo` (its only
+/// identifier), and the erasure of `ann` leaves it there.
+#[test]
+fn test_a_restored_erasure_frees_only_identifiers_still_its_own() {
+    let t = TempDir::new("erased-taken");
+    let backup = t.at("backup");
+    let (point, ann, bo) = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        let bo = sign_up(&db, "shared@example.com");
+        let point = db.backup(&backup).unwrap().position();
+        db.auth().add_identifier(bo, "bo@example.com").unwrap();
+        assert!(
+            db.auth()
+                .remove_identifier(bo, "shared@example.com")
+                .unwrap()
+        );
+        db.auth().add_identifier(ann, "shared@example.com").unwrap();
+        db.auth().erase_account(ann).unwrap();
+        let _ = db.backup(&backup).unwrap();
+        (point, ann, bo)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for _ in 0..2 {
+        let db = open(&into);
+        assert!(db.auth().account(ann).unwrap().is_none());
+        assert!(matches!(
+            db.auth()
+                .verify_password("shared@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Verified(a) if a == bo
+        ));
+        assert!(signs_in(&db, "shared@example.com"));
+        assert_eq!(
+            db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Failed
+        );
+    }
+    let db = open(&into);
+    let _ = sign_up(&db, "ann@example.com");
+    assert!(matches!(
+        db.auth().create_account(
+            "shared@example.com",
+            &db.auth().hash_password(PASSWORD).unwrap()
+        ),
+        Err(Error::AlreadyExists { .. })
+    ));
+}
+
+/// An account that, after the restore point, revokes an API key, removes
+/// a device, changes its password and signs out everywhere, and is then
+/// erased: the restore to the point opens, twice, and nothing gives the
+/// account access.
+#[test]
+fn test_a_restored_erasure_after_other_account_changes_gives_nothing_back() {
+    use nex_db::ApiKeyCheck;
+    let t = TempDir::new("erased-busy");
+    let backup = t.at("backup");
+    let (point, ann, tokens, keys) = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        let tokens = [
+            db.auth().issue_session(ann, SessionSpec::web()).unwrap(),
+            db.auth().issue_session(ann, SessionSpec::web()).unwrap(),
+        ];
+        let keys = [
+            db.auth().create_api_key(ann, &["a"], None).unwrap(),
+            db.auth().create_api_key(ann, &["b"], None).unwrap(),
+        ];
+        #[cfg(feature = "device")]
+        let device = {
+            let key = crypt_io::sign::Ed25519SigningKey::from_seed(&[5; 32]).unwrap();
+            db.auth()
+                .bind_device(ann, &nex_db::DeviceKey::ed25519(&key.public_key()).unwrap())
+                .unwrap()
+        };
+        let point = db.backup(&backup).unwrap().position();
+        assert!(db.auth().revoke_api_key(keys[0].id()).unwrap());
+        #[cfg(feature = "device")]
+        assert!(db.auth().remove_device(ann, device).unwrap());
+        let new = db.auth().hash_password("a new password").unwrap();
+        db.auth().set_password(ann, &new).unwrap();
+        let _ = db.auth().revoke_all(ann).unwrap();
+        db.auth().erase_account(ann).unwrap();
+        let _ = db.backup(&backup).unwrap();
+        (point, ann, tokens, keys)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for _ in 0..2 {
+        let db = open(&into);
+        assert!(db.auth().account(ann).unwrap().is_none());
+        for token in &tokens {
+            assert!(!matches!(
+                db.auth().validate(token).unwrap(),
+                Validation::Valid(_)
+            ));
+        }
+        assert!(db.auth().sessions(ann).unwrap().is_empty());
+        for key in &keys {
+            assert_eq!(
+                db.auth().validate_api_key(key.as_str()).unwrap(),
+                ApiKeyCheck::Unknown
+            );
+        }
+        assert!(db.auth().api_keys(ann).unwrap().is_empty());
+        #[cfg(feature = "device")]
+        assert!(db.auth().devices(ann).unwrap().is_empty());
+        for password in [PASSWORD, "a new password"] {
+            assert_eq!(
+                db.auth()
+                    .verify_password("ann@example.com", password)
+                    .unwrap(),
+                PasswordCheck::Failed
+            );
+        }
+    }
+    let _ = sign_up(&open(&into), "ann@example.com");
+}
+
 /// Whether any file under `dir` holds `key`'s bytes.
 fn holds(dir: &Path, key: &[u8; 32]) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {

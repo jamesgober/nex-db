@@ -6322,7 +6322,7 @@ impl LocalTx<'_, '_> {
     /// destroyed its data key, and the restored key file (copied after the
     /// erasure) no longer holds it. So whether it is there is decided by its
     /// row, not its record, and its identifiers come from the logged
-    /// erasure. Staging the same operations as [`erase_account`](Self::erase_account)
+    /// erasure (those the index still points at it). Staging the same operations as [`erase_account`](Self::erase_account)
     /// removes everything that gave access: the record, identifiers,
     /// passkeys, remembered devices, second factors, recovery codes, and API
     /// keys, and the erased epoch ends every session.
@@ -6340,10 +6340,25 @@ impl LocalTx<'_, '_> {
         let collection = engine.collection;
         self.staged.writes.push(key);
         self.staged.writes.push(epoch_key(&account));
-        for digest in &identifiers {
-            self.staged.writes.push(identifier_key(collection, digest));
-            let _ = self.staged.removed.insert(*digest);
+        // Only identifiers that still point at this account are freed. One
+        // it took after the restore point may still belong, in the restored
+        // state, to the account that had it at the point (kept there as its
+        // only identifier); an earlier step of this replay may have freed
+        // one already.
+        let mut freed = Vec::with_capacity(identifiers.len());
+        for digest in identifiers {
+            if self.staged.identifiers.contains(&digest) || self.staged.removed.contains(&digest) {
+                continue;
+            }
+            self.staged.note(identifier_key(collection, &digest));
+            if engine.account_for(&digest)? != Some(account) {
+                continue;
+            }
+            self.staged.writes.push(identifier_key(collection, &digest));
+            let _ = self.staged.removed.insert(digest);
+            freed.push(digest);
         }
+        let identifiers = freed;
         self.staged.ops.push(StagedOp::RaiseEpoch {
             account,
             epoch: ERASED_EPOCH,

@@ -13,7 +13,7 @@ A session issued inside a commit can give its id there, so the application can s
 ### Upgrading
 
 - Nothing changes on disk. Replicas and their primary can be upgraded in either order.
-- Split auth: the auth messages are now protocol 3 (one new message). An application and an auth program of 0.9.54 or later work together; with 0.9.51 to 0.9.53 on the other side the open fails with `Error::Storage` naming both numbers. Restart both sides together. With `AuthMode::separate_process()` the two always match.
+- Split auth: the auth messages are now protocol 3 (one new message). An application and an auth program of 0.9.54 or later work together. With `AuthMode::separate_process()` the two always match. An auth program deployed apart (`AuthMode::separate_process_program`) must match exactly: with 0.9.51 to 0.9.53 on either side the open fails in the hello with `Error::Storage` naming both sides' messages and versions, so no old and new pairing works even briefly. Stop the application, replace both with 0.9.54 builds, then start it.
 
 ### Added
 
@@ -22,6 +22,7 @@ A session issued inside a commit can give its id there, so the application can s
 ### Tests
 
 - A session issued with its id is recorded in the same commit; the id matches what `validate` and `sessions` give and revokes the session; two in one commit get two ids; a refused issue lands nothing. The same through the auth process, and after the database reopens embedded.
+- A peer of 0.9.53 (auth messages 2) is refused in the hello both ways, with an error naming both sides' messages and versions; the database is left unlocked and opens split at once.
 
 ## [0.9.53] - 2026-12-23
 

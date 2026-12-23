@@ -1215,6 +1215,11 @@ process is the running program itself, so the two always match.
 | 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget; audit export and its public key (two new messages) |
 | 3 | 0.9.54 | a session issued with its id (one new message) |
 
+When the number changes, an auth program deployed apart from the
+application (`AuthMode::separate_process_program`) is upgraded with it, as
+no old and new pairing opens: stop the application, which ends its auth
+program; replace both builds; start the application.
+
 ## The content engine
 
 The content engine keeps a site's entities (pages, posts, profiles, terms,

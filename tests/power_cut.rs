@@ -27,8 +27,19 @@
 //! ```
 //!
 //! `OUTAGE_KERNEL_FS=xfs` selects XFS.
+//!
+//! Built with `--cfg outage`, one more test holds every commit for 150 ms
+//! after it is numbered and before it is durable (the hold point
+//! `nex.commit.slow`), so checkpoints start while commits are numbered but
+//! not yet applied: the window a checkpoint that took in more than was
+//! durable would lose a commit in. Run by the CI job "Power cuts" too:
+//!
+//! ```text
+//! RUSTFLAGS="--cfg outage" OUTAGE_KERNEL_WORK=... OUTAGE_KERNEL_MNT=... \
+//!   cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture held
+//! ```
 
-#![cfg(all(target_os = "linux", not(outage)))]
+#![cfg(target_os = "linux")]
 
 use std::{
     path::{Path, PathBuf},
@@ -216,6 +227,38 @@ fn test_every_power_cut_keeps_every_acknowledged_commit() {
     eprintln!("power cuts: {report}");
     assert_eq!(report.acknowledgements, COMMITS as usize, "{report}");
     assert!(report.states_checked >= COMMITS as usize, "{report}");
+}
+
+/// As [`test_every_power_cut_keeps_every_acknowledged_commit`], with every
+/// commit, of both writers, held for 150 ms after it is numbered and before
+/// it is durable, so the checkpoint thread starts checkpoints while commits
+/// are numbered but not yet applied. A checkpoint that took in a commit
+/// not yet durable loses it once the power is cut after its
+/// acknowledgement (the planted `checkpoint_not_durable`).
+#[cfg(outage)]
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_every_power_cut_with_checkpoints_racing_held_commits_keeps_every_acknowledged_commit() {
+    use outage::failpoint::{Action, When};
+    let mut scope = outage::failpoint::global_scope();
+    let _ = scope.arm(
+        "nex.commit.slow",
+        When::Always,
+        Action::Error(std::io::ErrorKind::Other),
+    );
+    let report = Outage::new()
+        .kernel(kernel("held"))
+        .recovery(Budget::new(4, 400))
+        .run(workload, check)
+        .unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("power cuts, commits held: {report}");
+    assert_eq!(report.acknowledgements, COMMITS as usize, "{report}");
+    assert!(report.states_checked >= COMMITS as usize, "{report}");
+    assert!(
+        scope.hits("nex.commit.slow") >= COMMITS,
+        "the hold point was not reached: {} hits",
+        scope.hits("nex.commit.slow")
+    );
 }
 
 /// One acknowledgement of the backup workload.

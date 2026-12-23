@@ -96,6 +96,21 @@ jobs:
             cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture \
             2>&1 | tee "$RUNNER_TEMP/power.log"
           grep -q "test result: ok. 2 passed; 0 failed" "$RUNNER_TEMP/power.log"
+      # The same with every commit held between its number and its log
+      # write (the hold point `nex.commit.slow`, an outage build), so
+      # checkpoints start while commits are numbered but not yet applied.
+      - name: Power cuts with checkpoints racing held commits
+        env:
+          RUSTFLAGS: "-D warnings --cfg outage"
+        run: |
+          set -euo pipefail
+          cargo test --release --test power_cut --no-run
+          OUTAGE_KERNEL_WORK="$RUNNER_TEMP/power-held" \
+          OUTAGE_KERNEL_MNT=/mnt/nex-db-power \
+          OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
+            cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture held \
+            2>&1 | tee "$RUNNER_TEMP/power-held.log"
+          grep -q "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/power-held.log"
       - name: Nothing left mounted or mapped
         if: always()
         run: |
@@ -110,7 +125,9 @@ jobs:
   # signature. The crash-point tests hold checkpoints and commits open at
   # outage failpoints, so they catch both every run. The kill test, with
   # four writer threads, caught the not-durable bug in 15 of 15 measured
-  # runs, each within its first 130 iterations (dev/PLAN.md D-211).
+  # runs, each within its first 130 iterations (dev/PLAN.md D-211). The
+  # power-cut test reaches it with commits held between their number and
+  # their log write (D-233).
   planted:
     name: Planted bug (${{ matrix.plant }}, ${{ matrix.test }})
     runs-on: ubuntu-latest
@@ -120,14 +137,6 @@ jobs:
       matrix:
         plant: [trim_past_checkpoint, checkpoint_not_durable]
         test: [crash-points, kill, power-cut]
-        exclude:
-          # This plant loses a commit only when a checkpoint starts while
-          # a commit is numbered but not yet applied. The power-cut test
-          # has no hold points to widen that window and acknowledges 24
-          # commits. The racing crash-point test and the kill test, whose
-          # four writers keep commits numbered but unapplied, catch it.
-          - plant: checkpoint_not_durable
-            test: power-cut
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -158,11 +167,20 @@ jobs:
                 cargo test --release --test kill -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
               ;;
             power-cut)
-              export RUSTFLAGS="$plant"
+              # The not-durable plant loses a commit only when a checkpoint
+              # starts while a commit is numbered but not yet applied: the
+              # test that holds commits there, in an outage build.
+              if [ "${{ matrix.plant }}" = checkpoint_not_durable ]; then
+                export RUSTFLAGS="--cfg outage $plant"
+                only=held
+              else
+                export RUSTFLAGS="$plant"
+                only=
+              fi
               cargo test --release --test power_cut --no-run
               sudo mkdir -p /mnt/nex-db-power
               OUTAGE_KERNEL_WORK="$RUNNER_TEMP/power" OUTAGE_KERNEL_MNT=/mnt/nex-db-power \
-                cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture \
+                cargo test --release --test power_cut -- --ignored --test-threads=1 --nocapture $only \
                 2>&1 | tee "$RUNNER_TEMP/test.log"
               ;;
           esac
@@ -180,7 +198,13 @@ jobs:
               # revocation shows as a revoked session that validates, and a
               # lost sign-up as an account missing (its roles and standing
               # are in the same record, so they go with it).
-              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part|revoked session validates|account AccountId\(.*\) missing' ;;
+              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part|revoked session validates|account AccountId\(.*\) missing'
+              # Under a power cut the log can also be found to end before
+              # a checkpoint that never reached the disk: recovery then
+              # fails its check and keeps the database closed.
+              if [ "${{ matrix.test }}" = power-cut ]; then
+                expected="$expected|NEX-1007"
+              fi ;;
           esac
           log="$RUNNER_TEMP/test.log"
           if grep -q "test result: FAILED" "$log" && grep -qE "$expected" "$log"; then

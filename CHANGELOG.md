@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Tests
+
+- Power cuts with checkpoints racing held commits: built with `--cfg outage`, the power-cut test holds every commit for 150 ms between its number and its log write, so checkpoints start while commits are numbered but not yet applied, on ext4 and XFS. The planted checkpoint bug that takes in a commit not yet durable now runs under the power-cut test as well (`dev/PLAN.md` D-233).
+
 ## [0.9.54] - 2026-12-23
 
 A session issued inside a commit can give its id there, so the application can store a record of the session in the same commit. A backup also says how long writes waited for each of its steps.

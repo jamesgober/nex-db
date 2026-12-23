@@ -198,7 +198,13 @@ jobs:
               # revocation shows as a revoked session that validates, and a
               # lost sign-up as an account missing (its roles and standing
               # are in the same record, so they go with it).
-              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part|revoked session validates|account AccountId\(.*\) missing' ;;
+              expected='lost after reopening|acknowledged session is|acknowledged profile missing|acknowledged page is gone|is in part|revoked session validates|account AccountId\(.*\) missing'
+              # Under a power cut the log can also be found to end before
+              # a checkpoint that never reached the disk: recovery then
+              # fails its check and keeps the database closed.
+              if [ "${{ matrix.test }}" = power-cut ]; then
+                expected="$expected|NEX-1007"
+              fi ;;
           esac
           log="$RUNNER_TEMP/test.log"
           if grep -q "test result: FAILED" "$log" && grep -qE "$expected" "$log"; then

@@ -1235,6 +1235,60 @@ fn write_reply(out: &Mutex<Box<dyn Write + Send>>, id: u64, status: u8, body: &[
     let _ = kept(move |kept| kept.frame = frame);
 }
 
+/// The auth process's handling of requests, for fuzzing: `data` is a
+/// stream of request frames as an application writes them, each handled in
+/// turn by an auth process opened once per fuzzing process, on a database
+/// of its own in the temporary directory whose root key it makes itself.
+/// Skipped: the hello (already taken), and requests that run a password
+/// hash (slow by design), name a key source (a path or a variable to
+/// read), or stream a backup. Errors are expected; a panic, a hang, or an
+/// allocation the input did not justify is a bug.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_requests(data: &[u8]) {
+    static HOST: OnceLock<Option<Host>> = OnceLock::new();
+    let host = HOST.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("nex-db-fuzz-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut hello = Vec::new();
+        {
+            let mut w = Writer::new(&mut hello);
+            wire::put_str(&mut w, dir.to_str()?).ok()?;
+            w.u8(1);
+            wire::put_bool(&mut w, true);
+            w.u64(1024);
+            w.u32(super::PROTOCOL);
+            wire::put_str(&mut w, super::VERSION).ok()?;
+            w.u64(16 << 20);
+        }
+        Host::open(&hello).ok()
+    });
+    let Some(host) = host else {
+        return;
+    };
+    let state = State {
+        host,
+        txs: Mutex::new(HashMap::new()),
+        hashes: Mutex::new(HashMap::new()),
+        out: Mutex::new(Box::new(std::io::sink())),
+    };
+    let mut frames = FrameReader::new(data);
+    let mut body = Vec::new();
+    while let Ok(Some(Ok((op, payload)))) = frames.next(REQUEST_HEAD, |frame| {
+        parse(frame).map(|(_, op, payload)| (op, Zeroizing::new(payload.to_vec())))
+    }) {
+        if matches!(
+            op,
+            op::HELLO | op::HASH | op::CHECK | op::REKEY | op::BACKUP
+        ) {
+            continue;
+        }
+        body.clear();
+        let _ = state.handle(op, &payload, &mut body);
+    }
+    wire::wipe_frame(&mut body);
+}
+
 /// The request frame parser, for fuzzing and tests.
 #[cfg(any(fuzzing, test))]
 pub(crate) fn parse_frame(frame: &[u8]) -> Result<(u64, u16, &[u8])> {

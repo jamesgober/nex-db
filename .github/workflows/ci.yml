@@ -278,6 +278,49 @@ jobs:
           RUSTFLAGS: "-D warnings --cfg nex_loom"
           LOOM_MAX_PREEMPTIONS: "3"
 
+  # Each cargo-fuzz target (fuzz/Cargo.toml) for a minute, from the seed
+  # corpus the crate writes, with its longest input. A crash fails the job
+  # and leaves its input in the job's artifacts.
+  fuzz:
+    name: Fuzz (nightly, a minute per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Seed corpus
+        run: cargo test --all-features --lib write_fuzz_corpus -- --ignored
+      - name: Fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          run() {
+            mkdir -p "fuzz/corpus/$1"
+            cargo fuzz run "$1" "fuzz/corpus/$1" -- -max_len="$2" -max_total_time=60 -rss_limit_mb=2048
+          }
+          run decoders 65536
+          run log_record 65536
+          run log_segment 1048576
+          run manifest 65536
+          run dump 1048576
+          run shipment 1048576
+          run split_requests 262144
+          run split_replies 262144
+      - name: Keep crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+
   package:
     name: Package
     runs-on: ubuntu-latest

@@ -1,6 +1,20 @@
-# Coverage-guided fuzzing of every decoder (`src/fuzz.rs`), with cargo-fuzz:
+# Coverage-guided fuzzing of the decoders of outside data (`src/fuzz.rs`),
+# with cargo-fuzz. `decoders` runs every decoder, the first input byte
+# picking one; each other target is one reader, with a seed corpus in
+# `corpus/<target>` (written by `cargo test --all-features write_fuzz_corpus
+# -- --ignored`) and a longest input:
 #
 #   cargo +nightly fuzz run decoders
+#   cargo +nightly fuzz run log_record     corpus/log_record     -- -max_len=65536
+#   cargo +nightly fuzz run log_segment    corpus/log_segment    -- -max_len=1048576
+#   cargo +nightly fuzz run manifest       corpus/manifest       -- -max_len=65536
+#   cargo +nightly fuzz run dump           corpus/dump           -- -max_len=1048576
+#   cargo +nightly fuzz run shipment       corpus/shipment       -- -max_len=1048576
+#   cargo +nightly fuzz run split_requests corpus/split_requests -- -max_len=262144
+#   cargo +nightly fuzz run split_replies  corpus/split_replies  -- -max_len=262144
+#
+# A target cuts a longer input to its limit itself, so a run without
+# `-max_len` reads no further.
 #
 # Not part of the published crate.
 
@@ -15,11 +29,60 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-nex-db = { path = "..", features = ["split-auth", "mfa"] }
+nex-db = { path = "..", features = ["content", "split-auth", "mfa"] }
 
 [[bin]]
 name = "decoders"
 path = "fuzz_targets/decoders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_record"
+path = "fuzz_targets/log_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_segment"
+path = "fuzz_targets/log_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dump"
+path = "fuzz_targets/dump.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shipment"
+path = "fuzz_targets/shipment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "split_requests"
+path = "fuzz_targets/split_requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "split_replies"
+path = "fuzz_targets/split_replies.rs"
 test = false
 doc = false
 bench = false

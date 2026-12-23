@@ -1550,6 +1550,16 @@ fn reapply_records(_db: &crate::Database, records: &[Vec<u8>]) -> Result<()> {
     ))
 }
 
+/// One record of a store dump: a key and its value.
+#[cfg(any(feature = "auth", feature = "content"))]
+fn dump_pair(at: u64, bytes: &[u8]) -> Result<(&[u8], &[u8])> {
+    let mut r = Reader::new(bytes, "a store dump record", at);
+    let key = r.bytes32()?;
+    let value = r.bytes32()?;
+    r.finish()?;
+    Ok((key, value))
+}
+
 /// Rebuild the store in `dir` from the dump in `dump`.
 #[cfg(any(feature = "auth", feature = "content"))]
 fn restore_store(dump: &Path, dir: &Path) -> Result<()> {
@@ -1559,10 +1569,7 @@ fn restore_store(dump: &Path, dir: &Path) -> Result<()> {
     let mut batch = lsm_db::Batch::new();
     let mut failed = None;
     log.replay(|at, bytes| {
-        let mut r = Reader::new(bytes, "a store dump record", at);
-        let key = r.bytes32()?;
-        let value = r.bytes32()?;
-        r.finish()?;
+        let (key, value) = dump_pair(at, bytes)?;
         batch.put(key, value);
         if batch.len() >= RESTORE_BATCH {
             if let Err(err) = store.write(std::mem::take(&mut batch)) {
@@ -1594,6 +1601,15 @@ fn restore_store(_dump: &Path, _dir: &Path) -> Result<()> {
 #[cfg(any(fuzzing, test))]
 pub(crate) fn fuzz(data: &[u8]) {
     let _ = Manifest::decode(data);
+}
+
+/// The store dump reader on arbitrary bytes, for fuzzing: `data` is a dump's
+/// log segment, read as a restore reads it.
+#[cfg(all(any(fuzzing, test), any(feature = "auth", feature = "content")))]
+pub(crate) fn fuzz_dump(data: &[u8]) {
+    crate::core::log::fuzz_segment(data, &mut |at, bytes| {
+        let _ = dump_pair(at, bytes);
+    });
 }
 
 #[cfg(all(test, feature = "content"))]

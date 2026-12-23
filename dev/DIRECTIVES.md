@@ -43,7 +43,7 @@ An embedded database: engines side by side on one core (one commit log, one cata
 4. A Tier 1 API exists and headlines the docs.
 5. Every format decoder has a fuzz target; every threat has an attack test; every crash point in the commit path is covered by a kill test.
 6. Hot-path changes carry benchmarks; no regression over 5%.
-7. `README.md`, `docs/API.md`, and `CHANGELOG.md` updated in the same change; `docs/release/vX.Y.Z.md` written before the tag; every version string bumped.
+7. `README.md`, `docs/API.md`, and `CHANGELOG.md` updated in the same change; `docs/release/vX.Y.Z.md` written before the tag; every version string bumped; the long tests (`.github/workflows/long.yml`) green on the exact commit that is tagged.
 8. `PLAN.md` decision log updated for every design decision; at least one new defence idea per version.
 9. 1.0.0 only after the full audit is recorded in `docs/STABILITY-1.0.md` and James approves it.
 

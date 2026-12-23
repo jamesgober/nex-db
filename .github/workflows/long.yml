@@ -3,15 +3,18 @@ name: Long tests
 # Crash consistency at length: the kill test for thousands of iterations on
 # Linux and macOS, power cuts on a real file system with the checkpoint
 # thread racing commits, and two planted checkpoint bugs that those tests
-# must catch. Runs on pull requests that touch the commit path, weekly, and
-# by hand.
+# must catch. Runs on pull requests that touch what those tests run, weekly,
+# and by hand. A release tags only a commit they passed on.
 on:
   pull_request:
     branches: [main, dev]
+    # Everything the kill, crash, and power-cut tests run: all of the
+    # source, the manifest and lock file (a dependency's change reaches the
+    # commit path too), the build script, and the tests themselves.
     paths:
-      - "src/core/**"
-      - "src/db.rs"
-      - "src/engine/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "build.rs"
       - "tests/kill.rs"
       - "tests/crash.rs"

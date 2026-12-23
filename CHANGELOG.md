@@ -6,7 +6,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
-## [0.9.53] - 2026-12-22
+## [0.9.53] - 2026-12-23
 
 Two restore defects are fixed: a restore to a point before an account was erased gave the account its access back, and a backup of a sealed database did not open after a restore. Upgrade, and take a new backup if you depend on either. An account can also take its roles and standing in the commit that creates it, so a sign-up commits as one unit.
 

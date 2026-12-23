@@ -227,6 +227,7 @@ Before any 1.0 release candidate (`PLAN.md` D-043):
 - [x] A session issued in a commit gives its id there, so a record of it lands in the same commit (D-228).
 - [x] A backup says how long writes waited for each of its steps; the ten-times hold test prints it on every run (D-229).
 - The security and edge-case review run again.
+  - [x] A cargo-fuzz target per reader of outside data (log record, log segment, manifest, store dump, shipment past its seal, split-auth requests and replies), each with a seed corpus and a longest input, a minute each in CI (D-232).
 - [x] A kill child with a second writer, so the kill test reaches checkpoint races too, its catch rate for the planted `checkpoint_not_durable` bug measured over several CI runs. Its leg counts again once it catches the plant in at least 9 of 10 runs within its time budget (D-211): four writers caught it in 15 of 15 runs, each within its first 130 iterations, and the leg counts.
 - A power-cut test that reaches checkpoint races without thousands of acknowledged commits: an outage build with one hold point that pauses a checkpoint while a commit is numbered but not yet applied, and a `dm-log-writes` mark only there. The planted `checkpoint_not_durable` bug then runs under the power-cut test as well (D-211).
 - **Exit:** the 1.0 readiness note, for James, lists whatever is still open.

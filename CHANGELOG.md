@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Tests
+
+- Seven more cargo-fuzz targets, one per reader of outside data: a commit log record, a log segment file opened and replayed, a backup manifest, a store dump, a shipment past its seal (head, keys, and records), the auth process's handling of request frames on a database of its own, and the application's readers of its replies. Each has a seed corpus written from a database that commits, backs up, and ships, and a longest input. CI runs each for a minute on nightly (`dev/PLAN.md` D-232).
+
 ## [0.9.54] - 2026-12-23
 
 A session issued inside a commit can give its id there, so the application can store a record of the session in the same commit. A backup also says how long writes waited for each of its steps.

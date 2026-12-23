@@ -589,6 +589,55 @@ pub(crate) fn fuzz(data: &[u8]) {
     while let Ok(Some(_)) = frames.next() {}
 }
 
+/// The shipment reader past its seal, for fuzzing: `data` is a version (two
+/// bytes, little-endian) and plaintext frames, each a four-byte length
+/// (little-endian, cut to what follows) and its bytes. The frames are
+/// sealed under a fixed key as a primary seals them, then read back as a
+/// replica reads a shipment: the head, the keys, and each record decoded.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_plain(data: &[u8]) {
+    let key = [7u8; 32];
+    let Some((version, mut rest)) = data.split_first_chunk::<2>() else {
+        return;
+    };
+    let mut preamble = [0u8; PREAMBLE];
+    preamble[..8].copy_from_slice(MAGIC);
+    preamble[8..10].copy_from_slice(version);
+    let mut shipment = preamble.to_vec();
+    let mut index = 0u64;
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let len = (u32::from_le_bytes(*len) as usize).min(after.len());
+        let (plain, next) = after.split_at(len);
+        let Ok(sealed) =
+            Crypt::xchacha20_poly1305().encrypt_with_aad(&key[..], plain, &aad(&preamble, index))
+        else {
+            return;
+        };
+        let Ok(sealed_len) = u32::try_from(sealed.len()) else {
+            return;
+        };
+        shipment.extend_from_slice(&sealed_len.to_le_bytes());
+        shipment.extend_from_slice(&sealed);
+        index += 1;
+        rest = next;
+    }
+    let mut input = &shipment[..];
+    let Ok(mut frames) = Frames::open(&mut input, &key) else {
+        return;
+    };
+    let Ok((after, _, _)) = frames.head() else {
+        return;
+    };
+    if frames.version != VERSION_NO_KEYS && frames.keys().is_err() {
+        return;
+    }
+    let mut seq = after;
+    while let Ok(Some(record)) = frames.next() {
+        seq = seq.saturating_add(1);
+        let _ = record::decode(&record, seq);
+    }
+}
+
 /// Read into `buf` until it is full or the input ends; how many bytes came.
 fn read_full(from: &mut (impl Read + ?Sized), buf: &mut [u8]) -> Result<usize> {
     let mut got = 0;

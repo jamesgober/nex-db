@@ -406,6 +406,38 @@ mod power_cut {
     }
 }
 
+
+/// The log's reader on arbitrary bytes, for fuzzing: `data` becomes the
+/// first segment of an otherwise empty log directory (one per thread, in
+/// the temporary directory), which is opened as the database opens its log
+/// and replayed, each record handed to `each` with its log offset. Errors
+/// are expected; a panic, a hang, or an allocation the input did not
+/// justify is a bug.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_segment(data: &[u8], each: &mut dyn FnMut(u64, &[u8])) {
+    thread_local! {
+        static DIR: std::path::PathBuf = std::env::temp_dir().join(format!(
+            "nex-db-fuzz-log-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    }
+    DIR.with(|dir| {
+        let _ = std::fs::remove_dir_all(dir);
+        if std::fs::create_dir_all(dir).is_err()
+            || std::fs::write(dir.join(format!("{:020}.wal", 0)), data).is_err()
+        {
+            return;
+        }
+        let Ok(log) = CommitLog::open(dir) else {
+            return;
+        };
+        let _ = log.replay(|at, bytes| {
+            each(at, bytes);
+            Ok(())
+        });
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;

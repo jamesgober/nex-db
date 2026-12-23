@@ -430,6 +430,18 @@ pub(crate) fn fuzz(data: &[u8]) {
     let _ = child::parse_frame(data);
 }
 
+/// The auth process's handling of request frames, for fuzzing.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_requests(data: &[u8]) {
+    child::fuzz_requests(data);
+}
+
+/// The application's readers of the auth process's replies, for fuzzing.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn fuzz_replies(data: &[u8]) {
+    wire::fuzz(data);
+}
+
 #[cfg(test)]
 mod tests {
     /// Every message kind has a number of its own, the ones behind

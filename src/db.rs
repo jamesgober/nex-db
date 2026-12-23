@@ -7,7 +7,10 @@
 #[cfg(any(feature = "auth", feature = "content"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "auth")]
-use std::{cell::Cell, sync::RwLock};
+use std::{
+    cell::Cell,
+    sync::{RwLock, atomic::AtomicU64},
+};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -91,6 +94,11 @@ struct Engines {
     /// One seal or unseal at a time.
     #[cfg(feature = "auth")]
     sealing: Mutex<()>,
+    /// Raised as each seal begins, and when a seal is undone or the
+    /// database unsealed, under `sealing`: a backup that reads the same
+    /// number at its base and at its end saw no seal or unseal between.
+    #[cfg(feature = "auth")]
+    seal_turns: AtomicU64,
     /// Held by a re-key (written) and a backup (read), so a backup copies
     /// the key files of one generation.
     rekeying: std::sync::RwLock<()>,
@@ -266,6 +274,7 @@ impl Engines {
     /// are refused; then wait for the auth commits under way.
     #[cfg(feature = "auth")]
     fn seal_begin(&self) -> Result<()> {
+        let _ = self.seal_turns.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "split-auth")]
         if let Some(channel) = &self.channel {
             crate::auth::split::seal_begin(channel)?;
@@ -466,6 +475,7 @@ impl Engines {
     /// is still held.
     #[cfg(feature = "auth")]
     fn seal_undo(&self) -> Result<()> {
+        let _ = self.seal_turns.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "split-auth")]
         if let Some(channel) = &self.channel {
             crate::auth::split::unseal(channel)?;
@@ -580,6 +590,11 @@ fn place<T>(slots: &[std::sync::OnceLock<T>; MAX_EXTRA], engine: T) -> Result<()
 impl Registry for Engines {
     fn after_checkpoint(&self) {
         self.report_compaction_failures();
+    }
+
+    #[cfg(feature = "auth")]
+    fn seal_turn(&self) -> u64 {
+        self.seal_turns.load(Ordering::Acquire)
     }
 
     fn get(&self, id: EngineId, collection: u32) -> Option<&dyn Engine> {
@@ -1171,6 +1186,8 @@ impl Database {
             sealed: AtomicBool::new(sealed),
             #[cfg(feature = "auth")]
             sealing: Mutex::new(()),
+            #[cfg(feature = "auth")]
+            seal_turns: AtomicU64::new(0),
             rekeying: std::sync::RwLock::new(()),
             #[cfg(feature = "split-auth")]
             channel,
@@ -1296,6 +1313,25 @@ impl Database {
     /// content as stored. The root key is copied only for a database whose
     /// key lives in its own directory ([`BackupInfo::holds_key`](crate::BackupInfo::holds_key)).
     ///
+    /// A store takes one copy at a time: a first backup that starts while
+    /// another first backup (into another directory) is copying a store
+    /// copies that store in its last step instead, with writes waiting for
+    /// the copy. Run first backups one after another to keep that wait
+    /// short.
+    ///
+    /// A backup of a sealed database restores to a database that opens
+    /// sealed; unseal it as the original. A first backup fails when the
+    /// database is sealed or unsealed while it runs, and a later backup
+    /// into a directory whose first backup was taken sealed fails once auth
+    /// changes were committed since: back up into a new directory then.
+    ///
+    /// While a first backup copies, the database keeps every log record
+    /// from where the backup started, and commits go on, so the log grows.
+    /// Back up to another disk than the database's, or check first that the
+    /// backup's disk has room for the whole database: a commit that meets
+    /// a full disk stops writes. A first backup that fails removes what it
+    /// wrote.
+    ///
     /// ```no_run
     /// # fn main() -> nex_db::Result<()> {
     /// let db = nex_db::open("data/site")?;
@@ -1311,7 +1347,10 @@ impl Database {
     ///
     /// - [`Error::Invalid`] when `to` holds something that is not a backup, a
     ///   backup of another database, or one the log has moved past (a
-    ///   checkpoint dropped commits it lacks): back up into a new directory.
+    ///   checkpoint dropped commits it lacks), or a first backup taken
+    ///   sealed with auth changes since: back up into a new directory. Also
+    ///   when the database was sealed or unsealed while a first backup ran:
+    ///   take it again.
     /// - [`Error::Locked`] when another backup into `to` is running, from
     ///   this process or another: wait for it to finish.
     /// - [`Error::Storage`] when a file cannot be read or written.
@@ -1970,6 +2009,7 @@ impl Database {
         if !engines.sealed.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _ = engines.seal_turns.fetch_add(1, Ordering::AcqRel);
         engines.unseal()?;
         self.inner
             .observers

@@ -6,10 +6,29 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.53] - 2026-12-23
+
+Two restore defects are fixed: a restore to a point before an account was erased gave the account its access back, and a backup of a sealed database did not open after a restore. Upgrade, and take a new backup if you depend on either. An account can also take its roles and standing in the commit that creates it, so a sign-up commits as one unit.
+
+### Upgrading
+
+- Upgrade from any earlier version. Restores made with this version apply erasures correctly, also from backups earlier versions wrote. A database already restored and opened with an earlier version keeps what that restore gave back: erase again any account that was erased after its restore point. A backup an earlier version took of a sealed database stays unusable once a checkpoint ran after the seal: take a new one with this version.
+- Nothing changes on disk. A backup of a sealed database holds one more file, `auth/sealed`, as an ordinary item, which earlier versions restore the same way. An account created with roles or a standing is stored as an account created with them always was, so 0.9.52 opens a database this version wrote. Replicas and their primary can be upgraded in either order.
+
+### Fixed
+
+- **A restore to a point before an account was erased gave the account its access back** (every version since 0.5.0). The restored key file no longer held the account's data key, and the replay of the erasure skipped an account whose record it could not open. The account's sessions and API keys were valid again and its identifiers stayed taken. Since 0.9.52 this also happened in a restore to the base of a single first backup when the erasure was committed while it copied. The replay now erases such an account too: its sessions, API keys, single-use tokens, recovery codes, passkeys, and devices give no access, and its identifiers are free (`dev/PLAN.md` D-224). Identifiers removed after the restore point are now removed again as well.
+- **A backup of a sealed database did not open after a restore** once a checkpoint ran after the seal (every version since 0.9.13). `backup` and `restore` returned `Ok`, but the open refused with `Corrupt`. A backup taken sealed now holds the sealed mark, so the restored database opens sealed and is unsealed as the original (`dev/PLAN.md` D-225). A first backup during which the database is sealed or unsealed fails and asks to be taken again, and a later backup into a directory whose first backup was taken sealed fails once auth changes were committed since.
+- A first or later backup checks that its log ends at the commit it claims before writing its manifest, so a missing tail is an error (`dev/PLAN.md` D-226).
+- A first backup that fails removes what it wrote, so a full disk is freed and the directory takes a backup again. Before, the next backup into it was refused as not empty.
+- A later backup keeps the log from its last copied commit while it runs, so a checkpoint meanwhile no longer makes it fail.
+
 ### Changed
 
+- `AuthTx::assign_roles` and `AuthTx::set_standing` accept an account created earlier in the same transaction, which they refused before (`dev/PLAN.md` D-223). The account is created with the roles and standing, so a sign-up (account, roles, standing, and any content written with it) commits as one unit: all of it or none of it. A standing that takes access away also drops the sessions issued for the account earlier in the transaction. Nothing changes on disk.
 - lsm-db 1.15. Its background compaction can be paced; nex-db leaves it unpaced, since pacing it at 16 to 64 MiB/s did not change how long commits waited after bulk writes on GitHub's Linux runner (`dev/PLAN.md` D-222).
-- A first backup writes its store dumps at 128 MiB/s at most while writes go on, with one sync at the end of each, as before (`dev/PLAN.md` D-221). Unpaced, a large dump fills the operating system's cache and commits' log syncs wait behind it. On GitHub's Linux runner at 100,000 pages of 4 KiB, commits during the backup had p99 1.1 to 1.3 ms against 3.2 to 60 ms unpaced, and two to six times as many went through; the dumps took about 7 s against 3 s. A dump made with writes held is not paced.
+- A first backup writes its store dumps at 128 MiB/s at most while writes go on, with one sync at the end of each, as before (`dev/PLAN.md` D-221). Unpaced, a large dump fills the operating system's cache and commits' log syncs wait behind it. On GitHub's Linux runner at 100,000 pages of 4 KiB, commits during the backup had p99 1.1 to 1.3 ms against 3.2 to 60 ms unpaced, and two to six times as many went through; the dumps took about 7 s against 3 s. A dump made with writes held is not paced, and pacing stops once the values the backup keeps pass half of its 64 MiB cap (D-226).
+- The backup docs say that a first backup started while another first backup copies a store copies that store with writes waiting, and that the log grows while a first backup copies: back up to another disk, or check for room first.
 
 ## [0.9.52] - 2026-12-21
 
@@ -1308,7 +1327,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.52...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.53...HEAD
+[0.9.53]: https://github.com/jamesgober/nex-db/compare/v0.9.52...v0.9.53
 [0.9.52]: https://github.com/jamesgober/nex-db/compare/v0.9.51...v0.9.52
 [0.9.51]: https://github.com/jamesgober/nex-db/compare/v0.9.50...v0.9.51
 [0.9.50]: https://github.com/jamesgober/nex-db/compare/v0.9.49...v0.9.50

@@ -778,6 +778,12 @@ pub(crate) trait Registry {
         Ok(())
     }
 
+    /// A number raised by every seal and unseal: a backup compares it at
+    /// its base and its end.
+    fn seal_turn(&self) -> u64 {
+        0
+    }
+
     /// True when the core may copy the root key file into a backup; false
     /// when an engine in another process does that, so this process never
     /// reads the key.

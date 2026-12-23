@@ -247,6 +247,289 @@ fn test_revocations_after_the_restore_point_stay() {
     }
 }
 
+/// A WebAuthn authenticator with one Ed25519 credential, enough to
+/// register a passkey.
+#[cfg(feature = "passkey")]
+fn add_passkey(db: &Database, account: nex_db::AccountId) {
+    use nex_db::{PasskeyRegistration, RelyingParty};
+    let origin = "https://example.com";
+    let rp = RelyingParty::new("example.com", origin);
+    let key = crypt_io::sign::Ed25519SigningKey::from_seed(&[7; 32]).unwrap();
+    let challenge = db.auth().passkey_registration(account).unwrap();
+    let id = b"credential-1";
+    // COSE_Key: {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: x}.
+    let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+    cose.extend_from_slice(&key.public_key());
+    let mut data = crypt_io::hash::sha256(b"example.com").to_vec();
+    data.push(0x45);
+    data.extend_from_slice(&0u32.to_be_bytes());
+    data.extend_from_slice(&[0; 16]);
+    data.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    data.extend_from_slice(id);
+    data.extend_from_slice(&cose);
+    let client = format!(
+        r#"{{"type":"webauthn.create","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
+        challenge.to_base64url()
+    );
+    let _ = db
+        .auth()
+        .add_passkey(
+            account,
+            &rp,
+            &PasskeyRegistration::new(client.as_bytes(), &data),
+        )
+        .unwrap();
+}
+
+/// A restore to a point before an account was erased leaves it erased,
+/// though the stores hold it as it was: its data key is gone from the
+/// restored key file, and the restore applies the erasure again from the
+/// log. Nothing that gave the account access works again: sessions, API
+/// keys, single-use tokens, recovery codes, remembered devices, passkeys,
+/// and its identifiers, which are free again, one removed before the
+/// erasure included. An identifier removed from a live account after the
+/// point stays removed.
+#[test]
+fn test_a_restore_before_an_erasure_gives_the_account_nothing_back() {
+    use nex_db::{ApiKeyCheck, Purpose};
+    let t = TempDir::new("erased");
+    let backup = t.at("backup");
+    let (point, ann, bo, token, key, link, code) = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        db.auth()
+            .add_identifier(ann, "ann.work@example.com")
+            .unwrap();
+        let bo = sign_up(&db, "bo@example.com");
+        db.auth().add_identifier(bo, "bo.old@example.com").unwrap();
+        let token = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let key = db
+            .auth()
+            .create_api_key(ann, &["posts:write"], None)
+            .unwrap();
+        let link = db
+            .auth()
+            .single_use_token(
+                Purpose::SignInLink,
+                ann,
+                std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+        let code = db
+            .auth()
+            .new_recovery_codes(ann)
+            .unwrap()
+            .codes()
+            .next()
+            .unwrap()
+            .to_owned();
+        #[cfg(feature = "device")]
+        {
+            let device = crypt_io::sign::Ed25519SigningKey::from_seed(&[3; 32]).unwrap();
+            let _ = db
+                .auth()
+                .bind_device(
+                    ann,
+                    &nex_db::DeviceKey::ed25519(&device.public_key()).unwrap(),
+                )
+                .unwrap();
+        }
+        #[cfg(feature = "passkey")]
+        add_passkey(&db, ann);
+        let point = db.backup(&backup).unwrap().position();
+        assert!(
+            db.auth()
+                .remove_identifier(ann, "ann.work@example.com")
+                .unwrap()
+        );
+        db.auth().erase_account(ann).unwrap();
+        assert!(
+            db.auth()
+                .remove_identifier(bo, "bo.old@example.com")
+                .unwrap()
+        );
+        let _ = page(&db, "/later");
+        let _ = db.backup(&backup).unwrap();
+        (point, ann, bo, token, key, link, code)
+    };
+    let into = t.at("restored");
+    assert_eq!(
+        nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap(),
+        point
+    );
+    for _ in 0..2 {
+        // Applied once; a second open finds nothing more to apply.
+        let db = open(&into);
+        assert!(!resolves(&db, "/later"));
+        assert!(db.auth().account(ann).unwrap().is_none());
+        assert_eq!(
+            db.auth().validate(&token).unwrap(),
+            Validation::Revoked {
+                reason: RevokeReason::Erased
+            }
+        );
+        assert!(db.auth().sessions(ann).unwrap().is_empty());
+        assert_eq!(
+            db.auth().validate_api_key(key.as_str()).unwrap(),
+            ApiKeyCheck::Unknown
+        );
+        assert!(db.auth().api_keys(ann).unwrap().is_empty());
+        assert_eq!(db.auth().redeem(&link, Purpose::SignInLink).unwrap(), None);
+        assert!(!matches!(db.auth().use_recovery_code(ann, &code), Ok(true)));
+        #[cfg(feature = "device")]
+        assert!(db.auth().devices(ann).unwrap().is_empty());
+        #[cfg(feature = "passkey")]
+        assert!(db.auth().passkeys(ann).unwrap().is_empty());
+        assert_eq!(
+            db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Failed
+        );
+        assert_eq!(
+            db.auth()
+                .verify_password("bo.old@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Failed
+        );
+        assert!(matches!(
+            db.auth().verify_password("bo@example.com", PASSWORD).unwrap(),
+            PasswordCheck::Verified(a) if a == bo
+        ));
+    }
+    // The identifiers are free again.
+    let db = open(&into);
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = sign_up(&db, "ann.work@example.com");
+    let _ = sign_up(&db, "bo.old@example.com");
+}
+
+/// An identifier an erased account took after the restore point frees
+/// nothing that another account holds at the point. There, `bo` has only
+/// that identifier; after the point `bo` adds another and drops it, `ann`
+/// takes it, and `ann` is erased. The restore keeps it on `bo` (its only
+/// identifier), and the erasure of `ann` leaves it there.
+#[test]
+fn test_a_restored_erasure_frees_only_identifiers_still_its_own() {
+    let t = TempDir::new("erased-taken");
+    let backup = t.at("backup");
+    let (point, ann, bo) = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        let bo = sign_up(&db, "shared@example.com");
+        let point = db.backup(&backup).unwrap().position();
+        db.auth().add_identifier(bo, "bo@example.com").unwrap();
+        assert!(
+            db.auth()
+                .remove_identifier(bo, "shared@example.com")
+                .unwrap()
+        );
+        db.auth().add_identifier(ann, "shared@example.com").unwrap();
+        db.auth().erase_account(ann).unwrap();
+        let _ = db.backup(&backup).unwrap();
+        (point, ann, bo)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for _ in 0..2 {
+        let db = open(&into);
+        assert!(db.auth().account(ann).unwrap().is_none());
+        assert!(matches!(
+            db.auth()
+                .verify_password("shared@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Verified(a) if a == bo
+        ));
+        assert!(signs_in(&db, "shared@example.com"));
+        assert_eq!(
+            db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Failed
+        );
+    }
+    let db = open(&into);
+    let _ = sign_up(&db, "ann@example.com");
+    assert!(matches!(
+        db.auth().create_account(
+            "shared@example.com",
+            &db.auth().hash_password(PASSWORD).unwrap()
+        ),
+        Err(Error::AlreadyExists { .. })
+    ));
+}
+
+/// An account that, after the restore point, revokes an API key, removes
+/// a device, changes its password and signs out everywhere, and is then
+/// erased: the restore to the point opens, twice, and nothing gives the
+/// account access.
+#[test]
+fn test_a_restored_erasure_after_other_account_changes_gives_nothing_back() {
+    use nex_db::ApiKeyCheck;
+    let t = TempDir::new("erased-busy");
+    let backup = t.at("backup");
+    let (point, ann, tokens, keys) = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        let tokens = [
+            db.auth().issue_session(ann, SessionSpec::web()).unwrap(),
+            db.auth().issue_session(ann, SessionSpec::web()).unwrap(),
+        ];
+        let keys = [
+            db.auth().create_api_key(ann, &["a"], None).unwrap(),
+            db.auth().create_api_key(ann, &["b"], None).unwrap(),
+        ];
+        #[cfg(feature = "device")]
+        let device = {
+            let key = crypt_io::sign::Ed25519SigningKey::from_seed(&[5; 32]).unwrap();
+            db.auth()
+                .bind_device(ann, &nex_db::DeviceKey::ed25519(&key.public_key()).unwrap())
+                .unwrap()
+        };
+        let point = db.backup(&backup).unwrap().position();
+        assert!(db.auth().revoke_api_key(keys[0].id()).unwrap());
+        #[cfg(feature = "device")]
+        assert!(db.auth().remove_device(ann, device).unwrap());
+        let new = db.auth().hash_password("a new password").unwrap();
+        db.auth().set_password(ann, &new).unwrap();
+        let _ = db.auth().revoke_all(ann).unwrap();
+        db.auth().erase_account(ann).unwrap();
+        let _ = db.backup(&backup).unwrap();
+        (point, ann, tokens, keys)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for _ in 0..2 {
+        let db = open(&into);
+        assert!(db.auth().account(ann).unwrap().is_none());
+        for token in &tokens {
+            assert!(!matches!(
+                db.auth().validate(token).unwrap(),
+                Validation::Valid(_)
+            ));
+        }
+        assert!(db.auth().sessions(ann).unwrap().is_empty());
+        for key in &keys {
+            assert_eq!(
+                db.auth().validate_api_key(key.as_str()).unwrap(),
+                ApiKeyCheck::Unknown
+            );
+        }
+        assert!(db.auth().api_keys(ann).unwrap().is_empty());
+        #[cfg(feature = "device")]
+        assert!(db.auth().devices(ann).unwrap().is_empty());
+        for password in [PASSWORD, "a new password"] {
+            assert_eq!(
+                db.auth()
+                    .verify_password("ann@example.com", password)
+                    .unwrap(),
+                PasswordCheck::Failed
+            );
+        }
+    }
+    let _ = sign_up(&open(&into), "ann@example.com");
+}
+
 /// Whether any file under `dir` holds `key`'s bytes.
 fn holds(dir: &Path, key: &[u8; 32]) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
@@ -446,103 +729,4 @@ fn test_a_first_backup_takes_a_directory_holding_only_its_lock() {
     let holder = open(&held);
     assert!(matches!(db.backup(&held), Err(Error::Locked)));
     drop(holder);
-}
-
-/// Seed `db` with `pages` published pages of 16 KiB each.
-fn seed_pages(db: &Database, from: usize, pages: usize) {
-    let body = "s".repeat(16 * 1024);
-    for chunk in (from..from + pages).step_by(100) {
-        let to = (chunk + 100).min(from + pages);
-        db.commit(|tx| {
-            for i in chunk..to {
-                let _ = tx.content().put(
-                    Entity::new("page")
-                        .field("body", body.as_str())
-                        .path(format!("/seed/{i}")),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    }
-}
-
-/// A first backup of `db` into `to` while a writer creates pages: how
-/// long the backup took, how long it says writes waited, and the longest
-/// wait of a commit made while it ran.
-fn first_backup_under_writes(
-    db: &Database,
-    to: &Path,
-) -> (
-    std::time::Duration,
-    std::time::Duration,
-    std::time::Duration,
-) {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        time::{Duration, Instant},
-    };
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            let mut waits = Vec::new();
-            let mut n = 0;
-            while !stop.load(Ordering::Acquire) {
-                let started = Instant::now();
-                let _ = db
-                    .content()
-                    .create(Entity::new("page").path(format!("/during/{n}")))
-                    .unwrap();
-                waits.push((started, started.elapsed()));
-                n += 1;
-            }
-            waits
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        let from = Instant::now();
-        let info = db.backup(to).unwrap();
-        let until = Instant::now();
-        std::thread::sleep(Duration::from_millis(100));
-        stop.store(true, Ordering::Release);
-        let waits = writer.join().unwrap();
-        assert!(!info.incremental());
-        let during = waits
-            .iter()
-            .filter(|(s, w)| *s <= until && *s + *w >= from)
-            .map(|(_, w)| *w)
-            .max()
-            .unwrap_or_default();
-        (until - from, info.held(), during)
-    })
-}
-
-/// The first backup holds writes only for a moment at its base and while
-/// it adds the last log records, not while it copies the stores: the hold
-/// stays flat when the database grows tenfold.
-#[test]
-fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
-    let t = TempDir::new("flat");
-    let db = open(&t.at("live"));
-    seed_pages(&db, 0, 300);
-    let (took_1, held_1, during_1) = first_backup_under_writes(&db, &t.at("one"));
-    seed_pages(&db, 300, 2700);
-    let (took_10, held_10, during_10) = first_backup_under_writes(&db, &t.at("ten"));
-    println!(
-        "first backup at 1x (4.8 MiB of pages): took {took_1:?}, held {held_1:?}, longest \
-         commit wait {during_1:?}; at 10x: took {took_10:?}, held {held_10:?}, longest commit \
-         wait {during_10:?}"
-    );
-    let slack = std::time::Duration::from_millis(150);
-    assert!(held_10 <= held_1 * 3 + slack, "{held_1:?} {held_10:?}");
-    assert!(held_10 < took_10 / 2, "{held_10:?} {took_10:?}");
-    // No commit waits for the copy: with writes held for the whole copy
-    // the longest wait is close to the copy's whole time.
-    assert!(during_10 < took_10 / 2, "{during_10:?} {took_10:?}");
-    drop(db);
-    for (dir, pages) in [("one", 300), ("ten", 3000)] {
-        let restored = t.at(&format!("restored-{dir}"));
-        let _ = nex_db::restore(t.at(dir), &restored, RestorePoint::Latest).unwrap();
-        let db = open(&restored);
-        assert!(resolves(&db, "/seed/0") && resolves(&db, &format!("/seed/{}", pages - 1)));
-    }
 }

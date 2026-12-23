@@ -4,7 +4,8 @@
 //!
 //! Each iteration the child opens the database, hashes one password, then
 //! runs four writers on four threads. Each writer repeats one commit (an
-//! account, a profile page, and a session) on its own numbers and prints
+//! account with a role and a standing, a profile page, and a session) on
+//! its own numbers and prints
 //! `ACK <writer> <i> <token>` after `commit` returns. Every fourth commit is
 //! followed by a revocation commit and `REVOKED <writer> <i>`. Several
 //! writers keep commits numbered but not yet applied while a checkpoint
@@ -17,9 +18,10 @@
 //! - the database opens;
 //! - every acknowledged commit is there, whole: the session validates (or is
 //!   revoked, when the revocation was acknowledged), the profile resolves and
-//!   names the session's account;
+//!   names the session's account, and the account has its role and standing;
 //! - the commit in flight is either whole or absent: its profile exists
-//!   exactly when its identifier is taken;
+//!   exactly when its identifier is taken, and then its account has its role
+//!   and standing;
 //! - nothing past it exists.
 //!
 //! The iteration count comes from `NEX_KILL_ITERATIONS` (default 25), the
@@ -45,7 +47,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nex_db::{Database, Entity, Error, HashedPassword, SessionSpec, Validation, Value};
+use nex_db::{
+    AccountId, Database, Entity, Error, HashedPassword, Role, RoleId, SessionSpec, Standing,
+    Validation, Value,
+};
 
 const SITE: &str = "kill.example";
 
@@ -64,12 +69,43 @@ fn say(line: &str) {
     out.flush().unwrap();
 }
 
+/// The role every account gets in the commit that creates it.
+const ROLE: &str = "member";
+
+fn role(db: &Database) -> RoleId {
+    db.auth().role_named(ROLE).unwrap()
+}
+
+/// The account has what its creating commit gave it.
+fn check_account(db: &Database, account: AccountId, at: &str) {
+    let found = db
+        .auth()
+        .account(account)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{at}: account {account:?} missing"));
+    assert_eq!(found.roles(), [role(db)], "{at}: roles of {account:?}");
+    assert_eq!(
+        found.standing(),
+        Standing::PendingVerification,
+        "{at}: standing of {account:?}"
+    );
+}
+
 /// One writer of the child: commit until killed.
-fn write_until_killed(db: &Database, password: &HashedPassword, writer: usize, start: u64) {
+fn write_until_killed(
+    db: &Database,
+    password: &HashedPassword,
+    member: RoleId,
+    writer: usize,
+    start: u64,
+) {
     for i in start..start + 10_000 {
         let token = loop {
             let result = db.commit(|tx| {
                 let account = tx.auth().create_account(&identifier(writer, i), password)?;
+                tx.auth().assign_roles(account, &[member])?;
+                tx.auth()
+                    .set_standing(account, Standing::PendingVerification, None)?;
                 let rid = tx.content().create(
                     Entity::new("profile")
                         .field("account", account)
@@ -112,13 +148,14 @@ fn kill_child() {
     }
     let db = builder.open().unwrap();
     let password = db.auth().hash_password("kill test password").unwrap();
+    let member = role(&db);
     say("READY");
     thread::scope(|scope| {
         for (writer, &start) in starts.iter().enumerate().skip(1) {
             let (db, password) = (&db, &password);
-            let _ = scope.spawn(move || write_until_killed(db, password, writer, start));
+            let _ = scope.spawn(move || write_until_killed(db, password, member, writer, start));
         }
-        write_until_killed(&db, &password, 0, starts[0]);
+        write_until_killed(&db, &password, member, 0, starts[0]);
     });
 }
 
@@ -188,13 +225,15 @@ fn check_commit(db: &Database, writer: usize, i: u64, known: &Known, at: &str) {
             panic!("{at}: writer {writer} commit {i}: acknowledged profile missing")
         });
     let entry = db.content().get(route.entity()).unwrap().unwrap();
+    let account = entry.field("account").and_then(Value::as_account).unwrap();
     if let Some(session) = session {
         assert_eq!(
-            entry.field("account").and_then(Value::as_account),
-            Some(session.account()),
+            account,
+            session.account(),
             "{at}: writer {writer} commit {i}: profile and session disagree"
         );
     }
+    check_account(db, account, &format!("{at}: writer {writer} commit {i}"));
 }
 
 fn run_child(dir: &Path, starts: &[u64], rng: &mut Rng) -> Vec<String> {
@@ -293,6 +332,10 @@ fn kill_test() {
 
     let password = {
         let db = Database::open(&dir).unwrap();
+        let _ = db
+            .auth()
+            .define_role(Role::new(ROLE).permission("profile.edit"))
+            .unwrap();
         db.auth().hash_password("kill test password").unwrap()
     };
     let mut rng = Rng(seed);
@@ -369,6 +412,18 @@ fn kill_test() {
                 "iteration {iteration} (seed {seed}): writer {writer} commit {n} is in part"
             );
             if in_flight_profile {
+                let route = db
+                    .content()
+                    .resolve(SITE, &profile_path(writer, n))
+                    .unwrap()
+                    .unwrap();
+                let entry = db.content().get(route.entity()).unwrap().unwrap();
+                let account = entry.field("account").and_then(Value::as_account).unwrap();
+                check_account(
+                    &db,
+                    account,
+                    &format!("iteration {iteration} (seed {seed}): writer {writer} commit {n}"),
+                );
                 let _ = known.insert(
                     (writer, n),
                     Known {

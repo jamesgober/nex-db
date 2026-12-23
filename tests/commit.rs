@@ -951,6 +951,166 @@ fn test_account_roles_and_allowed_follow_the_policy() {
 }
 
 #[test]
+fn test_an_account_takes_roles_and_standing_in_the_commit_that_creates_it() {
+    use nex_db::{Role, RoleId};
+    let dir = TempDir::new("create-with-roles");
+    let db = Database::open(&dir.0).unwrap();
+    let password = db.auth().hash_password(PASSWORD).unwrap();
+    let member = db
+        .auth()
+        .define_role(Role::new("member").permission("post.read"))
+        .unwrap();
+    let editor = db
+        .auth()
+        .define_role(Role::new("editor").permission("post.publish"))
+        .unwrap();
+    fn taken(db: &Database, password: &nex_db::HashedPassword, identifier: &str) -> bool {
+        let probe: nex_db::Result<()> = db.commit(|tx| {
+            let _ = tx.auth().create_account(identifier, password)?;
+            Err(Error::Invalid {
+                field: "probe",
+                reason: "abort",
+            })
+        });
+        match probe {
+            Err(Error::AlreadyExists { .. }) => true,
+            Err(Error::Invalid { field: "probe", .. }) => false,
+            other => panic!("probe for {identifier}: {other:?}"),
+        }
+    }
+    let profile = |account, path: &str| {
+        Entity::new("profile")
+            .field("account", account)
+            .site("example.com")
+            .path(path)
+    };
+
+    // An account, its roles, its standing, and a profile: one commit. The
+    // last assignment wins, as it does across commits.
+    let (ann, token) = db
+        .commit(|tx| {
+            let ann = tx.auth().create_account("ann@example.com", &password)?;
+            tx.auth().assign_roles(ann, &[editor])?;
+            tx.auth().assign_roles(ann, &[member, member])?;
+            tx.auth()
+                .set_standing(ann, Standing::PendingVerification, None)?;
+            let _ = tx.content().put(profile(ann, "/u/ann"))?;
+            let token = tx.auth().issue_session(ann, SessionSpec::web())?;
+            Ok((ann, token))
+        })
+        .unwrap();
+    let check_ann = |db: &Database| {
+        let account = db.auth().account(ann).unwrap().unwrap();
+        assert_eq!(account.roles(), [member]);
+        assert_eq!(account.standing(), Standing::PendingVerification);
+        assert!(db.auth().allowed(ann, "post.read").unwrap());
+        assert!(!db.auth().allowed(ann, "post.publish").unwrap());
+        assert!(matches!(
+            db.auth().validate(token.as_str()).unwrap(),
+            Validation::Valid(s) if s.account() == ann
+        ));
+        assert!(
+            db.content()
+                .resolve("example.com", "/u/ann")
+                .unwrap()
+                .is_some()
+        );
+    };
+    check_ann(&db);
+    // A role nobody defined refuses the commit: no account, no profile.
+    let refused = db.commit(|tx| {
+        let bo = tx.auth().create_account("bo@example.com", &password)?;
+        let _ = tx.content().put(profile(bo, "/u/bo"))?;
+        tx.auth().assign_roles(bo, &[RoleId::from_u32(99)])
+    });
+    assert!(matches!(refused, Err(Error::Invalid { field: "role", .. })));
+    assert!(!taken(&db, &password, "bo@example.com"));
+    assert!(
+        db.content()
+            .resolve("example.com", "/u/bo")
+            .unwrap()
+            .is_none()
+    );
+    // So does a standing that does not let the account sign in, once a
+    // session is asked for it.
+    let refused = db.commit(|tx| {
+        let cy = tx.auth().create_account("cy@example.com", &password)?;
+        tx.auth()
+            .set_standing(cy, Standing::Banned { reason: 7 }, None)?;
+        tx.auth().issue_session(cy, SessionSpec::web())
+    });
+    assert!(matches!(
+        refused,
+        Err(Error::Invalid {
+            reason: "may not sign in",
+            ..
+        })
+    ));
+    assert!(!taken(&db, &password, "cy@example.com"));
+    // A refused change the closure goes past leaves the staged account as
+    // it was: here, with its first roles.
+    let dee = db
+        .commit(|tx| {
+            let dee = tx.auth().create_account("dee@example.com", &password)?;
+            tx.auth().assign_roles(dee, &[editor])?;
+            let too_many: Vec<RoleId> = (0..17).map(RoleId::from_u32).collect();
+            assert!(tx.auth().assign_roles(dee, &too_many).is_err());
+            Ok(dee)
+        })
+        .unwrap();
+    assert_eq!(db.auth().roles(dee).unwrap(), [editor]);
+    assert_eq!(db.auth().standing(dee).unwrap(), Some(Standing::Active));
+    // A standing that takes access away drops the sessions issued for the
+    // account earlier in its creating commit.
+    let (eve, early) = db
+        .commit(|tx| {
+            let eve = tx.auth().create_account("eve@example.com", &password)?;
+            let early = tx.auth().issue_session(eve, SessionSpec::web())?;
+            tx.auth().set_standing(
+                eve,
+                Standing::Suspended {
+                    until: None,
+                    reason: 3,
+                },
+                None,
+            )?;
+            Ok((eve, early))
+        })
+        .unwrap();
+    assert!(!matches!(
+        db.auth().validate(early.as_str()).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(matches!(
+        db.auth().standing(eve).unwrap(),
+        Some(Standing::Suspended {
+            until: None,
+            reason: 3
+        })
+    ));
+    assert!(db.auth().sessions(eve).unwrap().is_empty());
+    drop(db);
+
+    // All of it is in the log and the stores: the same after a reopen.
+    let db = Database::open(&dir.0).unwrap();
+    check_ann(&db);
+    assert_eq!(db.auth().roles(dee).unwrap(), [editor]);
+    assert!(matches!(
+        db.auth().standing(eve).unwrap(),
+        Some(Standing::Suspended {
+            until: None,
+            reason: 3
+        })
+    ));
+    assert!(!matches!(
+        db.auth().validate(early.as_str()).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(!taken(&db, &password, "bo@example.com"));
+    assert!(!taken(&db, &password, "cy@example.com"));
+}
+
+#[test]
 fn test_identifiers_can_be_added_and_removed_but_not_the_last() {
     let dir = TempDir::new("identifiers");
     let db = Database::open(&dir.0).unwrap();

@@ -770,7 +770,9 @@ A store dump is a wal-db log whose records are `key bytes32`, `value
 bytes32`. The base holds `core/catalog.ckpt`, `auth/key.check`, `auth/keys`
 (only for a database whose key lives in its directory), and per realm
 `sessions.ckpt`, `audit.chain`, and `account-keys`, and from 0.9.15
-`auth/keyring` when there is one. A later backup into the same directory
+`auth/keyring` when there is one. From 0.9.53 a backup taken while the
+database is sealed also holds `auth/sealed`, so the restored database opens
+sealed. A later backup into the same directory
 is refused once the database has been re-keyed (its `auth/key.check`
 differs).
 

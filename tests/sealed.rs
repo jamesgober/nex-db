@@ -11,7 +11,7 @@ use std::{
 
 use nex_db::{
     Database, Entity, Error, Keys, Observer, RealmPolicy, RestorePoint, SecurityEvent, SessionSpec,
-    SignIn, Validation,
+    SignIn, Standing, Validation,
 };
 
 struct TempDir(PathBuf);
@@ -112,6 +112,22 @@ fn test_a_sealed_database_refuses_auth_calls_and_serves_content() {
     assert!(sealed(db.auth().erase_account(account)));
     assert!(sealed(db.read(|r| r.auth().validate(&token))));
     assert!(sealed(db.commit(|tx| tx.auth().revoke_all(account))));
+    // A sign-up as one commit (account, roles, standing, profile) is
+    // refused whole: nothing of it lands.
+    assert!(sealed(db.commit(|tx| {
+        let cy = tx.auth().create_account("cy@example.com", &hashed)?;
+        tx.auth().assign_roles(cy, &[])?;
+        tx.auth()
+            .set_standing(cy, Standing::PendingVerification, None)?;
+        tx.content()
+            .create(Entity::new("profile").field("account", cy).path("/u/cy"))
+    })));
+    assert!(
+        db.content()
+            .resolve(nex_db::DEFAULT_SITE, "/u/cy")
+            .unwrap()
+            .is_none()
+    );
     assert!(sealed(db.define_realm("staff", RealmPolicy::new())));
     // Content goes on, in its own commits and in shared ones.
     let page = db.content().create(Entity::new("page").path("/a")).unwrap();
@@ -127,12 +143,107 @@ fn test_a_sealed_database_refuses_auth_calls_and_serves_content() {
     assert!(valid(&db, &token));
     let _ = sign_in(&db, "ann@example.com");
     db.define_realm("staff", RealmPolicy::new()).unwrap();
+    // The refused sign-up left its identifier free.
+    let _ = db.auth().create_account("cy@example.com", &hashed).unwrap();
     // A second unseal changes nothing.
     db.unseal().unwrap();
     assert_eq!(
         *events.0.lock().unwrap(),
         [SecurityEvent::Sealed, SecurityEvent::Unsealed]
     );
+}
+
+/// A backup taken while sealed, once checkpoints have cut the log past the
+/// session checkpoint the seal wrote, restores and opens sealed, and an
+/// unseal brings its sessions back. A later backup into the directory
+/// works while no auth change follows the base, and is refused, before it
+/// copies anything, once one does: the restored database opens sealed and
+/// could not apply it. The directory still restores as it was.
+#[test]
+fn test_a_backup_taken_sealed_restores_and_opens_sealed() {
+    let dir = TempDir::new("backup");
+    let live = dir.at("live");
+    let backup = dir.at("backup");
+    let db = Database::builder(&live)
+        .checkpoint_every(16 * 1024)
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let token = sign_in(&db, "ann@example.com");
+    db.seal().unwrap();
+    // Ordinary checkpoints cut the log past the seal's session checkpoint.
+    let body = "x".repeat(1000);
+    for i in 0..200 {
+        let _ = db
+            .content()
+            .put(
+                Entity::new("page")
+                    .field("body", body.as_str())
+                    .path(format!("/p{i}")),
+            )
+            .unwrap();
+    }
+    let first = db.backup(&backup).unwrap();
+    let _ = db
+        .content()
+        .put(Entity::new("page").path("/later"))
+        .unwrap();
+    let later = db.backup(&backup).unwrap();
+    assert!(later.incremental());
+    // Unsealed, an auth change: the next backup into the directory is
+    // refused, and leaves it as it was.
+    db.unseal().unwrap();
+    let _ = db.auth().sign_up("bo@example.com", PASSWORD).unwrap();
+    assert!(matches!(
+        db.backup(&backup),
+        Err(Error::Invalid {
+            field: "backup directory",
+            ..
+        })
+    ));
+    // A backup into a new directory is not sealed.
+    let fresh = db.backup(dir.at("fresh")).unwrap();
+    drop(db);
+
+    for (name, point) in [
+        ("base", RestorePoint::Position(first.base())),
+        ("latest", RestorePoint::Latest),
+    ] {
+        let into = dir.at(&format!("restored-{name}"));
+        let at = nex_db::restore(&backup, &into, point).unwrap();
+        assert!(at <= later.position());
+        let db = Database::open(&into).unwrap();
+        assert!(db.is_sealed(), "{name}");
+        assert!(sealed(db.auth().validate(&token)));
+        assert!(
+            db.content()
+                .resolve(nex_db::DEFAULT_SITE, "/p199")
+                .unwrap()
+                .is_some(),
+            "{name}"
+        );
+        db.unseal().unwrap();
+        assert!(valid(&db, &token), "{name}");
+        drop(db);
+        // Unsealed for good.
+        let db = Database::open(&into).unwrap();
+        assert!(!db.is_sealed());
+        assert!(valid(&db, &token));
+    }
+    let into = dir.at("restored-fresh");
+    assert_eq!(
+        nex_db::restore(dir.at("fresh"), &into, RestorePoint::Latest).unwrap(),
+        fresh.position()
+    );
+    let db = Database::open(&into).unwrap();
+    assert!(!db.is_sealed());
+    assert!(valid(&db, &token));
+    assert!(matches!(
+        db.auth()
+            .verify_password("bo@example.com", PASSWORD)
+            .unwrap(),
+        nex_db::PasswordCheck::Verified(_)
+    ));
 }
 
 #[test]

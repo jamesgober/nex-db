@@ -592,7 +592,7 @@ impl ListingWindow {
 
 /// The file whose presence in the auth directory means the database is
 /// sealed: it opens with no auth key until an operator unseals it.
-const SEALED_FILE: &str = "sealed";
+pub(crate) const SEALED_FILE: &str = "sealed";
 
 /// True when the database whose auth directory is `auth_dir` is sealed: the
 /// mark is there (read as [`fs::write_atomic`] files are, so a mark a crash
@@ -3840,6 +3840,8 @@ pub(crate) struct AuthStaged<'e> {
     writes: Vec<Vec<u8>>,
     identifiers: HashSet<[u8; 32]>,
     accounts: HashSet<AccountId>,
+    /// The records of the accounts this work created, as it left them.
+    created: HashMap<AccountId, AccountRecord>,
     issued: HashSet<[u8; 32]>,
     /// Epochs this work raised, by account.
     raised: HashMap<AccountId, u32>,
@@ -3878,6 +3880,7 @@ impl<'e> AuthStaged<'e> {
             writes: Vec::new(),
             identifiers: HashSet::new(),
             accounts: HashSet::new(),
+            created: HashMap::new(),
             issued: HashSet::new(),
             raised: HashMap::new(),
             updated: HashMap::new(),
@@ -4917,10 +4920,14 @@ impl AuthTx<'_, '_> {
     /// account, in this commit, ahead of ordinary commits. `by` is the
     /// administrator who set it, or `None` for an automatic change.
     ///
+    /// An account created earlier in this transaction is created with the
+    /// standing (0.9.53): it lands with it or not at all, and sessions
+    /// issued for it earlier in the transaction are dropped when the
+    /// standing takes access away.
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the account does not exist, or was created in
-    /// this same transaction.
+    /// [`Error::Invalid`] when the account does not exist.
     pub fn set_standing(
         &mut self,
         account: AccountId,
@@ -4959,10 +4966,9 @@ impl AuthTx<'_, '_> {
 
     /// Stage again what the auth section of commit `seq`, made after a
     /// restore point, took away: ended sessions, sign-outs everywhere,
-    /// erasures, revoked API keys, removed devices, and from a replaced
-    /// account record its
-    /// password and a standing that blocks. Everything else in it is left
-    /// out.
+    /// erasures, removed identifiers, revoked API keys, removed devices,
+    /// and from a replaced account record its password and a standing that
+    /// blocks. Everything else in it is left out.
     pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.reapply(seq, section),
@@ -5113,11 +5119,30 @@ impl AuthTx<'_, '_> {
     /// Replace the account's roles with `roles` (at most 16; repeats count
     /// once).
     ///
+    /// An account created earlier in this transaction is created with the
+    /// roles (0.9.53), so a sign-up commits as one unit:
+    ///
+    /// ```no_run
+    /// # fn main() -> nex_db::Result<()> {
+    /// use nex_db::Standing;
+    /// let db = nex_db::open("data/site")?;
+    /// # let member = nex_db::RoleId::from_u32(1);
+    /// let password = db.auth().hash_password("correct horse battery staple")?;
+    /// let account = db.commit(|tx| {
+    ///     let account = tx.auth().create_account("ann@example.com", &password)?;
+    ///     tx.auth().assign_roles(account, &[member])?;
+    ///     tx.auth().set_standing(account, Standing::PendingVerification, None)?;
+    ///     Ok(account)
+    /// })?;
+    /// # let _ = account;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when a role is not defined, there are more than
-    /// 16, or the account does not exist or was created in this
-    /// transaction.
+    /// 16, or the account does not exist.
     pub fn assign_roles(&mut self, account: AccountId, roles: &[RoleId]) -> Result<()> {
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.assign_roles(account, roles),
@@ -5507,7 +5532,7 @@ impl LocalTx<'_, '_> {
             .writes
             .push(account_key(engine.collection, account));
         let created_ms = now_ms();
-        let value = AccountRecord {
+        let record = AccountRecord {
             created_ms,
             digest,
             standing: if engine.realm().pending_verification {
@@ -5518,8 +5543,9 @@ impl LocalTx<'_, '_> {
             phc: Zeroizing::new(password.phc()?.to_owned()),
             identifiers: Vec::new(),
             roles: Vec::new(),
-        }
-        .seal(engine, account)?;
+        };
+        let value = record.seal(engine, account)?;
+        let _ = self.staged.created.insert(account, record);
         self.staged.ops.push(StagedOp::CreateAccount {
             account,
             digest,
@@ -5531,10 +5557,14 @@ impl LocalTx<'_, '_> {
 
     fn issue_session(&mut self, account: AccountId, spec: SessionSpec) -> Result<Token> {
         let engine = self.staged.engine;
-        // An account created in this transaction is active or pending. Any
-        // other is read (with this transaction's own changes) for its
-        // standing: one that may not sign in gets no session.
-        if !self.staged.accounts.contains(&account) {
+        // An account created in this transaction is read from its staged
+        // record, any other (with this transaction's own changes) from the
+        // store, for its standing: one that may not sign in gets no session.
+        if let Some(record) = self.staged.created.get(&account) {
+            if record.standing.blocked_until(now_ms()).is_some() {
+                return Err(Error::invalid("account", "may not sign in"));
+            }
+        } else {
             match self.record(account)? {
                 None => return Err(Error::invalid("account", "no such account")),
                 Some(record) if record.standing.blocked_until(now_ms()).is_some() => {
@@ -6138,12 +6168,7 @@ impl LocalTx<'_, '_> {
     ) -> Result<()> {
         // Recorded by the audit chain when it lands; not stored in the record.
         let _ = by;
-        let engine = self.staged.engine;
-        if self.staged.accounts.contains(&account) {
-            return Err(Error::invalid("account", "created in this transaction"));
-        }
-        let _ = engine;
-        self.update_record(account, UPDATE_STANDING, |record| {
+        self.update_any(account, UPDATE_STANDING, |record| {
             record.standing = standing;
             Ok(())
         })?;
@@ -6237,7 +6262,16 @@ impl LocalTx<'_, '_> {
                         at_ms,
                     });
                 }
-                Op::EraseAccount { account, .. } => self.erase_if_present(account)?,
+                Op::EraseAccount {
+                    account,
+                    identifiers,
+                    ..
+                } => self.erase_if_present(account, identifiers)?,
+                Op::SetIdentifier {
+                    digest,
+                    account: None,
+                    ..
+                } => self.unlink_if_present(digest)?,
                 Op::UpdateAccount { account, value, .. } => {
                     let key = account_key(engine.collection, account);
                     let (Some(later), Some(now)) = (
@@ -6283,11 +6317,92 @@ impl LocalTx<'_, '_> {
         Ok(())
     }
 
-    fn erase_if_present(&mut self, account: AccountId) -> Result<()> {
-        match self.record(account)? {
-            Some(_) => self.erase_account(account),
-            None => Ok(()),
+    /// Erase `account` again after a restore, when the restored stores
+    /// still hold it. Its record usually cannot be opened then: the erasure
+    /// destroyed its data key, and the restored key file (copied after the
+    /// erasure) no longer holds it. So whether it is there is decided by its
+    /// row, not its record, and its identifiers come from the logged
+    /// erasure (those the index still points at it). Staging the same operations as [`erase_account`](Self::erase_account)
+    /// removes everything that gave access: the record, identifiers,
+    /// passkeys, remembered devices, second factors, recovery codes, and API
+    /// keys, and the erased epoch ends every session.
+    fn erase_if_present(&mut self, account: AccountId, identifiers: Vec<[u8; 32]>) -> Result<()> {
+        if self.record(account)?.is_some() {
+            return self.erase_account(account);
         }
+        let engine = self.staged.engine;
+        let key = account_key(engine.collection, account);
+        if engine.accounts.get(&key)?.is_none() {
+            return Ok(());
+        }
+        let at_ms = now_ms();
+        let _ = self.staged.raised.insert(account, ERASED_EPOCH);
+        let collection = engine.collection;
+        self.staged.writes.push(key);
+        self.staged.writes.push(epoch_key(&account));
+        // Only identifiers that still point at this account are freed. One
+        // it took after the restore point may still belong, in the restored
+        // state, to the account that had it at the point (kept there as its
+        // only identifier); an earlier step of this replay may have freed
+        // one already.
+        let mut freed = Vec::with_capacity(identifiers.len());
+        for digest in identifiers {
+            if self.staged.identifiers.contains(&digest) || self.staged.removed.contains(&digest) {
+                continue;
+            }
+            self.staged.note(identifier_key(collection, &digest));
+            if engine.account_for(&digest)? != Some(account) {
+                continue;
+            }
+            self.staged.writes.push(identifier_key(collection, &digest));
+            let _ = self.staged.removed.insert(digest);
+            freed.push(digest);
+        }
+        let identifiers = freed;
+        self.staged.ops.push(StagedOp::RaiseEpoch {
+            account,
+            epoch: ERASED_EPOCH,
+            at_ms,
+        });
+        self.staged.ops.push(StagedOp::EraseAccount {
+            account,
+            identifiers,
+            at_ms,
+        });
+        Ok(())
+    }
+
+    /// Take identifier `digest` off the account it points to after a
+    /// restore: it was removed after the restore point. Kept when it is the
+    /// only identifier the account had at the point (it had another by the
+    /// time it was removed). When the account's record cannot be opened
+    /// (an erasure later in the log destroyed its data key), only the index
+    /// entry goes, so the identifier is free again.
+    fn unlink_if_present(&mut self, digest: [u8; 32]) -> Result<()> {
+        let engine = self.staged.engine;
+        if self.staged.removed.contains(&digest) {
+            return Ok(());
+        }
+        let Some(owner) = engine.account_for(&digest)? else {
+            return Ok(());
+        };
+        if self.record(owner)?.is_some() {
+            return match self.remove_digest(owner, digest) {
+                Ok(_) | Err(Error::Invalid { .. }) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+        let _ = self.staged.identifiers.remove(&digest);
+        let _ = self.staged.removed.insert(digest);
+        self.staged
+            .writes
+            .push(identifier_key(engine.collection, &digest));
+        self.staged.ops.push(StagedOp::SetIdentifier {
+            digest,
+            account: None,
+            at_ms: now_ms(),
+        });
+        Ok(())
     }
 
     fn record(&self, account: AccountId) -> Result<Option<AccountRecord>> {
@@ -6299,6 +6414,36 @@ impl LocalTx<'_, '_> {
                 .note(account_key(self.staged.engine.collection, account));
             self.staged.engine.load_account(account)
         }
+    }
+
+    /// [`update_record`](Self::update_record), or for an account this work
+    /// created, a change to the record its creation stages: the commit then
+    /// holds one creation with the record as changed, so the account lands
+    /// with the change or not at all.
+    fn update_any(
+        &mut self,
+        account: AccountId,
+        what: u8,
+        change: impl FnOnce(&mut AccountRecord) -> Result<()>,
+    ) -> Result<()> {
+        let Some(staged) = self.staged.created.get(&account) else {
+            return self.update_record(account, what, change);
+        };
+        let mut record = staged.clone();
+        change(&mut record)?;
+        let sealed = record.seal(self.staged.engine, account)?;
+        let op = self.staged.ops.iter_mut().find_map(|op| match op {
+            StagedOp::CreateAccount {
+                account: a, value, ..
+            } if *a == account => Some(value),
+            _ => None,
+        });
+        let Some(value) = op else {
+            return Err(Error::invalid("account", "no such account"));
+        };
+        *value = sealed;
+        let _ = self.staged.created.insert(account, record);
+        Ok(())
     }
 
     fn update_record(
@@ -6496,7 +6641,7 @@ impl LocalTx<'_, '_> {
         if list.len() > MAX_ACCOUNT_ROLES {
             return Err(Error::invalid("roles", "an account holds at most 16"));
         }
-        self.update_record(account, UPDATE_ROLES, |record| {
+        self.update_any(account, UPDATE_ROLES, |record| {
             record.roles = list;
             Ok(())
         })

@@ -620,6 +620,54 @@ impl Drop for EndDumps<'_> {
     }
 }
 
+/// Times each step a first backup takes with writes held (measurements
+/// only, `--cfg nex_measure`), printed once the hold ends.
+#[cfg(nex_measure)]
+struct Lap {
+    what: &'static str,
+    started: Instant,
+    last: Instant,
+    steps: Vec<(&'static str, Duration)>,
+}
+
+#[cfg(nex_measure)]
+impl Lap {
+    fn new(what: &'static str, started: Instant) -> Self {
+        Self {
+            what,
+            started,
+            last: started,
+            steps: Vec::with_capacity(16),
+        }
+    }
+
+    fn mark(&mut self, step: &'static str) {
+        let now = Instant::now();
+        self.steps.push((step, now - self.last));
+        self.last = now;
+    }
+
+    #[allow(clippy::print_stderr)]
+    fn print(&self) {
+        let mut line = format!("hold {}: {:?} in all;", self.what, self.last - self.started);
+        for (step, took) in &self.steps {
+            line.push_str(&format!(" {step} {took:?};"));
+        }
+        eprintln!("{line}");
+    }
+}
+
+/// Marks an engine's step when its closure returns, on every path.
+#[cfg(nex_measure)]
+struct LapMark<'a>(&'a mut Lap, &'static str);
+
+#[cfg(nex_measure)]
+impl Drop for LapMark<'_> {
+    fn drop(&mut self) {
+        self.0.mark(self.1);
+    }
+}
+
 /// The first backup into an empty directory, with writes held only for a
 /// moment at the base and while the last log records are added:
 ///
@@ -694,13 +742,23 @@ fn first_backup(
         span!("bk.2.base");
         let started = Instant::now();
         let frozen = core.freeze()?;
+        #[cfg(nex_measure)]
+        let mut lap = Lap::new("base", started);
+        #[cfg(nex_measure)]
+        lap.mark("freeze");
         engines.each(&mut |engine| {
             if !(engine.dumps_live() && engine.begin_dump(token, &kept)) {
                 whole.push(identity(engine));
             }
+            #[cfg(nex_measure)]
+            lap.mark(engine.name());
         });
         let base = frozen.last();
         drop(frozen);
+        #[cfg(nex_measure)]
+        lap.mark("unfreeze");
+        #[cfg(nex_measure)]
+        lap.print();
         (base, started.elapsed())
     };
     let dumps = EndDumps { engines, token };
@@ -748,19 +806,38 @@ fn first_backup(
     }
     {
         span!("bk.4.sync");
+        #[cfg(nex_measure)]
+        let synced = Instant::now();
         archive.sync()?;
+        #[cfg(nex_measure)]
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("before the hold: archive sync {:?}", synced.elapsed());
+        }
     }
     crash_point!();
     // 5. The last records, with writes held.
     span!("bk.5.tail");
     let started = Instant::now();
     let frozen = core.freeze()?;
+    #[cfg(nex_measure)]
+    let mut lap = Lap::new("tail", started);
+    #[cfg(nex_measure)]
+    lap.mark("freeze");
     let last = frozen.last();
     same_keys(to, key_check)?;
+    #[cfg(nex_measure)]
+    lap.mark("same_keys");
     append_tail(&frozen, &archive, &tail)?;
+    #[cfg(nex_measure)]
+    lap.mark("append_tail");
     archive.sync()?;
+    #[cfg(nex_measure)]
+    lap.mark("archive_sync");
     let mut failed = None;
     engines.each(&mut |engine| {
+        #[cfg(nex_measure)]
+        let _mark = LapMark(&mut lap, engine.name());
         if failed.is_some() {
             return;
         }
@@ -782,6 +859,10 @@ fn first_backup(
     }
     let base = if whole.is_empty() { base } else { last };
     drop(frozen);
+    #[cfg(nex_measure)]
+    lap.mark("unfreeze");
+    #[cfg(nex_measure)]
+    lap.print();
     held += started.elapsed();
     drop(pin);
     span!("bk.6.manifest");

@@ -44,7 +44,7 @@ pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 /// Raised only when a message changes: its layout, a new message either
 /// side may send, or what one means. Each raise is listed in
 /// `docs/API.md` (Split auth).
-pub(crate) const PROTOCOL: u32 = 2;
+pub(crate) const PROTOCOL: u32 = 3;
 
 /// The nex-db version this program was built with: sent with the protocol
 /// so an error can name both sides' versions. Never compared.
@@ -223,6 +223,9 @@ pub(crate) mod op {
     pub(crate) const LINK_EXTERNAL: u16 = 92;
     pub(crate) const UNLINK_EXTERNAL: u16 = 93;
     pub(crate) const REVOKE_REUSED: u16 = 94;
+    /// As `ISSUE_SESSION`, and the session's id follows the token in the
+    /// reply (protocol 3).
+    pub(crate) const ISSUE_SESSION_WITH_ID: u16 = 95;
 
     /// True for a transaction operation.
     pub(crate) fn is_tx(op: u16) -> bool {

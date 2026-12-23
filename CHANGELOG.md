@@ -6,6 +6,26 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.54] - 2026-12-23
+
+A session issued inside a commit can give its id there, so the application can store a record of the session in the same commit. A backup also says how long writes waited for each of its steps.
+
+### Upgrading
+
+- Nothing changes on disk. Replicas and their primary can be upgraded in either order.
+- Split auth: the auth messages are now protocol 3 (one new message). An application and an auth program of 0.9.54 or later work together. With `AuthMode::separate_process()` the two always match. An auth program deployed apart (`AuthMode::separate_process_program`) must match exactly: with 0.9.51 to 0.9.53 on either side the open fails in the hello with `Error::Storage` naming both sides' messages and versions, so no old and new pairing works even briefly. Stop the application, replace both with 0.9.54 builds, then start it.
+
+### Added
+
+- `AuthTx::issue_session_with_id(account, spec) -> Result<(Token, SessionId)>`: as `issue_session`, and also the session's id, the one `Auth::sessions` lists, `validate` returns, and `revoke_session` takes (`dev/PLAN.md` D-228). `issue_session` is unchanged. The id is derived from the token's digest under a key of its own, as before, so it cannot be turned into the token.
+- `BackupInfo::held_steps() -> HoldSteps`: how long commits waited for each step of a backup (the base, the commits in flight finishing, the checks, the last log records, the sync, the key files, a copy made with writes held). They add up to `held()` but for the moment writes take to go on again. They are for finding out where the hold goes; the split may change between versions, and `HoldSteps` is `#[non_exhaustive]` (`dev/PLAN.md` D-229).
+
+### Tests
+
+- A session issued with its id is recorded in the same commit; the id matches what `validate` and `sessions` give and revokes the session; two in one commit get two ids; a refused issue lands nothing. The same through the auth process, and after the database reopens embedded.
+- A backup's steps add up to no more than its hold; a later backup has no base or copy step; a first backup that copied with writes held has all of its hold in the copy. The test that a first backup holds writes the same at ten times the size prints the hold by step on every run.
+- A peer of 0.9.53 (auth messages 2) is refused in the hello both ways, with an error naming both sides' messages and versions; the database is left unlocked and opens split at once.
+
 ## [0.9.53] - 2026-12-23
 
 Two restore defects are fixed: a restore to a point before an account was erased gave the account its access back, and a backup of a sealed database did not open after a restore. Upgrade, and take a new backup if you depend on either. An account can also take its roles and standing in the commit that creates it, so a sign-up commits as one unit.
@@ -1327,7 +1347,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.53...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.54...HEAD
+[0.9.54]: https://github.com/jamesgober/nex-db/compare/v0.9.53...v0.9.54
 [0.9.53]: https://github.com/jamesgober/nex-db/compare/v0.9.52...v0.9.53
 [0.9.52]: https://github.com/jamesgober/nex-db/compare/v0.9.51...v0.9.52
 [0.9.51]: https://github.com/jamesgober/nex-db/compare/v0.9.50...v0.9.51

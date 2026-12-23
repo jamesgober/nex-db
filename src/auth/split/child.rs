@@ -791,6 +791,13 @@ impl<'h> State<'h> {
                 let spec = wire::get_spec(r)?;
                 wire::put_token(w, &tx.issue_session(account, spec)?)?;
             }
+            op::ISSUE_SESSION_WITH_ID => {
+                let account = wire::get_account(r)?;
+                let spec = wire::get_spec(r)?;
+                let (token, id) = tx.issue_session_with_id(account, spec)?;
+                wire::put_token(w, &token)?;
+                w.bytes(&id.0);
+            }
             op::PLANT_DECOY => wire::put_token(w, &tx.plant_decoy()?)?,
             op::MARK_REKEYED => tx.mark_rekeyed()?,
             op::SINGLE_USE_TOKEN | op::STAGE_SINGLE_USE => {

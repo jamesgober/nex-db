@@ -143,6 +143,179 @@ fn test_sign_up_across_engines_reopens_in_either_mode() {
     ));
 }
 
+/// A session issued with its id in a commit, through the auth process:
+/// the same id `validate` and `sessions` give, here and after the
+/// database reopens embedded.
+fn test_session_ids_on_issue_while_split() {
+    let t = TempDir::new("session-id");
+    let dir = t.at("db");
+    let (account, token, id) = {
+        let db = split(&dir);
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        let (account, token, id) = db
+            .commit(|tx| {
+                let account = tx.auth().create_account("ann@example.com", &hash)?;
+                let (token, id) = tx
+                    .auth()
+                    .issue_session_with_id(account, SessionSpec::web())?;
+                let _ = tx
+                    .content()
+                    .create(Entity::new("session").path(format!("/s/{id}")))?;
+                Ok((account, token, id))
+            })
+            .unwrap();
+        assert!(
+            matches!(db.auth().validate(&token).unwrap(), Validation::Valid(s) if s.id() == id)
+        );
+        let listed: Vec<_> = db
+            .auth()
+            .sessions(account)
+            .unwrap()
+            .iter()
+            .map(nex_db::SessionInfo::id)
+            .collect();
+        assert_eq!(listed, [id]);
+        (account, token, id)
+    };
+    let db = embedded(&dir);
+    assert!(matches!(db.auth().validate(&token).unwrap(), Validation::Valid(s) if s.id() == id));
+    assert!(db.auth().revoke_session(account, id).unwrap());
+}
+
+/// The name a copy of this program runs under to act as an auth program of
+/// 0.9.51 to 0.9.53, which speaks auth messages 2.
+const PROTOCOL_2_PROGRAM: &str = "nex-db-protocol-2";
+
+/// Answer the hello as an auth program of 0.9.53 does, naming messages 2,
+/// then wait for the application to go.
+fn serve_as_protocol_2() {
+    use std::io::{Read, Write};
+    let mut input = std::io::stdin().lock();
+    let mut len = [0u8; 4];
+    if input.read_exact(&mut len).is_err() {
+        return;
+    }
+    let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
+    if input.read_exact(&mut frame).is_err() || frame.len() < 10 {
+        return;
+    }
+    // The reply: the request's id, OK, the hello reply's mark, messages 2,
+    // and the version.
+    let mut body = frame[..8].to_vec();
+    body.push(0);
+    body.extend_from_slice(b"NXDBAUTH");
+    body.extend_from_slice(&2u32.to_le_bytes());
+    body.extend_from_slice(&6u32.to_le_bytes());
+    body.extend_from_slice(b"0.9.53");
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(&u32::try_from(body.len()).unwrap().to_le_bytes());
+    let _ = out.write_all(&body);
+    let _ = out.flush();
+    let _ = std::io::copy(&mut input, &mut std::io::sink());
+}
+
+/// Send this build's auth process the hello an application of 0.9.53
+/// sends (messages 2) and return the text of the error it answers with.
+fn hello_as_protocol_2(dir: &Path) -> String {
+    use std::io::{Read, Write};
+    let put_str = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&u32::try_from(s.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&1u64.to_le_bytes());
+    frame.extend_from_slice(&1u16.to_le_bytes());
+    put_str(&mut frame, dir.to_str().unwrap());
+    frame.push(1); // keys in the directory
+    frame.push(0); // not a new database
+    frame.extend_from_slice(&100_000u64.to_le_bytes());
+    frame.extend_from_slice(&2u32.to_le_bytes());
+    put_str(&mut frame, "0.9.53");
+    frame.extend_from_slice(&(64u64 << 20).to_le_bytes());
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("NEX_DB_AUTH_PROCESS", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(&u32::try_from(frame.len()).unwrap().to_le_bytes())
+        .unwrap();
+    stdin.write_all(&frame).unwrap();
+    stdin.flush().unwrap();
+    let mut reply = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut reply)
+        .unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    // A length, the request's id, ERR, then Error::Storage: its what and
+    // its source, each with a u16 length.
+    assert_eq!(&reply[4..12], &1u64.to_le_bytes());
+    assert_eq!(reply[12], 1, "the hello was not refused");
+    assert_eq!(reply[13], 8, "not Error::Storage");
+    let text = |at: usize| {
+        let len = usize::from(u16::from_le_bytes([reply[at], reply[at + 1]]));
+        (
+            String::from_utf8(reply[at + 2..at + 2 + len].to_vec()).unwrap(),
+            at + 2 + len,
+        )
+    };
+    let (what, at) = text(14);
+    let (source, _) = text(at);
+    format!("{what}: {source}")
+}
+
+/// A peer of 0.9.51 to 0.9.53 (auth messages 2) is refused in the hello,
+/// both ways, with an error that names both sides' messages and versions,
+/// and leaves the database unlocked and as it was: it opens split and
+/// serves at once.
+fn test_a_protocol_2_peer_is_refused_in_the_hello_both_ways() {
+    let t = TempDir::new("protocol-2");
+    let dir = t.at("db");
+    {
+        let db = split(&dir);
+        let _ = sign_up(&db, "ann@example.com");
+    }
+    let ours = format!("messages 3 (nex-db {})", env!("CARGO_PKG_VERSION"));
+    let theirs = "messages 2 (nex-db 0.9.53)";
+
+    // An auth program of 0.9.53 under this application.
+    let program = t.at(&format!(
+        "{PROTOCOL_2_PROGRAM}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    for _ in 0..2 {
+        let err = match Database::builder(&dir)
+            .auth(AuthMode::separate_process_program(&program))
+            .open()
+        {
+            Err(err) => err,
+            Ok(_) => panic!("an auth program of messages 2 was taken"),
+        };
+        let text = err.to_string();
+        assert!(matches!(err, Error::Storage { .. }), "{text}");
+        assert!(text.contains(theirs) && text.contains(&ours), "{text}");
+        let db = split(&dir);
+        let _ = token_of(sign_in(&db, "ann@example.com"));
+    }
+
+    // An application of 0.9.53 to this auth program: refused before the
+    // auth process opens anything.
+    for n in 0..2 {
+        let text = hello_as_protocol_2(&dir);
+        assert!(text.contains(theirs) && text.contains(&ours), "{text}");
+        let db = split(&dir);
+        let _ = token_of(sign_in(&db, "ann@example.com"));
+        let _ = sign_up(&db, &format!("bo{n}@example.com"));
+    }
+}
+
 fn test_sessions_revoke_and_standing() {
     let t = TempDir::new("sessions");
     let db = split(&t.at("db"));
@@ -1708,6 +1881,14 @@ const TESTS: &[Test] = &[
         test_sign_up_across_engines_reopens_in_either_mode,
     ),
     (
+        "session_ids_on_issue_while_split",
+        test_session_ids_on_issue_while_split,
+    ),
+    (
+        "a_protocol_2_peer_is_refused_in_the_hello_both_ways",
+        test_a_protocol_2_peer_is_refused_in_the_hello_both_ways,
+    ),
+    (
         "sessions_revoke_and_standing",
         test_sessions_revoke_and_standing,
     ),
@@ -1796,6 +1977,17 @@ const TESTS: &[Test] = &[
 ];
 
 fn main() {
+    let as_protocol_2 = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().starts_with(PROTOCOL_2_PROGRAM))
+        })
+        .unwrap_or(false);
+    if as_protocol_2 {
+        serve_as_protocol_2();
+        return;
+    }
     if nex_db::serve_auth_process().unwrap() {
         return;
     }

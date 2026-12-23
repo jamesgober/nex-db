@@ -222,7 +222,7 @@ pub use crate::content::{
 #[doc(hidden)]
 pub use crate::core::keys::root_keys_loaded;
 pub use crate::{
-    backup::{BackupInfo, RestorePoint, restore},
+    backup::{BackupInfo, HoldSteps, RestorePoint, restore},
     core::keys::Keys,
     core::log::{LogCut, preview_log_cut},
     db::{

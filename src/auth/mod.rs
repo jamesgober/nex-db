@@ -4766,6 +4766,28 @@ impl AuthTx<'_, '_> {
         }
     }
 
+    /// As [`issue_session`](Self::issue_session), and also return the
+    /// session's id: the one [`Auth::sessions`](crate::Auth::sessions)
+    /// lists and [`revoke_session`](Self::revoke_session) takes. With it the
+    /// application can store a record of the session (under its id) in the
+    /// same commit that issues it. The id cannot be turned into the token.
+    ///
+    /// # Errors
+    ///
+    /// As [`issue_session`](Self::issue_session), and [`Error::Sealed`]
+    /// when the database is sealed.
+    pub fn issue_session_with_id(
+        &mut self,
+        account: AccountId,
+        spec: SessionSpec,
+    ) -> Result<(Token, SessionId)> {
+        match &mut *self.part {
+            AuthPart::Local(staged) => LocalTx { staged }.issue_session_with_id(account, spec),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.issue_session_with_id(account, spec),
+        }
+    }
+
     /// Mark a re-key in this realm's log. See [`Database::rekey`](crate::Database::rekey).
     pub(crate) fn mark_rekeyed(&mut self) -> Result<()> {
         match &mut *self.part {
@@ -5556,6 +5578,25 @@ impl LocalTx<'_, '_> {
     }
 
     fn issue_session(&mut self, account: AccountId, spec: SessionSpec) -> Result<Token> {
+        self.issue_session_digest(account, spec)
+            .map(|(token, _)| token)
+    }
+
+    fn issue_session_with_id(
+        &mut self,
+        account: AccountId,
+        spec: SessionSpec,
+    ) -> Result<(Token, SessionId)> {
+        let (token, digest) = self.issue_session_digest(account, spec)?;
+        Ok((token, self.staged.engine.session_id(&digest)?))
+    }
+
+    /// Stage a session; its token and the token's digest.
+    fn issue_session_digest(
+        &mut self,
+        account: AccountId,
+        spec: SessionSpec,
+    ) -> Result<(Token, [u8; 32])> {
         let engine = self.staged.engine;
         // An account created in this transaction is read from its staged
         // record, any other (with this transaction's own changes) from the
@@ -5798,6 +5839,7 @@ impl LocalTx<'_, '_> {
             bound: None,
         };
         self.stage_digest(session, |random| engine.single_use_digest(random))
+            .map(|(token, _)| token)
     }
 
     fn stage_challenge(&mut self, account: AccountId) -> Result<Token> {
@@ -5837,6 +5879,7 @@ impl LocalTx<'_, '_> {
             bound: None,
         };
         self.stage_digest(session, |random| engine.single_use_digest(random))
+            .map(|(token, _)| token)
     }
 
     fn redeem(&mut self, token: impl AsRef<str>, purpose: Purpose) -> Result<Option<AccountId>> {
@@ -5957,7 +6000,7 @@ impl LocalTx<'_, '_> {
         });
     }
 
-    fn stage_session(&mut self, session: Session) -> Result<Token> {
+    fn stage_session(&mut self, session: Session) -> Result<(Token, [u8; 32])> {
         let engine = self.staged.engine;
         self.stage_digest(session, |random| engine.token_digest(random))
     }
@@ -5966,7 +6009,7 @@ impl LocalTx<'_, '_> {
         &mut self,
         mut session: Session,
         digest_of: impl FnOnce(&[u8; 32]) -> Result<[u8; 32]>,
-    ) -> Result<Token> {
+    ) -> Result<(Token, [u8; 32])> {
         let (token, random) = Token::generate()?;
         let digest = digest_of(&random)?;
         session.epoch = self.epoch(session.account);
@@ -5976,7 +6019,7 @@ impl LocalTx<'_, '_> {
         self.staged
             .ops
             .push(StagedOp::IssueSession { digest, session });
-        Ok(token)
+        Ok((token, digest))
     }
 
     /// Evict the oldest live entries of `session`'s account of its kind
@@ -6124,6 +6167,7 @@ impl LocalTx<'_, '_> {
             created_ms: now_ms(),
             ..session
         })
+        .map(|(token, _)| token)
     }
 
     fn revoke_reused(&mut self, token: &str) -> Result<Option<AccountId>> {

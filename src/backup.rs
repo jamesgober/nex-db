@@ -599,7 +599,6 @@ pub(crate) fn backup(
     // since it was copied are left to append.
     append_tail(&frozen, &archive, &tail, sealed)?;
     archive.sync()?;
-    ends_at(&archive, last.max(tail.seq))?;
     let mut sink = Sink {
         root,
         base: to.join(BASE),
@@ -625,6 +624,9 @@ pub(crate) fn backup(
     };
     drop(frozen);
     let held = held.elapsed();
+    // Only this backup writes the archive (it holds the directory's
+    // lock), so its end is checked after writes go on again.
+    ends_at(&archive, last.max(tail.seq))?;
     nfs::write_atomic(&to.join(MANIFEST), &next.encode()?)?;
     Ok(BackupInfo {
         position: Position(last.max(tail.seq)),
@@ -849,7 +851,6 @@ fn first_backup(
     }
     append_tail(&frozen, &archive, &tail, false)?;
     archive.sync()?;
-    ends_at(&archive, last)?;
     let mut failed = None;
     engines.each(&mut |engine| {
         if failed.is_some() {
@@ -875,6 +876,9 @@ fn first_backup(
     drop(frozen);
     held += started.elapsed();
     drop(pin);
+    // Checked with writes going on again: only this backup writes the
+    // archive.
+    ends_at(&archive, last)?;
     span!("bk.6.manifest");
     let manifest = Manifest {
         base,

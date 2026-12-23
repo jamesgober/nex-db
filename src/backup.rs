@@ -701,6 +701,7 @@ impl Drop for EndDumps<'_> {
 #[cfg(nex_measure)]
 struct Lap {
     what: &'static str,
+    to: String,
     started: Instant,
     last: Instant,
     steps: Vec<(&'static str, Duration)>,
@@ -708,9 +709,10 @@ struct Lap {
 
 #[cfg(nex_measure)]
 impl Lap {
-    fn new(what: &'static str, started: Instant) -> Self {
+    fn new(what: &'static str, to: &Path, started: Instant) -> Self {
         Self {
             what,
+            to: to.display().to_string(),
             started,
             last: started,
             steps: Vec::with_capacity(16),
@@ -725,7 +727,12 @@ impl Lap {
 
     #[allow(clippy::print_stderr)]
     fn print(&self) {
-        let mut line = format!("hold {}: {:?} in all;", self.what, self.last - self.started);
+        let mut line = format!(
+            "hold {} ({}): {:?} in all;",
+            self.what,
+            self.to,
+            self.last - self.started
+        );
         for (step, took) in &self.steps {
             line.push_str(&format!(" {step} {took:?};"));
         }
@@ -829,7 +836,7 @@ fn first_backup(
         let started = Instant::now();
         let frozen = core.freeze()?;
         #[cfg(nex_measure)]
-        let mut lap = Lap::new("base", started);
+        let mut lap = Lap::new("base", to, started);
         #[cfg(nex_measure)]
         lap.mark("freeze");
         engines.each(&mut |engine| {
@@ -900,7 +907,7 @@ fn first_backup(
         #[cfg(nex_measure)]
         #[allow(clippy::print_stderr)]
         {
-            eprintln!("before the hold: archive sync {:?}", synced.elapsed());
+            eprintln!("before the hold ({}): archive sync {:?}", to.display(), synced.elapsed());
         }
     }
     crash_point!();
@@ -910,7 +917,7 @@ fn first_backup(
     let started = Instant::now();
     let frozen = core.freeze()?;
     #[cfg(nex_measure)]
-    let mut lap = Lap::new("tail", started);
+    let mut lap = Lap::new("tail", to, started);
     #[cfg(nex_measure)]
     lap.mark("freeze");
     let last = frozen.last();

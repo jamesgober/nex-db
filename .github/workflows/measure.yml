@@ -14,8 +14,9 @@ env:
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # The measurement to run: the first backup's hold at 1x and 10x, each
-  # step inside the hold timed, several runs.
-  MEASURE_TEST: test_a_first_backup_holds_writes_the_same_at_ten_times_the_size
+  # step inside the hold timed, several runs of the whole backup test
+  # binary, its tests in parallel as the test job runs them.
+  MEASURE_TEST: ""
   MEASURE_RUNS: "5"
 
 jobs:
@@ -52,7 +53,7 @@ jobs:
           cargo test --test backup --no-run
           for i in $(seq 1 "$MEASURE_RUNS"); do
             echo "=== run $i"
-            TMPDIR="$RUNNER_TEMP" cargo test --test backup "$MEASURE_TEST" -- --nocapture --exact \
+            TMPDIR="$RUNNER_TEMP" cargo test --test backup $MEASURE_TEST -- --nocapture \
               2>&1 | tee -a "$RUNNER_TEMP/measure.log"
           done
       - uses: actions/upload-artifact@v4

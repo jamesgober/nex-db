@@ -573,6 +573,27 @@ fn test_api_keys_recovery_codes_and_roles() {
         Err(Error::Invalid { .. })
     ));
     assert_eq!(db.auth().account(ann).unwrap().unwrap().roles(), [editor]);
+    // An account takes its roles and standing in the commit that creates
+    // it, in the auth process too; a refused role refuses all of it.
+    let hash = db.auth().hash_password(PASSWORD).unwrap();
+    let bo = db
+        .commit(|tx| {
+            let bo = tx.auth().create_account("bo@example.com", &hash)?;
+            tx.auth().assign_roles(bo, &[editor])?;
+            tx.auth()
+                .set_standing(bo, Standing::PendingVerification, None)?;
+            Ok(bo)
+        })
+        .unwrap();
+    let found = db.auth().account(bo).unwrap().unwrap();
+    assert_eq!(found.roles(), [editor]);
+    assert_eq!(found.standing(), Standing::PendingVerification);
+    let refused = db.commit(|tx| {
+        let cy = tx.auth().create_account("cy@example.com", &hash)?;
+        tx.auth().assign_roles(cy, &[nex_db::RoleId::from_u32(99)])
+    });
+    assert!(matches!(refused, Err(Error::Invalid { field: "role", .. })));
+    let _ = db.auth().create_account("cy@example.com", &hash).unwrap();
 }
 
 fn test_realms() {

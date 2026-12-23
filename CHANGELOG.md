@@ -6,8 +6,17 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.53] - 2026-12-22
+
+An account can take its roles and standing in the commit that creates it, so a sign-up commits as one unit. A first backup's store dumps are paced while writes go on.
+
+### Upgrading
+
+- Nothing changes on disk. An account created with roles or a standing is stored as an account created with them always was, so 0.9.52 opens a database this version wrote. Replicas and their primary can be upgraded in either order.
+
 ### Changed
 
+- `AuthTx::assign_roles` and `AuthTx::set_standing` accept an account created earlier in the same transaction, which they refused before (`dev/PLAN.md` D-223). The account is created with the roles and standing, so a sign-up (account, roles, standing, and any content written with it) commits as one unit: all of it or none of it. A standing that takes access away also drops the sessions issued for the account earlier in the transaction. Nothing changes on disk.
 - lsm-db 1.15. Its background compaction can be paced; nex-db leaves it unpaced, since pacing it at 16 to 64 MiB/s did not change how long commits waited after bulk writes on GitHub's Linux runner (`dev/PLAN.md` D-222).
 - A first backup writes its store dumps at 128 MiB/s at most while writes go on, with one sync at the end of each, as before (`dev/PLAN.md` D-221). Unpaced, a large dump fills the operating system's cache and commits' log syncs wait behind it. On GitHub's Linux runner at 100,000 pages of 4 KiB, commits during the backup had p99 1.1 to 1.3 ms against 3.2 to 60 ms unpaced, and two to six times as many went through; the dumps took about 7 s against 3 s. A dump made with writes held is not paced.
 
@@ -1308,7 +1317,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.52...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.53...HEAD
+[0.9.53]: https://github.com/jamesgober/nex-db/compare/v0.9.52...v0.9.53
 [0.9.52]: https://github.com/jamesgober/nex-db/compare/v0.9.51...v0.9.52
 [0.9.51]: https://github.com/jamesgober/nex-db/compare/v0.9.50...v0.9.51
 [0.9.50]: https://github.com/jamesgober/nex-db/compare/v0.9.49...v0.9.50

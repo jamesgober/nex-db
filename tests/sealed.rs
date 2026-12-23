@@ -11,7 +11,7 @@ use std::{
 
 use nex_db::{
     Database, Entity, Error, Keys, Observer, RealmPolicy, RestorePoint, SecurityEvent, SessionSpec,
-    SignIn, Validation,
+    SignIn, Standing, Validation,
 };
 
 struct TempDir(PathBuf);
@@ -112,6 +112,22 @@ fn test_a_sealed_database_refuses_auth_calls_and_serves_content() {
     assert!(sealed(db.auth().erase_account(account)));
     assert!(sealed(db.read(|r| r.auth().validate(&token))));
     assert!(sealed(db.commit(|tx| tx.auth().revoke_all(account))));
+    // A sign-up as one commit (account, roles, standing, profile) is
+    // refused whole: nothing of it lands.
+    assert!(sealed(db.commit(|tx| {
+        let cy = tx.auth().create_account("cy@example.com", &hashed)?;
+        tx.auth().assign_roles(cy, &[])?;
+        tx.auth()
+            .set_standing(cy, Standing::PendingVerification, None)?;
+        tx.content()
+            .create(Entity::new("profile").field("account", cy).path("/u/cy"))
+    })));
+    assert!(
+        db.content()
+            .resolve(nex_db::DEFAULT_SITE, "/u/cy")
+            .unwrap()
+            .is_none()
+    );
     assert!(sealed(db.define_realm("staff", RealmPolicy::new())));
     // Content goes on, in its own commits and in shared ones.
     let page = db.content().create(Entity::new("page").path("/a")).unwrap();
@@ -127,6 +143,8 @@ fn test_a_sealed_database_refuses_auth_calls_and_serves_content() {
     assert!(valid(&db, &token));
     let _ = sign_in(&db, "ann@example.com");
     db.define_realm("staff", RealmPolicy::new()).unwrap();
+    // The refused sign-up left its identifier free.
+    let _ = db.auth().create_account("cy@example.com", &hashed).unwrap();
     // A second unseal changes nothing.
     db.unseal().unwrap();
     assert_eq!(

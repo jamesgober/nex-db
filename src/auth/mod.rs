@@ -3840,6 +3840,8 @@ pub(crate) struct AuthStaged<'e> {
     writes: Vec<Vec<u8>>,
     identifiers: HashSet<[u8; 32]>,
     accounts: HashSet<AccountId>,
+    /// The records of the accounts this work created, as it left them.
+    created: HashMap<AccountId, AccountRecord>,
     issued: HashSet<[u8; 32]>,
     /// Epochs this work raised, by account.
     raised: HashMap<AccountId, u32>,
@@ -3878,6 +3880,7 @@ impl<'e> AuthStaged<'e> {
             writes: Vec::new(),
             identifiers: HashSet::new(),
             accounts: HashSet::new(),
+            created: HashMap::new(),
             issued: HashSet::new(),
             raised: HashMap::new(),
             updated: HashMap::new(),
@@ -4917,10 +4920,14 @@ impl AuthTx<'_, '_> {
     /// account, in this commit, ahead of ordinary commits. `by` is the
     /// administrator who set it, or `None` for an automatic change.
     ///
+    /// An account created earlier in this transaction is created with the
+    /// standing (0.9.53): it lands with it or not at all, and sessions
+    /// issued for it earlier in the transaction are dropped when the
+    /// standing takes access away.
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the account does not exist, or was created in
-    /// this same transaction.
+    /// [`Error::Invalid`] when the account does not exist.
     pub fn set_standing(
         &mut self,
         account: AccountId,
@@ -5113,11 +5120,30 @@ impl AuthTx<'_, '_> {
     /// Replace the account's roles with `roles` (at most 16; repeats count
     /// once).
     ///
+    /// An account created earlier in this transaction is created with the
+    /// roles (0.9.53), so a sign-up commits as one unit:
+    ///
+    /// ```no_run
+    /// # fn main() -> nex_db::Result<()> {
+    /// use nex_db::Standing;
+    /// let db = nex_db::open("data/site")?;
+    /// # let member = nex_db::RoleId::from_u32(1);
+    /// let password = db.auth().hash_password("correct horse battery staple")?;
+    /// let account = db.commit(|tx| {
+    ///     let account = tx.auth().create_account("ann@example.com", &password)?;
+    ///     tx.auth().assign_roles(account, &[member])?;
+    ///     tx.auth().set_standing(account, Standing::PendingVerification, None)?;
+    ///     Ok(account)
+    /// })?;
+    /// # let _ = account;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when a role is not defined, there are more than
-    /// 16, or the account does not exist or was created in this
-    /// transaction.
+    /// 16, or the account does not exist.
     pub fn assign_roles(&mut self, account: AccountId, roles: &[RoleId]) -> Result<()> {
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.assign_roles(account, roles),
@@ -5507,7 +5533,7 @@ impl LocalTx<'_, '_> {
             .writes
             .push(account_key(engine.collection, account));
         let created_ms = now_ms();
-        let value = AccountRecord {
+        let record = AccountRecord {
             created_ms,
             digest,
             standing: if engine.realm().pending_verification {
@@ -5518,8 +5544,9 @@ impl LocalTx<'_, '_> {
             phc: Zeroizing::new(password.phc()?.to_owned()),
             identifiers: Vec::new(),
             roles: Vec::new(),
-        }
-        .seal(engine, account)?;
+        };
+        let value = record.seal(engine, account)?;
+        let _ = self.staged.created.insert(account, record);
         self.staged.ops.push(StagedOp::CreateAccount {
             account,
             digest,
@@ -5531,10 +5558,14 @@ impl LocalTx<'_, '_> {
 
     fn issue_session(&mut self, account: AccountId, spec: SessionSpec) -> Result<Token> {
         let engine = self.staged.engine;
-        // An account created in this transaction is active or pending. Any
-        // other is read (with this transaction's own changes) for its
-        // standing: one that may not sign in gets no session.
-        if !self.staged.accounts.contains(&account) {
+        // An account created in this transaction is read from its staged
+        // record, any other (with this transaction's own changes) from the
+        // store, for its standing: one that may not sign in gets no session.
+        if let Some(record) = self.staged.created.get(&account) {
+            if record.standing.blocked_until(now_ms()).is_some() {
+                return Err(Error::invalid("account", "may not sign in"));
+            }
+        } else {
             match self.record(account)? {
                 None => return Err(Error::invalid("account", "no such account")),
                 Some(record) if record.standing.blocked_until(now_ms()).is_some() => {
@@ -6138,12 +6169,7 @@ impl LocalTx<'_, '_> {
     ) -> Result<()> {
         // Recorded by the audit chain when it lands; not stored in the record.
         let _ = by;
-        let engine = self.staged.engine;
-        if self.staged.accounts.contains(&account) {
-            return Err(Error::invalid("account", "created in this transaction"));
-        }
-        let _ = engine;
-        self.update_record(account, UPDATE_STANDING, |record| {
+        self.update_any(account, UPDATE_STANDING, |record| {
             record.standing = standing;
             Ok(())
         })?;
@@ -6299,6 +6325,36 @@ impl LocalTx<'_, '_> {
                 .note(account_key(self.staged.engine.collection, account));
             self.staged.engine.load_account(account)
         }
+    }
+
+    /// [`update_record`](Self::update_record), or for an account this work
+    /// created, a change to the record its creation stages: the commit then
+    /// holds one creation with the record as changed, so the account lands
+    /// with the change or not at all.
+    fn update_any(
+        &mut self,
+        account: AccountId,
+        what: u8,
+        change: impl FnOnce(&mut AccountRecord) -> Result<()>,
+    ) -> Result<()> {
+        let Some(staged) = self.staged.created.get(&account) else {
+            return self.update_record(account, what, change);
+        };
+        let mut record = staged.clone();
+        change(&mut record)?;
+        let sealed = record.seal(self.staged.engine, account)?;
+        let op = self.staged.ops.iter_mut().find_map(|op| match op {
+            StagedOp::CreateAccount {
+                account: a, value, ..
+            } if *a == account => Some(value),
+            _ => None,
+        });
+        let Some(value) = op else {
+            return Err(Error::invalid("account", "no such account"));
+        };
+        *value = sealed;
+        let _ = self.staged.created.insert(account, record);
+        Ok(())
     }
 
     fn update_record(
@@ -6496,7 +6552,7 @@ impl LocalTx<'_, '_> {
         if list.len() > MAX_ACCOUNT_ROLES {
             return Err(Error::invalid("roles", "an account holds at most 16"));
         }
-        self.update_record(account, UPDATE_ROLES, |record| {
+        self.update_any(account, UPDATE_ROLES, |record| {
             record.roles = list;
             Ok(())
         })

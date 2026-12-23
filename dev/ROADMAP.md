@@ -222,6 +222,7 @@ Before any 1.0 release candidate (`PLAN.md` D-043):
     - [x] A first backup's store dumps paced at 128 MiB/s while writes go on (D-221): on Linux, p99 during the backup 1.1 to 1.3 ms against 3.2 to 60 ms; no change on Windows.
     - [x] The stores' background compaction paced (lsm-db 1.15 `compaction_rate`), at a rate measured on Linux with the probe: measured, not taken; no rate changed the waits beyond the order of the runs (D-222).
     - [ ] Log segments and Windows write throttling (wal-db), measured first.
+- [x] An account takes its roles and standing in the commit that creates it, so a sign-up is one commit (D-223).
 - The security and edge-case review run again.
 - [x] A kill child with a second writer, so the kill test reaches checkpoint races too, its catch rate for the planted `checkpoint_not_durable` bug measured over several CI runs. Its leg counts again once it catches the plant in at least 9 of 10 runs within its time budget (D-211): four writers caught it in 15 of 15 runs, each within its first 130 iterations, and the leg counts.
 - A power-cut test that reaches checkpoint races without thousands of acknowledged commits: an outage build with one hold point that pauses a checkpoint while a commit is numbered but not yet applied, and a `dm-log-writes` mark only there. The planted `checkpoint_not_durable` bug then runs under the power-cut test as well (D-211).

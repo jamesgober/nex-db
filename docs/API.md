@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.52" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.53" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.52", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.53", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -1087,6 +1087,13 @@ Inside `db.commit`, `tx.auth()` stages:
 
 A token staged with `tx.auth().issue_session` is valid only once the commit
 returns `Ok`.
+
+Since 0.9.53 `assign_roles` and `set_standing` also act on an account
+created earlier in the same transaction: the account is created with the
+roles and standing, so a sign-up commits as one unit. A refused role ends
+the commit when the closure returns the error, and nothing of it lands.
+Other changes to such an account (identifiers, password, erasure) are
+still refused with `Invalid`.
 
 ### Split auth (0.5)
 

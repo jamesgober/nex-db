@@ -594,6 +594,45 @@ fn test_quick_rotations_keep_reuse_visible() {
     assert!(!events.0.lock().unwrap().is_empty());
 }
 
+/// When an account's share of ended entries is full of tokens other
+/// rotations keep, the token a rotation has just replaced stays: its reuse
+/// is still found after the next rotation.
+#[test]
+fn test_a_full_share_keeps_the_token_just_rotated_out() {
+    let t = TempDir::new("rotations-full-share");
+    let events = Events::default();
+    // At this size an account keeps 128 ended entries.
+    let db = Database::builder(&t.0)
+        .max_sessions(1_000)
+        .observer(events.clone())
+        .open()
+        .unwrap();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    // Two busy sessions fill the share with 128 replaced tokens, each kept
+    // by its rotation.
+    for _ in 0..2 {
+        let mut token = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        for _ in 0..64 {
+            token = db.auth().rotate(&token).unwrap();
+        }
+    }
+    // A third session is copied, then rotates twice.
+    let copied = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+    let next = db.auth().rotate(&copied).unwrap();
+    let current = db.auth().rotate(&next).unwrap();
+    assert!(events.0.lock().unwrap().is_empty());
+    // The copy is found as reuse, and the session ends.
+    assert!(!matches!(
+        db.auth().validate(&copied).unwrap(),
+        Validation::Unknown
+    ));
+    assert!(!matches!(
+        db.auth().validate(&current).unwrap(),
+        Validation::Valid(_)
+    ));
+    assert!(!events.0.lock().unwrap().is_empty());
+}
+
 /// A lock-out reached through one identifier answers `Failed` for the
 /// account's other identifiers, as for an identifier nobody has; it
 /// answers `LockedOut` for the one that reached it.

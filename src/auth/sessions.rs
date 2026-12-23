@@ -418,12 +418,17 @@ impl SessionTable {
         let mut gone = Vec::new();
         if places.len() > self.max_ended {
             // Past the share: the oldest that no rotation link keeps goes
-            // first. Scans the account's tombstones (at most `MAX_ENDED`)
-            // only when it is past its share.
+            // first. The entry just added is never picked: a rotation ends
+            // its old token before linking it, so that entry has no link
+            // yet, and it is the one reuse detection needs most. Scans the
+            // account's tombstones (at most `MAX_ENDED`) only when it is
+            // past its share.
             let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
             while places.len() > self.max_ended {
+                let newest = places.len() - 1;
                 let pick = places
                     .iter()
+                    .take(newest)
                     .position(|(_, d)| !links.next.contains_key(d))
                     .unwrap_or(0);
                 if let Some(oldest) = places.remove(pick) {

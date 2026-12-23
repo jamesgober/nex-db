@@ -869,8 +869,9 @@ The steps, each one safe to crash after:
    is created with a new random key; `Keys::secret` is never written.
    Since 0.9.55 every slot of every realm's data key file is read too: a
    damaged one fails the re-key with `Corrupt` before anything changes
-   (before, writes stopped after the switch). Restore that file from a
-   backup, then re-key.
+   (before, writes stopped after the switch). See `docs/RECOVERY.md`,
+   "A damaged slot in the data key file": never copy an older data key
+   file over the live one.
 2. The key ring `auth/keyring` is written, sealed under the new key. It
    holds what the new key does not give: the keys that do not change and,
    for now, the previous encryption keys. From here only the new key opens

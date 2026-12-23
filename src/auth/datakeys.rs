@@ -418,7 +418,7 @@ impl DataKeys {
                 .map(Zeroizing::new);
             if opened.is_err() {
                 return Err(Error::corrupt(
-                    "a slot of the data key file (damaged; restore the file from a backup before a re-key)",
+                    "a slot of the data key file (damaged: keep the database running, do not re-key, and do not replace the file; see docs/RECOVERY.md)",
                     n as u64,
                 ));
             }

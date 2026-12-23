@@ -54,6 +54,7 @@ A security release. Sign-in gains limits on second-factor guessing and closes ra
 - `account(id)` and the calls that read an account record answer `Corrupt` when the account's data key slot is damaged.
 - `rekey` fails with `Corrupt` when a data key slot is damaged, before it changes anything.
 - `RealmPolicy::listing_budget` is items a minute per account listed, and also how many accounts may be listed a minute.
+- `docs/RECOVERY.md`: what to do about a damaged slot in the data key file, and why an older copy of that file must never be put over the live one.
 - `docs/API.md`: split auth is not yet ready for production use; an idempotency key should name the account it acts for; `serve_auth_process` does not belong in a program that runs with raised privileges.
 
 ### Tests
@@ -64,7 +65,7 @@ A security release. Sign-in gains limits on second-factor guessing and closes ra
 - Restores to a point before a role was taken, a passkey or device removed, or a recovery code used keep them removed, and give back no role granted later.
 - A key of a suspended account answers `Blocked` and works again when the suspension ends; a ban stops it; a lock-out does not; a key made while its account is erased does not land.
 - A new password ends the lock-out of the identifier that reached it, and of the account's other identifier, at once and across a clean restart.
-- Sixty-four quick rotations keep the first token as reuse; the sixty-fifth waits and the current token still works.
+- Sixty-four quick rotations keep the first token as reuse; the sixty-fifth waits and the current token still works; with an account's share of ended entries full of replaced tokens, the token a rotation has just replaced is still found as reuse.
 - Another identifier of a locked-out account answers `Failed`; a banned, suspended, or locked account answers `Failed` to every password.
 - Reset tokens leave a pending email verification in place.
 - One account's listings leave another's within the budget; a walk over every account still stops at the budget.

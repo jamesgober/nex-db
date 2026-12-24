@@ -246,6 +246,45 @@ fn test_thirty_wrong_codes_in_a_day_lock_out_for_the_day() {
     }
 }
 
+/// A password reset ends a lock-out by wrong codes but gives no new guesses:
+/// the day's count is kept, so three resets still leave thirty wrong codes
+/// a day, and the next one after them locks out for the day.
+#[cfg(feature = "totp")]
+#[test]
+fn test_a_reset_gives_no_new_code_guesses_for_the_day() {
+    use codes::*;
+    let t = TempDir::new("codes-resets");
+    let db = Database::open(&t.0).unwrap();
+    let (ann, secret) = with_totp(&db, "ann@example.com");
+    let reset = || {
+        let hashed = db.auth().hash_password(PASSWORD).unwrap();
+        db.auth().set_password(ann, &hashed).unwrap();
+        assert!(
+            challenge(&db, "ann@example.com").is_some(),
+            "the reset ends it"
+        );
+    };
+    for round in 0..3 {
+        let checked = guess_until_locked(&db, "ann@example.com", &secret, 40);
+        assert!(checked <= 10, "round {round}: {checked}");
+        reset();
+    }
+    assert_eq!(guess_until_locked(&db, "ann@example.com", &secret, 40), 1);
+    match db
+        .auth()
+        .sign_in("ann@example.com", PASSWORD, SessionSpec::web())
+        .unwrap()
+    {
+        SignIn::LockedOut { until: Some(until) } => {
+            let left = until
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default();
+            assert!(left > Duration::from_secs(23 * 3600), "{left:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A lock-out by wrong codes ends no session and stops no API key, and a
 /// password set by an administrator (or a reset) ends it.
 #[cfg(feature = "totp")]
@@ -858,6 +897,156 @@ fn test_a_damaged_key_slot_fails_the_read() {
                 .is_err()
         );
     }
+}
+
+/// A damaged data key slot (its account id, or its sealed key) is put back
+/// from a backup taken before the damage, and only after the checks hold:
+/// the account signs in again and the others are untouched. A slot that
+/// is whole, or another account's, is refused.
+#[test]
+fn test_a_damaged_key_slot_is_put_back_from_a_backup() {
+    for (name, byte) in [("id", 16), ("sealed", 16 + 40)] {
+        let t = TempDir::new(&format!("repair-{name}"));
+        let later = t.0.join("later");
+        let backup = t.0.join("backup");
+        let (ann, bob) = {
+            let db = Database::open(t.0.join("db")).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+            let bob = db.auth().sign_up("bob@example.com", PASSWORD).unwrap();
+            let _ = db.backup(&backup).unwrap();
+            (ann, bob)
+        };
+        let path = t.0.join("db").join("auth").join("account-keys");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[byte] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let db = Database::open(t.0.join("db")).unwrap();
+        let signs_in = |who: &str| {
+            matches!(
+                db.auth().verify_password(who, PASSWORD),
+                Ok(PasswordCheck::Verified(_))
+            )
+        };
+        assert!(!signs_in("ann@example.com"), "{name}");
+        assert!(signs_in("bob@example.com"), "{name}");
+        // A later backup into the same directory refuses, so it keeps its
+        // whole copy; a first one into another directory is taken.
+        let copy = backup.join("base").join("auth").join("account-keys");
+        let whole = std::fs::read(&copy).unwrap();
+        assert!(matches!(
+            db.backup(&backup),
+            Err(nex_db::Error::Corrupt { .. })
+        ));
+        assert_eq!(std::fs::read(&copy).unwrap(), whole);
+        let _ = db.backup(&later).unwrap();
+        // A whole slot is never written over.
+        assert!(matches!(
+            db.auth().repair_data_key_slot(bob, &backup),
+            Err(nex_db::Error::Invalid { .. })
+        ));
+        assert_eq!(db.auth().repair_data_key_slot(ann, &backup).unwrap(), 0);
+        assert!(signs_in("ann@example.com"), "{name}");
+        assert!(signs_in("bob@example.com"), "{name}");
+        assert!(matches!(
+            db.auth().repair_data_key_slot(ann, &backup),
+            Err(nex_db::Error::Invalid { .. })
+        ));
+        // Whole again: both backups go on.
+        let _ = db.backup(&backup).unwrap();
+        let _ = db.backup(&later).unwrap();
+        drop(db);
+        let db = Database::open(t.0.join("db")).unwrap();
+        assert!(matches!(
+            db.auth().verify_password("ann@example.com", PASSWORD),
+            Ok(PasswordCheck::Verified(account)) if account == ann
+        ));
+        let mut key = [9u8; 32];
+        db.rekey(nex_db::Keys::secret(&mut key)).unwrap();
+    }
+}
+
+/// An account whose data key slot is damaged, with no backup to put it
+/// back from, is still erased by its id: its identifiers are free again and
+/// its rows are gone.
+#[test]
+fn test_an_account_whose_key_is_lost_is_erased_by_id() {
+    for (name, byte) in [("id", 16), ("sealed", 16 + 40)] {
+        let t = TempDir::new(&format!("erase-lost-{name}"));
+        let ann = {
+            let db = Database::open(&t.0).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+            let _ = db.auth().sign_up("bob@example.com", PASSWORD).unwrap();
+            ann
+        };
+        let path = t.0.join("auth").join("account-keys");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[byte] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let db = Database::open(&t.0).unwrap();
+        assert!(matches!(
+            db.auth().account(ann),
+            Err(nex_db::Error::Corrupt { .. })
+        ));
+        db.commit(|tx| tx.auth().erase_account(ann)).unwrap();
+        assert!(db.auth().account(ann).unwrap().is_none());
+        let again = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        assert_ne!(again, ann);
+        assert!(matches!(
+            db.auth()
+                .verify_password("bob@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Verified(_)
+        ));
+        // The damaged slot was the erased account's, its id damaged or its
+        // key: cleared either way, so the re-key goes on.
+        let mut key = [9u8; 32];
+        db.rekey(nex_db::Keys::secret(&mut key)).unwrap();
+    }
+}
+
+/// A backup whose own slot is damaged, or one taken before a re-key, is
+/// refused, naming why, and the live slot is left as it was.
+#[test]
+fn test_a_slot_is_not_put_back_from_a_bad_or_older_backup() {
+    let t = TempDir::new("repair-bad");
+    let (damaged, older) = (t.0.join("damaged"), t.0.join("older"));
+    let ann = {
+        let db = Database::open(t.0.join("db")).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let _ = db.backup(&older).unwrap();
+        let mut key = [9u8; 32];
+        db.rekey(nex_db::Keys::secret(&mut key)).unwrap();
+        let _ = db.backup(&damaged).unwrap();
+        ann
+    };
+    let flip = |path: std::path::PathBuf| {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[16 + 40] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+    };
+    flip(damaged.join("base").join("auth").join("account-keys"));
+    let live = t.0.join("db").join("auth").join("account-keys");
+    flip(live.clone());
+    let before = std::fs::read(&live).unwrap();
+    let mut key = [9u8; 32];
+    let db = Database::builder(t.0.join("db"))
+        .keys(nex_db::Keys::secret(&mut key))
+        .open()
+        .unwrap();
+    for (backup, why) in [
+        (&damaged, "the copy's slot for the account does not open"),
+        (
+            &older,
+            "the copy is under another key generation (taken before a re-key)",
+        ),
+    ] {
+        match db.auth().repair_data_key_slot(ann, backup) {
+            Err(nex_db::Error::Invalid { reason, .. }) => assert_eq!(reason, why),
+            other => panic!("{other:?}"),
+        }
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&live).unwrap(), before);
 }
 
 /// A re-key with one damaged data key slot fails before it changes

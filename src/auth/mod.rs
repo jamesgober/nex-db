@@ -1792,6 +1792,24 @@ impl AuthEngine {
         }
     }
 
+    /// Put back `account`'s damaged data key slot from the backup at
+    /// `backup` (its copy of this realm's data key file).
+    pub(crate) fn repair_data_key_slot(
+        &self,
+        account: AccountId,
+        root: &Path,
+        backup: &Path,
+    ) -> Result<u32> {
+        let keys = &self.unsealed()?.keys;
+        let file = keys.path();
+        // The file's place under the database directory, as the backup's
+        // base holds it: `auth/account-keys`, or a realm's own.
+        let rel = file
+            .strip_prefix(root)
+            .map_err(|_| Error::invalid("data key slot", "the data key file is not under auth"))?;
+        keys.repair_slot(account, &backup.join("base").join(rel))
+    }
+
     /// The account's record as a snapshot at `at` sees it.
     fn load_account_at(&self, account: AccountId, at: Seq) -> Result<Option<AccountRecord>> {
         let key = account_key(self.collection, account);
@@ -1827,6 +1845,43 @@ impl AuthEngine {
             )),
             None => Ok(None),
         }
+    }
+
+    /// True when `account`'s record is stored but its data key is gone or
+    /// its slot is damaged, so the record can never be read: the case in
+    /// which an erasure goes on by id.
+    fn data_key_lost(&self, account: AccountId) -> Result<bool> {
+        if self
+            .accounts
+            .get(account_key(self.collection, account))?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        match self.unsealed()?.keys.get(account) {
+            Ok(Some(_)) => Ok(false),
+            Ok(None) | Err(Error::Corrupt { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The digests of every identifier row that names `account`, found by
+    /// reading all of them: for an erasure whose record cannot be read.
+    /// Cost: one pass over the realm's identifier rows (an estimated 0.1 to
+    /// 0.3 s at 1,000,000 accounts), only on that path.
+    fn identifiers_naming(&self, account: AccountId) -> Result<Vec<[u8; 32]>> {
+        let start = store_key(self.collection, b'i', &[]);
+        let mut found = Vec::new();
+        for (key, value) in self.accounts.scan_prefix(&start)? {
+            if value.as_slice() == &account.as_bytes()[..] {
+                let digest = key
+                    .get(start.len()..)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| Error::corrupt("an identifier key", 0))?;
+                found.push(digest);
+            }
+        }
+        Ok(found)
     }
 
     /// The throttle keys of every identifier of `account`, from its stored
@@ -2305,6 +2360,34 @@ impl AuthEngine {
             .get(&account)
             .map(|t| t.until)
             .filter(|&until| until > now)
+    }
+
+    /// A password was set for `account` (its record at `key` becomes
+    /// `value`): its lock-outs end, by wrong passwords on the account and
+    /// on each identifier of the record before and after, and by wrong
+    /// codes. The day's count of wrong codes is kept (0.9.56): a reset
+    /// gives no new guesses at the second factor, so someone who holds the
+    /// mailbox but not the factor still has the day's 30 at most.
+    fn password_set(&self, account: AccountId, key: &[u8], value: &[u8]) {
+        self.end_code_lockout(*account.as_bytes());
+        self.clear_failures(*account.as_bytes());
+        for by in self.identifier_throttles(account, key, value) {
+            self.clear_failures(by);
+        }
+    }
+
+    /// End `account`'s lock-out by wrong codes and the count toward the
+    /// next one, keeping the day's count.
+    fn end_code_lockout(&self, account: [u8; 16]) {
+        if let Some(entry) = self
+            .code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&account)
+        {
+            entry.count = 0;
+            entry.until = 0;
+        }
     }
 
     /// An accepted code: the account's count of wrong codes starts again.
@@ -3701,11 +3784,7 @@ impl AuthEngine {
                     // record is replaced, so both its old and its new
                     // identifiers are cleared.
                     if *what == UPDATE_PASSWORD || *what == UPDATE_SEVERAL {
-                        self.clear_code_failures(*account.as_bytes());
-                        self.clear_failures(*account.as_bytes());
-                        for by in self.identifier_throttles(*account, &key, value) {
-                            self.clear_failures(by);
-                        }
+                        self.password_set(*account, &key, value);
                     }
                     self.versions
                         .record(&key, seq, Some(value), || Ok(self.accounts.get(&key)?))?;
@@ -3868,6 +3947,18 @@ impl AuthEngine {
                 } => {
                     self.epochs.raise(account, epoch);
                     self.sessions.raise(account, epoch, at_ms);
+                }
+                // Again here, for a replay whose store already holds this
+                // commit but whose session checkpoint is older and brought
+                // a lock-out back (a crash between the two saves of a
+                // checkpoint); live, the store part above did it already.
+                Op::UpdateAccount {
+                    account,
+                    what,
+                    value,
+                    ..
+                } if what == UPDATE_PASSWORD || what == UPDATE_SEVERAL => {
+                    self.password_set(account, &account_key(self.collection, account), value);
                 }
                 Op::CreateAccount { .. }
                 | Op::CreateSealedAccount { .. }
@@ -4053,7 +4144,19 @@ impl Engine for AuthEngine {
         let auth_dir = self.dir.parent().unwrap_or(&self.dir);
         out.file(&self.sessions_file)?;
         out.file(&auth_dir.join(audit::AUDIT_FILE))?;
-        out.keys(&auth_dir.join(KEYS_FILE))?;
+        let path = auth_dir.join(KEYS_FILE);
+        match self.unsealed() {
+            Ok(unsealed) => {
+                let keys = unsealed.keys.clone();
+                out.keys(&path, &|old| keys.backup_bytes(old))?;
+            }
+            // Sealed: no key to check the slots with, so the file is
+            // copied as it is.
+            Err(Error::Sealed) => out.keys(&path, &|_| {
+                std::fs::read(&path).map_err(|e| Error::storage("reading the data key file", e))
+            })?,
+            Err(e) => return Err(e),
+        }
         crate::engine::dump_store(&self.accounts, &self.dir, out)
     }
 
@@ -6772,10 +6875,24 @@ impl LocalTx<'_, '_> {
         if self.staged.accounts.contains(&account) {
             return Err(Error::invalid("account", "created in this transaction"));
         }
-        let Some(record) = self.record(account)? else {
-            return Err(Error::invalid("account", "no such account"));
+        // A record whose data key is lost can never be read again, and is
+        // still erased, by id: its identifier rows are found by reading
+        // them all, as the record that lists them cannot be opened.
+        let identifiers: Vec<[u8; 32]> = match self.record(account) {
+            Ok(Some(record)) => record.all_identifiers().copied().collect(),
+            Ok(None) => return Err(Error::invalid("account", "no such account")),
+            Err(err @ Error::Corrupt { .. }) => {
+                if !engine.data_key_lost(account)? {
+                    return Err(err);
+                }
+                // A slot whose account id was damaged names no account
+                // and is never destroyed by the erasure: cleared now, by
+                // the sealed key that still opens with this account.
+                engine.unsealed()?.keys.clear_damaged(account)?;
+                engine.identifiers_naming(account)?
+            }
+            Err(err) => return Err(err),
         };
-        let identifiers: Vec<[u8; 32]> = record.all_identifiers().copied().collect();
         // Nothing else this work staged for the account lands.
         self.staged.ops.retain(|op| match op {
             StagedOp::IssueSession { session, .. } => session.account != account,
@@ -9066,6 +9183,41 @@ impl Auth<'_> {
             .commit(|tx| tx.auth_of(self.engine.collection()).redeem(token, purpose))
     }
 
+    /// Put back the data key of `account` from the backup at `backup`,
+    /// when its slot in the data key file is damaged (0.9.56; see
+    /// `docs/RECOVERY.md`, "A damaged slot in the data key file"). Returns
+    /// the slot's number. The backup must be one taken since the last
+    /// re-key, while the slot was whole (any backup taken before the
+    /// damage).
+    ///
+    /// Before anything is written it checks that the backup's slot names
+    /// `account` and opens under the current file key, that the live slot
+    /// of that number is damaged (it does not open), and that no other
+    /// live slot names `account`. Only that slot is written; it is synced
+    /// and read back. Nothing else is taken from the backup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] (`data key slot`) when a check fails, naming
+    /// which; with split auth, open the database without it to repair;
+    /// [`Error::Sealed`] while sealed; storage errors.
+    pub fn repair_data_key_slot(
+        &self,
+        account: AccountId,
+        backup: impl AsRef<std::path::Path>,
+    ) -> Result<u32> {
+        match self.engine {
+            AuthRef::Local(engine) => {
+                engine.repair_data_key_slot(account, self.db.path(), backup.as_ref())
+            }
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(_) => Err(Error::invalid(
+                "data key slot",
+                "repaired with the database opened without split auth",
+            )),
+        }
+    }
+
     /// The account, or `None` when it does not exist: its standing (as
     /// [`standing`](Self::standing) reads it), when it was created, and its
     /// roles. Never a credential or an identifier.
@@ -10340,7 +10492,8 @@ mod tests {
         let held = hashing.take(1, wait).unwrap();
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| hashing.take(1, wait).map(drop).is_ok());
-            while hashing.lock().waiting == 0 {
+            // Until it waits, or has given up (a failure, not a hang).
+            while hashing.lock().waiting == 0 && !waiter.is_finished() {
                 std::thread::yield_now();
             }
             drop(held);
@@ -10359,7 +10512,7 @@ mod tests {
             let waiters: Vec<_> = (0..2)
                 .map(|_| scope.spawn(|| hashing.take(1, wait).map(drop).is_ok()))
                 .collect();
-            while hashing.lock().waiting < 2 {
+            while hashing.lock().waiting < 2 && !waiters.iter().any(|w| w.is_finished()) {
                 std::thread::yield_now();
             }
             let started = std::time::Instant::now();
@@ -10623,6 +10776,63 @@ mod tests {
             age(auth);
             self.check(auth, true, path);
         }
+    }
+
+    /// A password set ends a lock-out also when a crash between the two
+    /// saves of a checkpoint (the account store, then the session
+    /// checkpoint) leaves an older session checkpoint that holds the
+    /// lock-out: the replay skips the store part of the reset, which the
+    /// store holds, and still ends the lock-out the checkpoint brought back.
+    #[test]
+    fn test_a_reset_ends_a_lock_out_an_older_checkpoint_brings_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-reset-replay-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let old = dir.with_extension("ckpt");
+        let file = {
+            let db = crate::open(&dir).unwrap();
+            let ann = db
+                .auth()
+                .sign_up("ann@example.com", "the first password")
+                .unwrap();
+            for _ in 0..10 {
+                let _ = db
+                    .auth()
+                    .verify_password("ann@example.com", "wrong")
+                    .unwrap();
+            }
+            let locked = |db: &Database| {
+                matches!(
+                    db.auth()
+                        .verify_password("ann@example.com", "the second password")
+                        .unwrap(),
+                    PasswordCheck::LockedOut { .. }
+                )
+            };
+            assert!(locked(&db));
+            let engine = local_engine(&db.auth());
+            engine
+                .save_sessions(engine.sessions_through.load(Ordering::Acquire))
+                .unwrap();
+            let _ = std::fs::copy(&engine.sessions_file, &old).unwrap();
+            let hashed = db.auth().hash_password("the second password").unwrap();
+            db.auth().set_password(ann, &hashed).unwrap();
+            assert!(!locked(&db));
+            engine.sessions_file.clone()
+        };
+        let _ = std::fs::copy(&old, &file).unwrap();
+        let db = crate::open(&dir).unwrap();
+        assert!(matches!(
+            db.auth()
+                .verify_password("ann@example.com", "the second password")
+                .unwrap(),
+            PasswordCheck::Verified(_)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&old).unwrap();
     }
 
     /// A database at `dir` with a backup at `before` taken before any

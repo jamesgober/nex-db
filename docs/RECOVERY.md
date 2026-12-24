@@ -188,8 +188,8 @@ file", at the slot's number) and changes nothing. The cause is damage to
 
 ### What to do
 
-- Keep the database running. Other accounts, listings, backups, and
-  replicas carry on as before.
+- Keep the database running. Other accounts, listings, and replicas carry
+  on as before.
 - Do not re-key. It refuses and changes nothing.
 - Do not copy an older data key file over the live one, from a backup or
   from anywhere else. The file holds the key of every account: an older copy
@@ -198,15 +198,39 @@ file", at the slot's number) and changes nothing. The cause is damage to
   undoes those erasures. Restoring an older backup of the whole database
   does the same to the accounts made or erased after it, and loses the
   commits made since.
-- Keep taking backups. A backup copies the file as it is, so nothing gets
-  worse, and backups from before the damage hold the slot as it was.
+- Keep the backups from before the damage: they hold the slot as it was.
+  Since 0.9.56 a later backup into one of those directories refuses with
+  `Corrupt` ("a slot of the data key file") rather than replace its whole
+  copy with the damaged one. Take new backups into a new directory until
+  the slot is back; a first backup copies the file as it is.
 
-### What stays open
+### Putting the slot back
 
-The damaged account cannot sign in, be changed, or be erased, and the
-re-key waits. A later version adds a call that puts back one slot from a
-backup, after checking that the slot belongs to the same account and opens
-under the current file key.
+Until the slot is put back, the damaged account cannot sign in or be
+changed, and the re-key waits. Since 0.9.56,
+`db.auth().repair_data_key_slot(account, backup)` puts back that one slot
+from a backup taken before the damage (and after the last re-key):
+
+```rust,ignore
+let slot = db.auth().repair_data_key_slot(account, "/backups/nightly")?;
+```
+
+For another realm, call it on `db.auth_realm(name)?`. With split auth,
+open the database without it for the repair.
+
+Before it writes anything it checks that the backup's copy of the file is
+under the same key generation, that its slot names the account and opens
+under the current file key, that the live slot of that number is damaged,
+and that no other live slot names the account. Any failed check answers
+`Invalid` ("data key slot", naming the check) and changes nothing. Only the
+one slot is written; it is synced and read back. Nothing else comes from the
+backup, so accounts made or erased since are untouched.
+
+If no backup holds the slot whole, the account's records cannot be read
+again, and it can still be erased by its id (`erase_account`): its
+identifiers are free again, its rows are gone, and its slot is cleared,
+also one whose account id was damaged (its sealed key still opens with the
+account). The re-key goes on after that.
 
 ## Other errors that keep the database closed
 

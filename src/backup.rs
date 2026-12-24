@@ -626,12 +626,22 @@ impl BackupSink for Sink<'_> {
         Ok(())
     }
 
-    fn keys(&mut self, path: &Path) -> Result<()> {
+    fn keys(&mut self, path: &Path, read: crate::engine::KeysRead<'_>) -> Result<()> {
         if !path.exists() {
             return Ok(());
         }
         let rel = relative(self.root, path)?;
-        copy_synced(path, &under(&self.base, &rel))?;
+        let to = under(&self.base, &rel);
+        let old = match fs::read(&to) {
+            Ok(old) => Some(old),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::storage("reading a backup's data key file", e)),
+        };
+        let bytes = read(old.as_deref())?;
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
+        }
+        nfs::write_atomic(&to, &bytes)?;
         if !self.items.iter().any(|(_, r)| *r == rel) {
             self.items.push((ITEM_KEYS, rel));
         }

@@ -646,15 +646,21 @@ pub(crate) trait Engine: Send + Sync {
     }
 }
 
+/// Gives a data key file's bytes for a backup, checked against the
+/// backup's copy from an earlier backup when there is one.
+pub(crate) type KeysRead<'a> = &'a dyn Fn(Option<&[u8]>) -> Result<Vec<u8>>;
+
 /// Where an engine's files go in a backup.
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 pub(crate) trait BackupSink {
     /// A file, copied as it is.
     fn file(&mut self, path: &Path) -> Result<()>;
     /// A file copied again by every later backup into the same directory:
-    /// one that changes outside the log (data keys).
+    /// one that changes outside the log (data keys). `read` gives its
+    /// bytes, given the backup's copy from an earlier backup (`Some`) to
+    /// check them against.
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
-    fn keys(&mut self, path: &Path) -> Result<()>;
+    fn keys(&mut self, path: &Path, read: KeysRead<'_>) -> Result<()>;
     /// The contents of the store in `dir`: every key and value.
     fn store(
         &mut self,
@@ -796,7 +802,7 @@ pub(crate) trait Registry {
 mod dump_tests {
     use std::path::{Path, PathBuf};
 
-    use super::{BackupSink, DUMP_PAGE_BYTES, dump_store};
+    use super::{BackupSink, DUMP_PAGE_BYTES, KeysRead, dump_store};
     use crate::Result;
 
     /// Keeps what a dump wrote.
@@ -807,7 +813,7 @@ mod dump_tests {
         fn file(&mut self, _path: &Path) -> Result<()> {
             Ok(())
         }
-        fn keys(&mut self, _path: &Path) -> Result<()> {
+        fn keys(&mut self, _path: &Path, _read: KeysRead<'_>) -> Result<()> {
             Ok(())
         }
         fn store(

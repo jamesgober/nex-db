@@ -580,6 +580,218 @@ impl DataKeys {
         Ok(())
     }
 
+    /// Put back `account`'s slot from `from`, a copy of this file (from a
+    /// backup), when the live slot is damaged (0.9.56). Refused, changing
+    /// nothing, unless: the copy is under the same key generation; it has
+    /// a slot for `account` that opens under the current file key with
+    /// the account as associated data; the live slot of that number does
+    /// not open (damaged), and no other live slot names `account`. The one
+    /// slot is written, synced, and read back. Returns its number.
+    pub(crate) fn repair_slot(&self, account: AccountId, from: &Path) -> Result<u32> {
+        let refused = |why: &'static str| Error::invalid("data key slot", why);
+        let copy =
+            Zeroizing::new(std::fs::read(from).map_err(io("reading the copied data key file"))?);
+        let mut inner = self.lock();
+        let header = copy
+            .get(..HEADER)
+            .ok_or_else(|| refused("the copy is not a data key file"))?;
+        if &header[..8] != MAGIC || header[10..12] != (SLOT as u16).to_le_bytes() {
+            return Err(refused("the copy is not a data key file"));
+        }
+        let generation = match u16::from_le_bytes([header[8], header[9]]) {
+            FORMAT => 0,
+            FORMAT_GENERATION => {
+                u32::from_le_bytes([header[12], header[13], header[14], header[15]])
+            }
+            _ => return Err(refused("the copy is not a data key file")),
+        };
+        if generation != inner.generation {
+            return Err(refused(
+                "the copy is under another key generation (taken before a re-key)",
+            ));
+        }
+        let keys = self.keys();
+        let key = keys.of(inner.generation)?;
+        let opens = |slot: &[u8]| {
+            slot[..16] == account.as_bytes()[..]
+                && Crypt::xchacha20_poly1305()
+                    .decrypt_with_aad(&key[..], &slot[24..24 + SEALED], account.as_bytes())
+                    .map(Zeroizing::new)
+                    .is_ok_and(|plain| plain.len() == 32)
+        };
+        let found = copy[HEADER..]
+            .chunks_exact(SLOT)
+            .enumerate()
+            .find(|(_, slot)| slot[..16] == account.as_bytes()[..]);
+        let Some((n, good)) = found else {
+            return Err(refused("the copy holds no key for the account"));
+        };
+        if !opens(good) {
+            return Err(refused("the copy's slot for the account does not open"));
+        }
+        let n = u32::try_from(n).map_err(|_| refused("the copy is not a data key file"))?;
+        if let Some(&(live, _)) = inner.slots.get(&account) {
+            if live != n {
+                return Err(refused("the account's live slot has another number"));
+            }
+        }
+        let at = (HEADER + n as usize * SLOT) as u64;
+        let mut current = [0u8; SLOT];
+        if n < inner.count {
+            let file = inner.file(&self.path)?;
+            file.seek(SeekFrom::Start(at))
+                .and_then(|_| file.read_exact(&mut current))
+                .map_err(io("reading a data key"))?;
+        } else {
+            return Err(refused("the live file has no slot of that number"));
+        }
+        if current.iter().all(|b| *b == 0) {
+            return Err(refused("the live slot is free (erased, or never written)"));
+        }
+        if opens(&current) {
+            return Err(refused("the live slot is not damaged"));
+        }
+        // A damaged account id may name another account: never one that
+        // holds a slot of its own elsewhere.
+        let named =
+            AccountId::from_bytes(current[..16].try_into().map_err(|_| refused("damaged"))?);
+        if named != account && inner.slots.get(&named).is_some_and(|&(m, _)| m != n) {
+            return Err(refused("the live slot names another account's"));
+        }
+        let mut slot = [0u8; SLOT];
+        slot.copy_from_slice(good);
+        let file = inner.file(&self.path)?;
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.write_all(&slot))
+            .and_then(|()| file.sync_data())
+            .map_err(io("writing a data key"))?;
+        let mut back = [0u8; SLOT];
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut back))
+            .map_err(io("reading a data key"))?;
+        if back != slot || !opens(&back) {
+            return Err(Error::corrupt(
+                "a data key slot (written back, it reads differently)",
+                u64::from(n),
+            ));
+        }
+        drop(keys);
+        if named != account {
+            let _ = inner.slots.remove(&named);
+        }
+        let created = u64::from_le_bytes(slot[16..24].try_into().map_err(|_| refused("damaged"))?);
+        let _ = inner.slots.insert(account, (n, created));
+        let _ = inner.cache.remove(&account);
+        if let Some(changed) = inner.changed.as_mut() {
+            let _ = changed.insert(n);
+        }
+        Ok(n)
+    }
+
+    /// The file's bytes for a backup, read under the lock so no slot is
+    /// caught half written. With `old`, the backup's copy from an earlier
+    /// backup, every slot that differs from it must be free or open under
+    /// the file key with the account it names (all of them after a
+    /// re-key): a slot damaged since is refused, so the backup keeps its
+    /// whole copy, the one a repair takes it from (0.9.56). Cost: one
+    /// compare of the two files and one AEAD open per changed slot (the
+    /// accounts made since the last backup; every account once after a
+    /// re-key, an estimated 1 to 2 s at 1,000,000).
+    pub(crate) fn backup_bytes(&self, old: Option<&[u8]>) -> Result<Vec<u8>> {
+        let mut inner = self.lock();
+        let mut bytes = Vec::new();
+        let file = inner.file(&self.path)?;
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut bytes))
+            .map_err(io("reading the data key file"))?;
+        let Some(old) = old else {
+            return Ok(bytes);
+        };
+        let keys = self.keys();
+        let key = keys.of(inner.generation)?;
+        let same_header = old.get(..HEADER) == bytes.get(..HEADER);
+        let body = bytes
+            .get(HEADER..)
+            .ok_or_else(|| Error::corrupt("the data key file", 0))?;
+        for (n, slot) in body.chunks_exact(SLOT).enumerate() {
+            let at = HEADER + n * SLOT;
+            if same_header && old.get(at..at + SLOT) == Some(slot) {
+                continue;
+            }
+            if slot.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let opens = Crypt::xchacha20_poly1305()
+                .decrypt_with_aad(&key[..], &slot[24..24 + SEALED], &slot[..16])
+                .map(Zeroizing::new)
+                .is_ok();
+            if !opens {
+                return Err(Error::corrupt(
+                    "a slot of the data key file (damaged: this backup is not taken, so the backup directory keeps its whole copy; see docs/RECOVERY.md)",
+                    n as u64,
+                ));
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Clear the slot of `account` whose account id is damaged: one that
+    /// names another account (or none) but whose sealed key opens with
+    /// `account`, which it was sealed with. For an erasure of an account
+    /// whose key is lost. Cost: an AEAD open per slot not mapped to a
+    /// live account (an estimated 1 to 2 s at 1,000,000, only then).
+    pub(crate) fn clear_damaged(&self, account: AccountId) -> Result<()> {
+        let mut inner = self.lock();
+        if inner.slots.contains_key(&account) {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        let file = inner.file(&self.path)?;
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut bytes))
+            .map_err(io("reading the data key file"))?;
+        let keys = self.keys();
+        let key = keys.of(inner.generation)?;
+        let found = bytes
+            .get(HEADER..)
+            .unwrap_or_default()
+            .chunks_exact(SLOT)
+            .position(|slot| {
+                slot[..16] != account.as_bytes()[..]
+                    && slot.iter().any(|b| *b != 0)
+                    && Crypt::xchacha20_poly1305()
+                        .decrypt_with_aad(&key[..], &slot[24..24 + SEALED], account.as_bytes())
+                        .map(Zeroizing::new)
+                        .is_ok()
+            });
+        drop(keys);
+        let Some(n) = found else {
+            return Ok(());
+        };
+        let n = u32::try_from(n).map_err(|_| Error::corrupt("the data key file", 0))?;
+        let named = AccountId::from_bytes(
+            bytes[HEADER + n as usize * SLOT..][..16]
+                .try_into()
+                .map_err(|_| Error::corrupt("the data key file", 0))?,
+        );
+        let at = (HEADER + n as usize * SLOT) as u64;
+        let file = inner.file(&self.path)?;
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.write_all(&[0u8; SLOT]))
+            .and_then(|()| file.sync_data())
+            .map_err(io("destroying a data key"))?;
+        if let Some(changed) = inner.changed.as_mut() {
+            let _ = changed.insert(n);
+        }
+        if inner.slots.get(&named).is_some_and(|&(m, _)| m == n) {
+            let _ = inner.slots.remove(&named);
+        }
+        inner.free.push(n);
+        Ok(())
+    }
+
     /// Destroy the key of `account`: its slot is overwritten with zeros and
     /// synced. Nothing to do when it has none.
     pub(crate) fn destroy(&self, account: AccountId) -> Result<()> {

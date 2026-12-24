@@ -329,8 +329,8 @@ impl Engines {
     #[cfg(feature = "auth")]
     /// Unseal every realm with `root`. `undo` for a seal that failed, where
     /// realms may still hold their keys; else a failure seals again the
-    /// realms it unsealed (0.9.56; before, they kept their keys while the
-    /// database stayed sealed).
+    /// realms it unsealed, so none holds its keys while the database is
+    /// sealed.
     fn unseal_with(&self, root: keys::Root, undo: bool) -> Result<()> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         let done = self

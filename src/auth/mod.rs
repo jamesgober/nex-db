@@ -2452,11 +2452,9 @@ impl AuthEngine {
         held.into_iter().collect()
     }
 
-    /// Take a password-hashing slot, or fail with [`Error::Busy`].
     /// A password-hashing slot. With every slot taken, a caller waits up
     /// to [`HASH_WAIT`] for one, behind at most two waiting per slot; past
-    /// either, `Busy` (0.9.56; before, `Busy` at once, so a short burst of
-    /// sign-ins failed that a moment's wait would have served).
+    /// either, [`Error::Busy`].
     fn hashing_slot(&self) -> Result<HashingSlot<'_>> {
         self.hashing.take(self.max_hashing, HASH_WAIT)
     }
@@ -5835,9 +5833,8 @@ impl AuthTx<'_, '_> {
     /// Make a challenge to sign in with a passkey: give it to
     /// `navigator.credentials.get`, then pass what it returns to
     /// [`Auth::verify_passkey`]. It works once, within five minutes, and
-    /// stages nothing: since 0.9.56 a challenge is not stored, so asking
-    /// for many fills nothing (before, they shared 10,000 places, and a
-    /// stranger asking for more pushed out the oldest).
+    /// stages nothing: a challenge is not stored, so asking for many fills
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -6109,8 +6106,7 @@ impl AuthTx<'_, '_> {
 impl LocalTx<'_, '_> {
     /// True when `account` is in the store and this work has not erased
     /// it: a key, device, or token made after an erasure in the same commit
-    /// is refused as for any missing account (0.9.56; before, it was
-    /// written for the erased account).
+    /// is refused as for any missing account.
     fn live_account(&self, account: AccountId) -> Result<bool> {
         Ok(!self.erased_here(account) && self.staged.engine.account_exists(account)?)
     }

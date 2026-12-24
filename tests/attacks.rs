@@ -632,12 +632,9 @@ fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
     ));
 }
 
-/// Attack: with write access to the directory but no key, point another
-/// account's identifier rows (kept in the clear) at the administrator's
-/// account, then sign in, reset a password, or sign in through the linked
-/// identity with that identifier. Stopped by the account's sealed record,
-/// which lists its identifiers: a row naming an account that does not list
-/// it is refused as `Corrupt` on every lookup (0.9.56).
+/// An identifier row (kept in the clear) that names an account whose sealed
+/// record does not list it is refused as `Corrupt` on every lookup: a
+/// sign-in, a single-use token, and a sign-in through a linked identity.
 #[test]
 fn test_an_identifier_row_pointed_at_another_account_is_refused() {
     let dir = TempDir::new("moved-identifier");

@@ -205,9 +205,8 @@ impl SessionSpec {
     }
 
     /// The idle limit in ms, 0 for none. At most one below the mark of a
-    /// single-use token (since 0.9.56; before, `idle(Duration::MAX)` made a
-    /// session that was neither listed nor counted, so it could not be
-    /// ended by its id).
+    /// single-use token, so every session is listed, counted, and can be
+    /// ended by its id.
     pub(crate) fn idle_ms(&self) -> u64 {
         self.idle.map_or(0, |d| {
             u64::try_from(d.as_millis())

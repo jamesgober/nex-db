@@ -1284,7 +1284,7 @@ made one, as in embedded mode, and both processes wipe every frame (which
 carries passwords, tokens, and secrets) once it is sent or handled. A request
 waits at most two minutes for its answer, and one whose time grows with the
 data one hour: opening the auth stores, a checkpoint, backup, compaction
-(since 0.9.56; before, a long compaction ended the auth process), seal,
+(since 0.9.56), seal,
 unseal, re-key, or audit export. Past that the auth process is ended and
 writes stop, as below. Since 0.9.56 a request carries no value longer than
 the auth process accepts for it (it sends one the auth process answers the

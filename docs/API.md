@@ -921,11 +921,24 @@ What it does not do:
   SSDs (wear levelling), copy-on-write filesystems, or disks with
   snapshots, and backups of the machine may hold copies of it.
 
-After a key may have leaked, a re-key protects what is written from then
-on: once it finishes, nothing the database reads is under the old key. It
-does not protect copies taken before it. Destroy backups taken under the
-old key, or restore each into a new directory and re-key it, and treat any
-snapshot or machine backup that holds the old key file as holding the key.
+**After a root key may have leaked,** a re-key alone is not enough.
+
+A re-key replaces the root key and the keys derived from it. It does not
+replace each account's data key: it seals the same one again. Someone who
+has the old root key and an old copy of `auth/account-keys` can still open
+the password hashes, second-factor secrets, and recovery codes of those
+accounts in any copy of the files made later. If they can write the files,
+they can also change them.
+
+1. Stop the leak first: move the database to a place the old key's holder
+   cannot reach, with new credentials for the machine and for its backups.
+2. Re-key. Use a source outside the database's directory.
+3. Sign everyone out and revoke API keys.
+4. Have every user set a new password, set up the second factor again, and
+   make new recovery codes.
+5. Start a new backup in a new directory. Destroy backups made under the old
+   key, or keep them as if they held the key.
+6. Keep every later copy of the files as secret as the key itself.
 
 The cost on the hot paths: an auth commit reads one more atomic value, and a
 replica reads one key id per auth part of a shipped commit. The re-key

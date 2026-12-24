@@ -6,7 +6,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
-## [0.9.55] - 2026-12-23
+## [0.9.55] - 2026-12-24
 
 A security release. Sign-in gains limits on second-factor guessing and closes races in which a session outlived a password change. API keys stop when their account is suspended or banned. More removals stay removed after a restore. One account's listings no longer block everyone's. Upgrade.
 
@@ -54,6 +54,7 @@ A security release. Sign-in gains limits on second-factor guessing and closes ra
 - `account(id)` and the calls that read an account record answer `Corrupt` when the account's data key slot is damaged.
 - `rekey` fails with `Corrupt` when a data key slot is damaged, before it changes anything.
 - `RealmPolicy::listing_budget` is items a minute per account listed, and also how many accounts may be listed a minute.
+- The re-key guide now says what else to do after a leak.
 - `docs/RECOVERY.md`: what to do about a damaged slot in the data key file, and why an older copy of that file must never be put over the live one.
 - `docs/API.md`: split auth is not yet ready for production use; an idempotency key should name the account it acts for; `serve_auth_process` does not belong in a program that runs with raised privileges.
 

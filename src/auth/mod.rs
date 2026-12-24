@@ -2375,7 +2375,7 @@ impl AuthEngine {
         let now = now_ms();
         // No epoch lookup: signing an account out everywhere turns its
         // sessions into tombstones when the commit applies.
-        let validation = match self.sessions.get_seen(&digest) {
+        let validation = match self.sessions.get_seen_at(&digest, now) {
             None => Validation::Unknown,
             Some((Slot::Decoy, ..)) => return Ok((Validation::Unknown, true)),
             Some((Slot::Revoked(reason), ..)) => Validation::Revoked { reason },
@@ -2423,7 +2423,7 @@ impl AuthEngine {
         };
         let digest = self.token_digest(&random)?;
         let now = now_ms();
-        match self.sessions.get_seen(&digest) {
+        match self.sessions.get_seen_at(&digest, now) {
             Some((Slot::Decoy, ..)) => Ok((None, true)),
             Some((Slot::Live(session), seen, _))
                 if session.bound.is_some() && in_time(&session, seen, now) =>
@@ -2464,7 +2464,7 @@ impl AuthEngine {
             return Ok((Validation::Malformed, None));
         };
         let digest = self.token_digest(&random)?;
-        let (session, place) = match self.sessions.get_seen(&digest) {
+        let (session, place) = match self.sessions.get_seen_at(&digest, now) {
             None => return Ok((Validation::Unknown, None)),
             Some((Slot::Decoy, ..)) => {
                 return Ok((Validation::Unknown, Some(SecurityEvent::DecoyPresented)));
@@ -4784,8 +4784,10 @@ impl CodeThrottle {
 /// Whether `session`, last used at `seen`, is still in time at `now`: before
 /// its absolute expiry and within its idle limit. The one rule `validate` and
 /// `rotate` share.
+/// True when `session`, last used at `seen`, holds at `now`. A last use
+/// after `now` counts as now: `SessionTable::get_seen_at` moves it back.
 fn in_time(session: &Session, seen: u64, now: u64) -> bool {
-    now < session.expires_ms && (session.idle_ms == 0 || now.saturating_sub(seen) < session.idle_ms)
+    now < session.expires_ms && (session.idle_ms == 0 || now - seen.min(now) < session.idle_ms)
 }
 
 /// The mark of a stored credential: whether it is still the one a check
@@ -6561,7 +6563,7 @@ impl LocalTx<'_, '_> {
             .transpose()?
             .and_then(|digest| {
                 self.staged.note(session_key(&digest));
-                match engine.sessions.get_seen(&digest) {
+                match engine.sessions.get_seen_at(&digest, now) {
                     Some((Slot::Live(session), seen, _))
                         if in_time(&session, seen, now)
                             && session.epoch == self.epoch(session.account)
@@ -10159,6 +10161,57 @@ mod tests {
             // The bound session ends: format 2 again.
             assert!(db.auth().revoke(&bound).unwrap());
             assert_eq!(checkpoint_format(engine), SESSIONS_FORMAT);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A last use after now (the clock went forward, then back) counts as
+    /// now and is moved back by the read, so the idle limit runs from now;
+    /// and the longest idle limit still makes a session that is listed and
+    /// can be ended by its id.
+    #[test]
+    fn test_a_last_use_after_now_is_moved_back_on_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-idle-ahead-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::open(&dir).unwrap();
+            let pw = db.auth().hash_password("pw").unwrap();
+            let ann = db.auth().create_account("ann@example.com", &pw).unwrap();
+            #[allow(irrefutable_let_patterns)]
+            let AuthRef::Local(engine) = db.auth().engine else {
+                unreachable!("an embedded database")
+            };
+            let spec = SessionSpec::web().idle(Duration::from_secs(60));
+            let token = db.auth().issue_session(ann, spec).unwrap();
+            let digest = engine
+                .token_digest(&token::parse(token.as_str()).unwrap())
+                .unwrap();
+            let (_, _, place) = engine.sessions.get_seen(&digest).unwrap();
+            // Used while the clock read an hour ahead.
+            engine.sessions.touch(place, now_ms() + 3_600_000);
+            assert!(matches!(
+                db.auth().validate(&token).unwrap(),
+                Validation::Valid(_)
+            ));
+            let (Slot::Live(session), seen, _) = engine.sessions.get_seen(&digest).unwrap() else {
+                panic!("a live session");
+            };
+            let now = now_ms();
+            assert!(seen <= now);
+            assert!(in_time(&session, seen, now + 59_000));
+            assert!(!in_time(&session, seen, now + 61_000));
+
+            let lasting = SessionSpec::web().idle(Duration::MAX);
+            let _kept = db.auth().issue_session(ann, lasting).unwrap();
+            let listed = db.auth().sessions(ann).unwrap();
+            assert_eq!(listed.len(), 2);
+            for info in listed {
+                assert!(db.auth().revoke_session(ann, info.id()).unwrap());
+            }
+            assert!(db.auth().sessions(ann).unwrap().is_empty());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

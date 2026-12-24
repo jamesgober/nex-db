@@ -582,6 +582,19 @@ impl SessionTable {
         Some((self.fill(digest, slot), found.aux, Place(found.at)))
     }
 
+    /// As [`get_seen`](Self::get_seen), the last use at most `now_ms`: one
+    /// after it (the clock went forward, then back) is moved back to
+    /// `now_ms`, so an idle limit runs from now and not from that later
+    /// time. One compare; the store only when the clock went back.
+    pub(crate) fn get_seen_at(&self, digest: &[u8; 32], now_ms: u64) -> Option<(Slot, u64, Place)> {
+        let (slot, seen, place) = self.get_seen(digest)?;
+        if seen > now_ms {
+            self.table.lower_aux(place.0, now_ms);
+            return Some((slot, now_ms, place));
+        }
+        Some((slot, seen, place))
+    }
+
     /// True when the bound session `digest` has a proof that holds at
     /// `now_ms`.
     pub(crate) fn proven(&self, digest: &[u8; 32], now_ms: u64) -> bool {
@@ -826,7 +839,15 @@ impl SessionTable {
             let Some((digest, found)) = self.table.read_at(at) else {
                 continue;
             };
-            let when = deadline(&found.words, found.aux);
+            // A last use after now (the clock went forward, then back) is
+            // moved back to now, as `get_seen_at` does.
+            let seen = if found.aux > now_ms {
+                self.table.lower_aux(at, now_ms);
+                now_ms
+            } else {
+                found.aux
+            };
+            let when = deadline(&found.words, seen);
             if when <= now_ms {
                 match kind(&found.words) {
                     KIND_LIVE => w.unindex(account_of(&found.words), at),
@@ -1125,6 +1146,38 @@ mod tests {
         // Due 3 s after creation, but used at 2.5 s: kept until 5.5 s.
         assert_eq!(table.reclaim(4_000), 0);
         assert_eq!(table.reclaim(5_499), 0);
+        assert_eq!(table.reclaim(6_000), 1);
+    }
+
+    /// A last use after now (the clock went forward, then back) is moved
+    /// back to now, by the sweep and by a read, so the idle limit runs from
+    /// now.
+    #[test]
+    fn test_a_last_use_after_now_is_moved_back_by_the_sweep() {
+        let table = table();
+        let idle = Session {
+            id: SessionId::NONE,
+            idle_ms: 3_000,
+            expires_ms: 1_000_000,
+            ..session()
+        };
+        table.insert(digest(1), idle, 0).unwrap();
+        let (_, _, place) = table.get_seen(&digest(1)).unwrap();
+        // Used at 6 s while the clock read 1.5 s ahead; the sweep at 4.5 s
+        // (due 3 s after creation, the next whole tick) moves it back.
+        table.touch(place, 6_000);
+        assert_eq!(table.reclaim(4_500), 0);
+        assert_eq!(table.get_seen(&digest(1)).unwrap().1, 4_500);
+        assert_eq!(table.reclaim(7_000), 0);
+        assert_eq!(table.reclaim(9_000), 1);
+        // Used a minute ahead, then read at 3 s: the read moves it back.
+        table.insert(digest(2), idle, 0).unwrap();
+        let (_, _, place) = table.get_seen(&digest(2)).unwrap();
+        table.touch(place, 63_001);
+        assert_eq!(table.get_seen_at(&digest(2), 3_000).unwrap().1, 3_000);
+        assert_eq!(table.get_seen(&digest(2)).unwrap().1, 3_000);
+        assert_eq!(table.get_seen_at(&digest(2), 5_000).unwrap().1, 3_000);
+        assert_eq!(table.reclaim(5_999), 0);
         assert_eq!(table.reclaim(6_000), 1);
     }
 

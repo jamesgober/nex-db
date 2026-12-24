@@ -54,9 +54,9 @@ nex-db is not published. Depend on it from its repository:
 
 ```toml
 [dependencies]
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.56" }
 # or pick engines:
-# nex-db = { git = "...", tag = "v0.9.55", default-features = false, features = ["auth"] }
+# nex-db = { git = "...", tag = "v0.9.56", default-features = false, features = ["auth"] }
 ```
 
 | Feature | Default | Adds |
@@ -651,6 +651,10 @@ lock-out time, and thirty in a day lock it out until that day is over, however
 they were spread. Both are held in memory like the failure count; a lock-out
 they set is kept in the session checkpoint, as a lock-out of the account
 (after a restart it answers as below for a lock-out by wrong passwords).
+Since 0.9.56 wrong recovery codes count toward the same lock-out, and each
+raises `SecurityEvent::RecoveryCodeFailed`; a new password ends a lock-out
+by codes but keeps the day's count, so resets give no more than thirty
+guesses a day.
 
 Since 0.9.55 a lock-out by wrong passwords answers `LockedOut` only for the
 identifier whose failures reached it; another identifier of the same account
@@ -873,7 +877,9 @@ The steps, each one safe to crash after:
    damaged one fails the re-key with `Corrupt` before anything changes
    (before, writes stopped after the switch). See `docs/RECOVERY.md`,
    "A damaged slot in the data key file": never copy an older data key
-   file over the live one.
+   file over the live one. Since 0.9.56 `repair_data_key_slot(account,
+   backup)` puts back one damaged slot from a backup, and `erase_account`
+   erases an account whose key is lost, by its id.
 2. The key ring `auth/keyring` is written, sealed under the new key. It
    holds what the new key does not give: the keys that do not change and,
    for now, the previous encryption keys. From here only the new key opens
@@ -2098,6 +2104,13 @@ checkpoint, restore to a database that does not open). A first backup
 fails when the database is sealed or unsealed while it runs: take it again.
 A later backup into a directory whose first backup was taken sealed fails
 once auth changes were committed since: back up into a new directory.
+
+Since 0.9.56 a later backup compares each data key file with the
+directory's copy and fails with `Corrupt` ("a slot of the data key file")
+when a slot that changed since does not open: the directory keeps its
+whole copy, the one `repair_data_key_slot` takes the slot from. Back up
+into a new directory until the slot is put back (see `docs/RECOVERY.md`).
+A first backup, and one taken while sealed, copies the file as it is.
 
 `restore` builds a new database in an empty directory, opened with the same
 key source. `At(time)` restores the commits up to the last one before the

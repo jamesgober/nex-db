@@ -1985,3 +1985,43 @@ fn test_a_canary_resolves_to_nothing_and_raises_an_event() {
     assert_eq!(route.entity(), page);
     assert_eq!(hits.load(Ordering::Relaxed), 3);
 }
+
+/// A page made private answers `Private` at every address that leads to it:
+/// the redirect its move left, one added by hand, and one left in the same
+/// commit as the change.
+#[test]
+fn test_a_redirect_follows_its_pages_visibility() {
+    let dir = TempDir::new("redirect-visibility");
+    let db = Database::open(&dir.0).unwrap();
+    let page = db
+        .content()
+        .put(Entity::new("page").field("title", "Plans").path("/old"))
+        .unwrap();
+    db.commit(|tx| {
+        tx.content().set_path(page, "/new")?;
+        let _ = tx.content().publish(page)?;
+        tx.content().add_redirect(DEFAULT_SITE, "/alias", page, 302)
+    })
+    .unwrap();
+    let visibility = |path: &str| {
+        db.content()
+            .resolve(DEFAULT_SITE, path)
+            .unwrap()
+            .unwrap()
+            .visibility()
+    };
+    db.commit(|tx| tx.content().set_visibility(page, Visibility::Private))
+        .unwrap();
+    for path in ["/new", "/old", "/alias"] {
+        assert_eq!(visibility(path), Visibility::Private, "{path}");
+    }
+    db.commit(|tx| {
+        tx.content().set_path(page, "/newer")?;
+        let _ = tx.content().publish(page)?;
+        tx.content().set_visibility(page, Visibility::Members)
+    })
+    .unwrap();
+    for path in ["/newer", "/new", "/old", "/alias"] {
+        assert_eq!(visibility(path), Visibility::Members, "{path}");
+    }
+}

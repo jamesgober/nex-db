@@ -518,9 +518,10 @@ impl Observer for Events {
 }
 
 /// A session rotated on every request (as after each device proof) holds
-/// itself and the two tokens it replaced last, however often it rotates,
-/// also after a reopen; a replaced token presented after its successor was
-/// used revokes the session.
+/// itself and the tokens it replaced in the last hour, at most 64: the
+/// sixty-fifth rotation within the hour waits, also after a reopen; a
+/// replaced token presented after its successor was used revokes the
+/// session.
 #[test]
 fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
     let dir = TempDir::new("rotations");
@@ -531,6 +532,14 @@ fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
             .open()
             .unwrap()
     };
+    let busy = |db: &Database, token: &nex_db::Token| {
+        matches!(
+            db.auth().rotate(token),
+            Err(nex_db::Error::Busy {
+                what: "session rotation"
+            })
+        )
+    };
     let db = open();
     let password = db.auth().hash_password("pw").unwrap();
     let ann = db
@@ -539,26 +548,28 @@ fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
         .unwrap();
     let mut tokens = vec![db.auth().issue_session(ann, SessionSpec::web()).unwrap()];
     let base = db.memory().sessions();
-    for n in 0..200 {
+    for n in 0..64 {
         let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
         tokens.push(next);
-        assert!(db.memory().sessions() <= base + 2, "after {n} rotations");
+        assert!(db.memory().sessions() <= base + 64, "after {n} rotations");
     }
-    assert_eq!(db.memory().sessions(), base + 2);
+    assert!(busy(&db, tokens.last().unwrap()));
+    assert_eq!(db.memory().sessions(), base + 64);
     drop(db);
 
-    // After a reopen the next rotations still remove the oldest. The links
-    // of rotations a checkpoint holds are not saved, so the two tokens
-    // replaced before the close stay until their day is out, refused but
-    // no longer linked: at most two more per session per restart.
+    // The links of rotations a checkpoint holds are not saved, so after a
+    // reopen the tokens replaced before the close stay until their day is
+    // out, refused but no longer linked, and the next rotations count
+    // afresh: at most 64 more per session per restart.
     let db = open();
-    assert!(db.memory().sessions() <= base + 2);
-    for _ in 0..20 {
+    assert!(db.memory().sessions() <= base + 64);
+    for _ in 0..64 {
         let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
         tokens.push(next);
-        assert!(db.memory().sessions() <= base + 4);
+        assert!(db.memory().sessions() <= base + 128);
     }
-    assert!(db.memory().sessions() <= base + 4);
+    assert!(busy(&db, tokens.last().unwrap()));
+    assert!(db.memory().sessions() <= base + 128);
 
     let n = tokens.len();
     let current = &tokens[n - 1];
@@ -568,15 +579,6 @@ fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
     // The token replaced last, a moment after its rotation: a request in
     // flight. Refused, and the session stays.
     assert_eq!(db.auth().validate(&tokens[n - 2]).unwrap(), rotated);
-    assert!(matches!(
-        db.auth().validate(current).unwrap(),
-        Validation::Valid(_)
-    ));
-    // A token older than the last rotation reads as never issued.
-    assert_eq!(
-        db.auth().validate(&tokens[n - 4]).unwrap(),
-        Validation::Unknown
-    );
     assert!(matches!(
         db.auth().validate(current).unwrap(),
         Validation::Valid(_)
@@ -631,19 +633,19 @@ fn test_ban_ends_sessions_and_blocks_sign_in_for_any_password() {
         db.auth().standing(ann).unwrap(),
         Some(Standing::Banned { reason: 3 })
     );
+    // While banned no password is checked, and every one answers as a
+    // wrong one, so the answer never confirms a guess nor tells the ban.
     assert!(matches!(
         db.auth()
             .sign_in("ann@example.com", "right pw", SessionSpec::web())
             .unwrap(),
-        SignIn::LockedOut { until: None }
+        SignIn::Failed
     ));
-    // While blocked no password is checked: a wrong one answers the same,
-    // so the answer never confirms a guess.
     assert_eq!(
         db.auth()
             .verify_password("ann@example.com", "wrong")
             .unwrap(),
-        PasswordCheck::LockedOut { until: None }
+        PasswordCheck::Failed
     );
     drop(db);
 

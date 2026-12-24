@@ -3721,7 +3721,15 @@ impl ContentTx<'_, '_> {
     }
 
     /// Set who may see the entity. The routes of its published locales
-    /// carry the change at once.
+    /// carry the change at once, and so do the redirects to it: a page made
+    /// private never answers `Public` at an address it left. A redirect
+    /// added before 0.9.27 with [`add_redirect`](Self::add_redirect), which
+    /// the entity's path rows do not hold (see
+    /// [`Content::routes`](crate::Content::routes)), keeps the visibility
+    /// it had; add it again to have it follow.
+    ///
+    /// Costs one range of the entity's path rows and a read of each route
+    /// there.
     ///
     /// # Errors
     ///
@@ -3740,6 +3748,35 @@ impl ContentTx<'_, '_> {
             .collect();
         for (path, entry) in routes {
             self.put_route(&site, &path, Some(entry));
+        }
+        let engine = self.staged.engine;
+        let mut places = paths::candidates(&engine.store, engine.collection, rid)?;
+        places.extend(self.staged.routes.keys().cloned());
+        places.sort();
+        places.dedup();
+        let mut redirects = Vec::new();
+        for (site, path) in places {
+            if let Some(
+                entry @ RouteEntry {
+                    kind: RouteKind::Redirect { to, .. },
+                    ..
+                },
+            ) = self.route(&site, &path)?
+            {
+                if to == rid && entry.visibility != visibility {
+                    redirects.push((site, path, entry));
+                }
+            }
+        }
+        for (site, path, entry) in redirects {
+            self.put_route(
+                &site,
+                &path,
+                Some(RouteEntry {
+                    visibility,
+                    ..entry
+                }),
+            );
         }
         self.put_head(head)?;
         Ok(())

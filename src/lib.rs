@@ -199,8 +199,8 @@ pub use crate::auth::{
     roles::{Account, Role, RoleId},
     token::Token,
     types::{
-        HashedPassword, PasswordCheck, Purpose, RevokeReason, Session, SessionId, SessionInfo,
-        SessionSpec, SignIn, Standing, Validation,
+        HashedPassword, PasswordCheck, PasswordMark, Purpose, RevokeReason, Session, SessionId,
+        SessionInfo, SessionSpec, SignIn, Standing, Validation,
     },
 };
 #[cfg(feature = "content")]

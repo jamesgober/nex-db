@@ -1722,9 +1722,11 @@ impl Database {
     /// until compaction rewrites them, and a backup taken before the re-key
     /// still opens with the old key.
     ///
-    /// After a key may have leaked, a re-key protects what is written from
-    /// then on, not copies taken before it: destroy backups taken under the
-    /// old key, or restore each into a new directory and re-key it.
+    /// After a root key may have leaked, a re-key alone is not enough: it
+    /// seals each account's data key again but does not replace it, so the
+    /// old root key and an old copy of `auth/account-keys` still open those
+    /// accounts' secrets in later copies of the files. `docs/API.md`
+    /// ("Re-keying") lists what else to do.
     ///
     /// A read replica of a re-keyed primary stops receiving with
     /// [`Error::KeyUnavailable`] at the first auth change under the new
@@ -1739,6 +1741,10 @@ impl Database {
     ///   previous re-key has not finished yet (retry after a checkpoint),
     ///   or when called from inside a commit's closure.
     /// - [`Error::KeyUnavailable`] when the new key cannot be read.
+    /// - [`Error::Corrupt`] when a slot of a data key file is damaged,
+    ///   since 0.9.55: nothing has changed then. Keep the database running
+    ///   and do not copy an older data key file over the live one: see
+    ///   `docs/RECOVERY.md`.
     /// - [`Error::Storage`] when a file cannot be written. After step 2
     ///   the re-key went through: open with the new key; the rest of it
     ///   finishes at the next checkpoints.

@@ -183,12 +183,12 @@ fn test_session_ids_on_issue_while_split() {
 }
 
 /// The name a copy of this program runs under to act as an auth program of
-/// 0.9.51 to 0.9.53, which speaks auth messages 2.
-const PROTOCOL_2_PROGRAM: &str = "nex-db-protocol-2";
+/// 0.9.54, which speaks auth messages 3.
+const PROTOCOL_3_PROGRAM: &str = "nex-db-protocol-3";
 
-/// Answer the hello as an auth program of 0.9.53 does, naming messages 2,
+/// Answer the hello as an auth program of 0.9.54 does, naming messages 3,
 /// then wait for the application to go.
-fn serve_as_protocol_2() {
+fn serve_as_protocol_3() {
     use std::io::{Read, Write};
     let mut input = std::io::stdin().lock();
     let mut len = [0u8; 4];
@@ -199,14 +199,14 @@ fn serve_as_protocol_2() {
     if input.read_exact(&mut frame).is_err() || frame.len() < 10 {
         return;
     }
-    // The reply: the request's id, OK, the hello reply's mark, messages 2,
+    // The reply: the request's id, OK, the hello reply's mark, messages 3,
     // and the version.
     let mut body = frame[..8].to_vec();
     body.push(0);
     body.extend_from_slice(b"NXDBAUTH");
-    body.extend_from_slice(&2u32.to_le_bytes());
+    body.extend_from_slice(&3u32.to_le_bytes());
     body.extend_from_slice(&6u32.to_le_bytes());
-    body.extend_from_slice(b"0.9.53");
+    body.extend_from_slice(b"0.9.54");
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(&u32::try_from(body.len()).unwrap().to_le_bytes());
     let _ = out.write_all(&body);
@@ -214,9 +214,9 @@ fn serve_as_protocol_2() {
     let _ = std::io::copy(&mut input, &mut std::io::sink());
 }
 
-/// Send this build's auth process the hello an application of 0.9.53
-/// sends (messages 2) and return the text of the error it answers with.
-fn hello_as_protocol_2(dir: &Path) -> String {
+/// Send this build's auth process the hello an application of 0.9.54
+/// sends (messages 3) and return the text of the error it answers with.
+fn hello_as_protocol_3(dir: &Path) -> String {
     use std::io::{Read, Write};
     let put_str = |out: &mut Vec<u8>, s: &str| {
         out.extend_from_slice(&u32::try_from(s.len()).unwrap().to_le_bytes());
@@ -229,8 +229,8 @@ fn hello_as_protocol_2(dir: &Path) -> String {
     frame.push(1); // keys in the directory
     frame.push(0); // not a new database
     frame.extend_from_slice(&100_000u64.to_le_bytes());
-    frame.extend_from_slice(&2u32.to_le_bytes());
-    put_str(&mut frame, "0.9.53");
+    frame.extend_from_slice(&3u32.to_le_bytes());
+    put_str(&mut frame, "0.9.54");
     frame.extend_from_slice(&(64u64 << 20).to_le_bytes());
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .env("NEX_DB_AUTH_PROCESS", "1")
@@ -270,23 +270,23 @@ fn hello_as_protocol_2(dir: &Path) -> String {
     format!("{what}: {source}")
 }
 
-/// A peer of 0.9.51 to 0.9.53 (auth messages 2) is refused in the hello,
+/// A peer of 0.9.54 (auth messages 3) is refused in the hello,
 /// both ways, with an error that names both sides' messages and versions,
 /// and leaves the database unlocked and as it was: it opens split and
 /// serves at once.
-fn test_a_protocol_2_peer_is_refused_in_the_hello_both_ways() {
-    let t = TempDir::new("protocol-2");
+fn test_a_protocol_3_peer_is_refused_in_the_hello_both_ways() {
+    let t = TempDir::new("protocol-3");
     let dir = t.at("db");
     {
         let db = split(&dir);
         let _ = sign_up(&db, "ann@example.com");
     }
-    let ours = format!("messages 3 (nex-db {})", env!("CARGO_PKG_VERSION"));
-    let theirs = "messages 2 (nex-db 0.9.53)";
+    let ours = format!("messages 4 (nex-db {})", env!("CARGO_PKG_VERSION"));
+    let theirs = "messages 3 (nex-db 0.9.54)";
 
-    // An auth program of 0.9.53 under this application.
+    // An auth program of 0.9.54 under this application.
     let program = t.at(&format!(
-        "{PROTOCOL_2_PROGRAM}{}",
+        "{PROTOCOL_3_PROGRAM}{}",
         std::env::consts::EXE_SUFFIX
     ));
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
@@ -296,7 +296,7 @@ fn test_a_protocol_2_peer_is_refused_in_the_hello_both_ways() {
             .open()
         {
             Err(err) => err,
-            Ok(_) => panic!("an auth program of messages 2 was taken"),
+            Ok(_) => panic!("an auth program of messages 3 was taken"),
         };
         let text = err.to_string();
         assert!(matches!(err, Error::Storage { .. }), "{text}");
@@ -305,10 +305,10 @@ fn test_a_protocol_2_peer_is_refused_in_the_hello_both_ways() {
         let _ = token_of(sign_in(&db, "ann@example.com"));
     }
 
-    // An application of 0.9.53 to this auth program: refused before the
+    // An application of 0.9.54 to this auth program: refused before the
     // auth process opens anything.
     for n in 0..2 {
-        let text = hello_as_protocol_2(&dir);
+        let text = hello_as_protocol_3(&dir);
         assert!(text.contains(theirs) && text.contains(&ours), "{text}");
         let db = split(&dir);
         let _ = token_of(sign_in(&db, "ann@example.com"));
@@ -379,16 +379,14 @@ fn test_sessions_revoke_and_standing() {
         db.auth().standing(ann).unwrap(),
         Some(Standing::Banned { reason: 7 })
     );
-    assert!(matches!(
-        sign_in(&db, "ann@example.com"),
-        SignIn::LockedOut { until: None }
-    ));
-    // Any password answers the same while blocked.
+    // Every password answers as a wrong one while banned, the right one
+    // too.
+    assert!(matches!(sign_in(&db, "ann@example.com"), SignIn::Failed));
     assert_eq!(
         db.auth()
             .verify_password("ann@example.com", "wrong")
             .unwrap(),
-        PasswordCheck::LockedOut { until: None }
+        PasswordCheck::Failed
     );
     // Nor is a session issued to it directly.
     assert!(matches!(
@@ -894,6 +892,54 @@ fn test_a_commit_conflict_runs_again() {
     })
     .unwrap();
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+/// A session issued on a password check only while it stands, and an API
+/// key that stops with its account's standing, through the auth process.
+fn test_marked_sessions_and_blocked_keys_while_split() {
+    let t = TempDir::new("marked");
+    let db = split(&t.at("db"));
+    let ann = sign_up(&db, "ann@example.com");
+    let mark = || {
+        let (outcome, mark) = db
+            .auth()
+            .verify_password_marked("ann@example.com", PASSWORD)
+            .unwrap();
+        assert!(matches!(outcome, PasswordCheck::Verified(a) if a == ann));
+        mark.unwrap()
+    };
+    let first = mark();
+    let token = db
+        .commit(|tx| tx.auth().issue_session_marked(&first, SessionSpec::web()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Valid(_)
+    ));
+    let second = mark();
+    let again = db.auth().hash_password(PASSWORD).unwrap();
+    db.auth().set_password(ann, &again).unwrap();
+    assert!(
+        db.commit(|tx| tx.auth().issue_session_marked(&second, SessionSpec::web()))
+            .unwrap()
+            .is_none()
+    );
+    let key = db.auth().create_api_key(ann, &["read"], None).unwrap();
+    db.auth()
+        .set_standing(ann, Standing::Banned { reason: 1 }, None)
+        .unwrap();
+    assert_eq!(
+        db.auth().validate_api_key(key.as_str()).unwrap(),
+        ApiKeyCheck::Blocked
+    );
+    // A ban is told only to the right password.
+    assert_eq!(
+        db.auth()
+            .verify_password("ann@example.com", "wrong")
+            .unwrap(),
+        PasswordCheck::Failed
+    );
 }
 
 fn test_password_handles() {
@@ -1834,30 +1880,33 @@ fn test_device_bound_sessions_while_split() {
     assert!(db.auth().device_challenge(&rotated).unwrap().is_none());
 }
 
-/// Rotations through the auth process keep a constant entry count, and a
-/// replaced token presented after its successor was used revokes the
+/// Rotations through the auth process are capped as in one process: the
+/// sixty-fifth within the hour waits and leaves the current token working,
+/// and a replaced token presented after its successor was used revokes the
 /// session there too.
 fn test_rotations_stay_bounded_while_split() {
     let t = TempDir::new("rotations");
     let db = split(&t.at("db"));
     let _ = sign_up(&db, "ann@example.com");
     let mut tokens = vec![token_of(sign_in(&db, "ann@example.com"))];
-    for _ in 0..50 {
+    for _ in 0..64 {
         let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
         tokens.push(next);
     }
     let n = tokens.len();
-    assert_eq!(
-        db.auth().validate(&tokens[n - 4]).unwrap(),
-        Validation::Unknown
-    );
     let current = &tokens[n - 1];
+    assert!(matches!(
+        db.auth().rotate(current),
+        Err(nex_db::Error::Busy {
+            what: "session rotation"
+        })
+    ));
     assert!(matches!(
         db.auth().validate(current).unwrap(),
         Validation::Valid(_)
     ));
     assert!(matches!(
-        db.auth().validate(&tokens[n - 3]).unwrap(),
+        db.auth().validate(&tokens[0]).unwrap(),
         Validation::Revoked { .. }
     ));
     assert!(matches!(
@@ -1885,8 +1934,12 @@ const TESTS: &[Test] = &[
         test_session_ids_on_issue_while_split,
     ),
     (
-        "a_protocol_2_peer_is_refused_in_the_hello_both_ways",
-        test_a_protocol_2_peer_is_refused_in_the_hello_both_ways,
+        "a_protocol_3_peer_is_refused_in_the_hello_both_ways",
+        test_a_protocol_3_peer_is_refused_in_the_hello_both_ways,
+    ),
+    (
+        "marked_sessions_and_blocked_keys_while_split",
+        test_marked_sessions_and_blocked_keys_while_split,
     ),
     (
         "sessions_revoke_and_standing",
@@ -1977,15 +2030,15 @@ const TESTS: &[Test] = &[
 ];
 
 fn main() {
-    let as_protocol_2 = std::env::current_exe()
+    let as_protocol_3 = std::env::current_exe()
         .ok()
         .and_then(|p| {
             p.file_stem()
-                .map(|s| s.to_string_lossy().starts_with(PROTOCOL_2_PROGRAM))
+                .map(|s| s.to_string_lossy().starts_with(PROTOCOL_3_PROGRAM))
         })
         .unwrap_or(false);
-    if as_protocol_2 {
-        serve_as_protocol_2();
+    if as_protocol_3 {
+        serve_as_protocol_3();
         return;
     }
     if nex_db::serve_auth_process().unwrap() {

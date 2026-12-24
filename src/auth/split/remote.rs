@@ -23,7 +23,10 @@ use crate::{
         recovery::RecoveryCodes,
         roles::{Policy, Role, RoleId},
         token::Token,
-        types::{Hashed, Purpose, SessionId, SessionInfo, SessionSpec, Standing, Validation},
+        types::{
+            Hashed, PasswordMark, Purpose, SessionId, SessionInfo, SessionSpec, Standing,
+            Validation,
+        },
     },
     core::{
         codec::{Reader, Writer},
@@ -642,8 +645,30 @@ impl<'db> RemoteStaged<'db> {
         self.single_use(op::STAGE_SINGLE_USE, purpose, account, ttl)
     }
 
-    pub(crate) fn stage_challenge(&mut self, account: AccountId) -> Result<Token> {
-        self.account_op(op::STAGE_CHALLENGE, account, wire::get_token)
+    pub(crate) fn issue_session_marked(
+        &mut self,
+        mark: &PasswordMark,
+        spec: SessionSpec,
+    ) -> Result<Option<Token>> {
+        self.tx(
+            op::ISSUE_SESSION_MARKED,
+            |w| {
+                wire::put_mark(w, mark);
+                wire::put_spec(w, &spec)
+            },
+            wire::get_opt_token,
+        )
+    }
+
+    pub(crate) fn stage_challenge_marked(&mut self, mark: &PasswordMark) -> Result<Option<Token>> {
+        self.tx(
+            op::STAGE_CHALLENGE_MARKED,
+            |w| {
+                wire::put_mark(w, mark);
+                Ok(())
+            },
+            wire::get_opt_token,
+        )
     }
 
     pub(crate) fn redeem(&mut self, token: &str, purpose: Purpose) -> Result<Option<AccountId>> {

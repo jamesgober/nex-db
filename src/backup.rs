@@ -408,11 +408,11 @@ impl Manifest {
                 return Err(corrupt());
             }
             let path = r.str16()?.to_owned();
-            // A path stays inside the backup and the database.
+            // A path stays inside the backup and the database, and names a
+            // file on every system: no part that Windows reads as a device
+            // or as another name.
             if path.is_empty()
-                || path
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "." || part == "..")
+                || path.split('/').any(|part| !portable_part(part))
                 || path.contains('\\')
                 || path.contains(':')
             {
@@ -435,6 +435,72 @@ impl Manifest {
             None => Ok(None),
         }
     }
+}
+
+/// Whether `part`, one part of a manifest path, names the same file on
+/// every system: not empty, `.`, or `..`; not ending in a dot or a space,
+/// which Windows drops (`keys.` and `keys` are one file there); and not a
+/// name Windows reads as a device (`NUL`, `COM1`, ..., with any extension),
+/// whose copy would be lost without an error.
+fn portable_part(part: &str) -> bool {
+    if part.is_empty() || part.ends_with('.') || part.ends_with(' ') {
+        return false;
+    }
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            let mut chars = n.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
+    };
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    !device
+}
+
+/// Refuse a link (or, on Windows, a junction) at `rel` under `root` or at
+/// any directory on the way below `root`, and inside it when it is a
+/// directory: a restore reads only files the backup itself holds, never one
+/// a link planted in it points at. `root` itself may be a link.
+fn refuse_links(root: &Path, rel: &str) -> Result<()> {
+    let linked = || Error::invalid("backup", "holds a link");
+    let mut at = root.to_path_buf();
+    let check = |path: &Path| -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(linked()),
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::storage("reading a backed-up file", e)),
+        }
+    };
+    for part in rel.split('/') {
+        at.push(part);
+        let _ = check(&at)?;
+    }
+    if check(&at)? {
+        for entry in fs::read_dir(&at).map_err(io("listing a backed-up directory"))? {
+            let entry = entry.map_err(io("listing a backed-up directory"))?;
+            if entry
+                .file_type()
+                .map_err(io("listing a backed-up directory"))?
+                .is_symlink()
+            {
+                return Err(linked());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `path` under `root`, `/`-separated.
@@ -1401,8 +1467,11 @@ fn holds_more_than_its_lock(dir: &Path) -> Result<bool> {
 /// # Errors
 ///
 /// - [`Error::Invalid`] when `backup` holds no backup, `into` is not empty,
-///   or `point` is before the backup's base or after its last commit.
-/// - [`Error::Corrupt`] when the backup fails its checks.
+///   `point` is before the backup's base or after its last commit, or a
+///   file or directory of the backup is a link (a junction on Windows).
+/// - [`Error::Corrupt`] when the backup fails its checks, among them a
+///   manifest path that a system could read as another file: a part that
+///   ends in a dot or a space, or a device name such as `NUL`.
 /// - [`Error::Storage`] when a file cannot be read or written.
 pub fn restore(
     backup: impl AsRef<Path>,
@@ -1420,6 +1489,14 @@ pub fn restore(
     {
         return Err(Error::invalid("restore directory", "not empty"));
     }
+    // Nothing is read through a link planted in the backup.
+    for (kind, rel) in &manifest.items {
+        match *kind {
+            ITEM_STORE => refuse_links(backup, &format!("{BASE}/{rel}.dump"))?,
+            _ => refuse_links(backup, &format!("{BASE}/{rel}"))?,
+        }
+    }
+    refuse_links(backup, ARCHIVE)?;
     // Every archived record: its sequence number, time, and class.
     let archive = CommitLog::open(&backup.join(ARCHIVE))?;
     let mut records: Vec<(Seq, u64, Class)> = Vec::new();
@@ -1620,6 +1697,61 @@ mod tests {
             }
         }
         best.unwrap().1
+    }
+
+    #[test]
+    fn test_a_manifest_path_part_names_one_file_everywhere() {
+        for good in [
+            "auth",
+            "account-keys",
+            "store.dump",
+            "nul2",
+            "com10",
+            "a.b",
+            "connect",
+        ] {
+            assert!(portable_part(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "keys.",
+            "keys ",
+            "NUL",
+            "nul.txt",
+            "Con",
+            "aux.dump",
+            "COM1",
+            "lpt9.log",
+            "COM\u{b9}",
+            "conin$",
+            "NUL .txt",
+        ] {
+            assert!(!portable_part(bad), "{bad:?}");
+        }
+    }
+
+    /// A link anywhere below the backup's directory, or inside a directory
+    /// a restore reads, is refused; the directory itself may be a link.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_restore_refuses_links_in_the_backup() {
+        let root = temp_dir();
+        let backup = root.join("backup");
+        fs::create_dir_all(backup.join("base/auth")).unwrap();
+        fs::write(root.join("elsewhere"), b"not the backup's").unwrap();
+        fs::write(backup.join("base/auth/keys"), b"k").unwrap();
+        assert!(refuse_links(&backup, "base/auth/keys").is_ok());
+        std::os::unix::fs::symlink(root.join("elsewhere"), backup.join("base/auth/linked"))
+            .unwrap();
+        assert!(refuse_links(&backup, "base/auth/linked").is_err());
+        // Inside a directory read whole.
+        assert!(refuse_links(&backup, "base/auth").is_err());
+        let outer = root.join("outer");
+        std::os::unix::fs::symlink(&backup, &outer).unwrap();
+        assert!(refuse_links(&outer, "base/auth/keys").is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The read-back passes on a backup as written and fails, naming the

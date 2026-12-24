@@ -21,7 +21,10 @@ use super::super::{
     recovery::RecoveryCodes,
     roles::{Role, RoleId},
     token::Token,
-    types::{Purpose, RevokeReason, Session, SessionId, SessionInfo, SessionSpec, Validation},
+    types::{
+        PasswordMark, Purpose, RevokeReason, Session, SessionId, SessionInfo, SessionSpec,
+        Validation,
+    },
 };
 use crate::{
     core::codec::{Reader, Writer},
@@ -249,6 +252,43 @@ pub(crate) fn get_opt_account(r: &mut Reader<'_>) -> Result<Option<AccountId>> {
 
 pub(crate) fn put_token(w: &mut Writer<'_>, token: &Token) -> Result<()> {
     w.str16(token.as_str())
+}
+
+/// A password mark, as an application sends it back.
+pub(crate) fn put_mark(w: &mut Writer<'_>, mark: &PasswordMark) {
+    put_account(w, mark.account);
+    w.u32(mark.epoch);
+    w.bytes(&mark.credential);
+}
+
+pub(crate) fn get_mark(r: &mut Reader<'_>) -> Result<PasswordMark> {
+    Ok(PasswordMark {
+        account: get_account(r)?,
+        epoch: r.u32()?,
+        credential: r.fixed()?,
+    })
+}
+
+/// A token, or none.
+pub(crate) fn put_opt_token(w: &mut Writer<'_>, token: Option<&Token>) -> Result<()> {
+    match token {
+        Some(token) => {
+            w.u8(1);
+            put_token(w, token)
+        }
+        None => {
+            w.u8(0);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn get_opt_token(r: &mut Reader<'_>) -> Result<Option<Token>> {
+    if get_bool(r)? {
+        get_token(r).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn get_token(r: &mut Reader<'_>) -> Result<Token> {
@@ -576,14 +616,27 @@ fn validation_of(code: u8, r: &mut Reader<'_>) -> Result<Validation> {
 
 pub(crate) fn put_checked(w: &mut Writer<'_>, c: &Checked) {
     match c {
-        Checked::Verified(account) => {
+        Checked::Verified(mark) => {
             w.u8(1);
-            put_account(w, *account);
+            put_account(w, mark.account);
+            w.u32(mark.epoch);
+            w.bytes(&mark.credential);
         }
-        Checked::Wrong { account, key } => {
+        Checked::Wrong {
+            account,
+            key,
+            by,
+            barred,
+        } => {
             w.u8(2);
             put_opt_account(w, *account);
             w.bytes(key);
+            w.bytes(by);
+            w.u8(u8::from(*barred));
+        }
+        Checked::Quiet { by } => {
+            w.u8(4);
+            w.bytes(by);
         }
         Checked::Blocked(until) => {
             w.u8(3);
@@ -594,11 +647,22 @@ pub(crate) fn put_checked(w: &mut Writer<'_>, c: &Checked) {
 
 pub(crate) fn get_checked(r: &mut Reader<'_>) -> Result<Checked> {
     Ok(match r.u8()? {
-        1 => Checked::Verified(get_account(r)?),
+        1 => Checked::Verified(PasswordMark {
+            account: get_account(r)?,
+            epoch: r.u32()?,
+            credential: r.fixed()?,
+        }),
         2 => Checked::Wrong {
             account: get_opt_account(r)?,
             key: r.fixed()?,
+            by: r.fixed()?,
+            barred: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::corrupt(REPLY, 0)),
+            },
         },
+        4 => Checked::Quiet { by: r.fixed()? },
         3 => Checked::Blocked(get_opt_time(r)?),
         _ => return Err(Error::corrupt(REPLY, 0)),
     })
@@ -674,6 +738,7 @@ pub(crate) fn put_key_check(w: &mut Writer<'_>, check: &ApiKeyCheck) -> Result<(
         ApiKeyCheck::Revoked => w.u8(3),
         ApiKeyCheck::Unknown => w.u8(4),
         ApiKeyCheck::Malformed => w.u8(5),
+        ApiKeyCheck::Blocked => w.u8(6),
     }
     Ok(())
 }
@@ -698,6 +763,7 @@ pub(crate) fn get_key_check(r: &mut Reader<'_>) -> Result<ApiKeyCheck> {
         3 => ApiKeyCheck::Revoked,
         4 => ApiKeyCheck::Unknown,
         5 => ApiKeyCheck::Malformed,
+        6 => ApiKeyCheck::Blocked,
         _ => return Err(Error::corrupt(REPLY, 0)),
     })
 }

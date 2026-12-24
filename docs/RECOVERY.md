@@ -178,6 +178,36 @@ refuses with `StoreDamaged`, and deletes nothing. If a power cut hit a
 database that ran 0.9.40 or earlier, copy its directory before any version
 before 0.9.41 opens it again.
 
+## A damaged slot in the data key file
+
+The database opens, and every other account works. One account answers
+`Corrupt` ("an account record whose data key is missing") to `account(id)`
+and to a sign-in, and `rekey` answers `Corrupt` ("a slot of the data key
+file", at the slot's number) and changes nothing. The cause is damage to
+`auth/account-keys` (or the realm's own data key file): check the disk.
+
+### What to do
+
+- Keep the database running. Other accounts, listings, backups, and
+  replicas carry on as before.
+- Do not re-key. It refuses and changes nothing.
+- Do not copy an older data key file over the live one, from a backup or
+  from anywhere else. The file holds the key of every account: an older copy
+  loses the keys of every account made since, whose records can then never
+  be read again, and brings back the keys of accounts erased since, which
+  undoes those erasures. Restoring an older backup of the whole database
+  does the same to the accounts made or erased after it, and loses the
+  commits made since.
+- Keep taking backups. A backup copies the file as it is, so nothing gets
+  worse, and backups from before the damage hold the slot as it was.
+
+### What stays open
+
+The damaged account cannot sign in, be changed, or be erased, and the
+re-key waits. A later version adds a call that puts back one slot from a
+backup, after checking that the slot belongs to the same account and opens
+under the current file key.
+
 ## Other errors that keep the database closed
 
 | Error | What to do |

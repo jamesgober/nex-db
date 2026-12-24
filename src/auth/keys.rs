@@ -147,8 +147,14 @@ pub enum ApiKeyCheck {
     },
     /// The key's expiry has passed.
     Expired,
-    /// The key was revoked.
+    /// The key was revoked, or its account no longer exists.
     Revoked,
+    /// The key is live, but an administrator took its account's access
+    /// away: suspended or banned. It works again when the standing lifts.
+    /// A lock-out does not stop a key, whether by failed sign-ins or set
+    /// with `LockedOut`: other people's wrong passwords can cause one, and
+    /// they must not be able to stop the account's programs.
+    Blocked,
     /// No such key.
     Unknown,
     /// Not a key: wrong length, alphabet, or version.

@@ -811,8 +811,14 @@ impl<'h> State<'h> {
                 };
                 wire::put_token(w, &token)?;
             }
-            op::STAGE_CHALLENGE => {
-                wire::put_token(w, &tx.stage_challenge(wire::get_account(r)?)?)?;
+            op::ISSUE_SESSION_MARKED => {
+                let mark = wire::get_mark(r)?;
+                let spec = wire::get_spec(r)?;
+                wire::put_opt_token(w, tx.issue_session_marked(&mark, spec)?.as_ref())?;
+            }
+            op::STAGE_CHALLENGE_MARKED => {
+                let mark = wire::get_mark(r)?;
+                wire::put_opt_token(w, tx.stage_challenge_marked(&mark)?.as_ref())?;
             }
             op::REDEEM => {
                 let token = get_str(r)?;

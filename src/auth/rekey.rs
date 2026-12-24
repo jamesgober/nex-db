@@ -122,6 +122,10 @@ pub(crate) fn rekey(
         if old.ring.as_ref().is_some_and(|r| !r.retiring.is_empty()) {
             return Err(Error::invalid("keys", crate::auth::RETIRING));
         }
+        // Every data key must seal again under the new keys after the
+        // switch, or every later checkpoint fails and writes stop: read
+        // them all first, and change nothing when one is damaged.
+        each(&mut |engine| engine.check_data_keys())?;
         let new_key = keys::new_root_key(new, auth_dir)?;
         if new_key.same(&old.key) {
             return Err(Error::invalid(

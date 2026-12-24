@@ -183,6 +183,10 @@ fn test_a_backup_taken_sealed_restores_and_opens_sealed() {
             )
             .unwrap();
     }
+    // Let the checkpoints catch up first: one still running on the puts
+    // could cut the log past the first backup before the second one, which
+    // then has to go into a new directory (as documented).
+    db.compact().unwrap();
     let first = db.backup(&backup).unwrap();
     let _ = db
         .content()

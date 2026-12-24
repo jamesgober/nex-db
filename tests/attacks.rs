@@ -153,7 +153,9 @@ fn test_no_call_shows_a_password_hash() {
 /// a gap every round shows, which noise does not put in the median.
 #[test]
 fn test_known_and_unknown_identifiers_take_the_same_time() {
-    const ROUNDS: usize = 15;
+    // Enough rounds that a shared runner's slow stretches do not move the
+    // median: 15 were seen to give 0.64 on a macOS runner with no leak.
+    const ROUNDS: usize = 31;
     const LEAK: f64 = 1.5;
     let dir = TempDir::new("timing");
     let db = Database::open(&dir.0).unwrap();

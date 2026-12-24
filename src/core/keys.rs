@@ -238,6 +238,9 @@ impl fmt::Debug for Keys {
 pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Result<Root> {
     #[cfg(feature = "split-auth")]
     let _ = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fs::remove_leftovers(auth_dir)?;
+    // Made owner-only since 0.9.56; one made before is narrowed here.
+    fs::narrow(auth_dir, 0o700)?;
     let root = match &keys.0 {
         Source::Directory => {
             let path = auth_dir.join(KEY_FILE);
@@ -300,6 +303,15 @@ pub fn root_keys_loaded() -> u64 {
 }
 
 impl Keys {
+    /// The key file this source names outside the database directory, if
+    /// it names one.
+    pub(crate) fn key_file_path(&self) -> Option<&Path> {
+        match &self.0 {
+            Source::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
     /// The source as the auth process's hello carries it: a kind (1 the
     /// directory, 2 a file, 3 a variable, 4 a credential store name) and
     /// its name.

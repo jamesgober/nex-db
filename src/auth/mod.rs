@@ -217,11 +217,9 @@ const MAX_COUNTED: usize = 100_000;
 /// past it the account is locked out until that day is over, however the
 /// codes were spread. Bounds slow guessing: at 30 a day, finding one of the
 /// three codes valid at a time takes about 30 years on average.
-#[cfg(feature = "totp")]
 const MAX_WRONG_CODES_PER_DAY: u32 = 30;
 
 /// The period [`MAX_WRONG_CODES_PER_DAY`] counts over.
-#[cfg(feature = "totp")]
 const CODE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const OP_REVOKE_SESSION: u8 = 3;
 
@@ -1083,8 +1081,9 @@ pub(crate) struct AuthEngine {
     /// cannot buy more guesses), and a count per day.
     code_failures: Mutex<HashMap<[u8; 16], CodeThrottle>>,
     conflicts: ConflictTable,
-    /// Password hashes in progress, bounded by `max_hashing`.
-    hashing: AtomicUsize,
+    /// Password hashes in progress, bounded by `max_hashing`, and the
+    /// callers waiting for one to end.
+    hashing: Hashing,
     max_hashing: usize,
     /// Most sessions and tombstones held at once.
     max_sessions: usize,
@@ -1132,6 +1131,7 @@ impl AuthEngine {
         let accounts = fs::open_store(dir, store)?;
         let auth_dir = dir.parent().unwrap_or(dir).to_path_buf();
         let sessions_file = auth_dir.join(SESSIONS_FILE);
+        fs::remove_leftovers(&auth_dir)?;
         let applied = match accounts.get(META_APPLIED)? {
             Some(bytes) => {
                 let bytes: [u8; 8] = bytes
@@ -1177,7 +1177,7 @@ impl AuthEngine {
             failures: Mutex::new(HashMap::new()),
             code_failures: Mutex::new(HashMap::new()),
             conflicts: ConflictTable::new(),
-            hashing: AtomicUsize::new(0),
+            hashing: Hashing::default(),
             max_hashing,
             max_sessions,
             policy: RwLock::new(Arc::new(policy)),
@@ -1775,6 +1775,23 @@ impl AuthEngine {
         }
     }
 
+    /// The account identifier `digest` names, when the account's sealed
+    /// record lists the digest too (0.9.56). The identifier row is not
+    /// sealed: one written without the key, naming another account, is
+    /// `Corrupt` rather than a way into that account. A row naming no
+    /// record names nobody, as at sign-in. Cost: one record read and
+    /// decrypt (2 to 5 us, an estimate).
+    fn account_proven(&self, digest: &[u8; 32]) -> Result<Option<AccountId>> {
+        let Some(account) = self.account_for(digest)? else {
+            return Ok(None);
+        };
+        match self.load_account(account)? {
+            None => Ok(None),
+            Some(record) if record.all_identifiers().any(|d| d == digest) => Ok(Some(account)),
+            Some(_) => Err(identifier_mismatch()),
+        }
+    }
+
     /// The account's record as a snapshot at `at` sees it.
     fn load_account_at(&self, account: AccountId, at: Seq) -> Result<Option<AccountRecord>> {
         let key = account_key(self.collection, account);
@@ -2240,7 +2257,6 @@ impl AuthEngine {
     /// (across challenges and sign-ins), lock the account out for the
     /// realm's lock-out time; past [`MAX_WRONG_CODES_PER_DAY`] in a day,
     /// until that day is over. Returns when a lock-out ends.
-    #[cfg(feature = "totp")]
     fn count_code_failure(&self, account: [u8; 16], now: u64) -> Option<u64> {
         let realm = self.realm();
         let mut codes = self
@@ -2354,15 +2370,12 @@ impl AuthEngine {
     }
 
     /// Take a password-hashing slot, or fail with [`Error::Busy`].
+    /// A password-hashing slot. With every slot taken, a caller waits up
+    /// to [`HASH_WAIT`] for one, behind at most two waiting per slot; past
+    /// either, `Busy` (0.9.56; before, `Busy` at once, so a short burst of
+    /// sign-ins failed that a moment's wait would have served).
     fn hashing_slot(&self) -> Result<HashingSlot<'_>> {
-        let previous = self.hashing.fetch_add(1, Ordering::AcqRel);
-        let slot = HashingSlot(&self.hashing);
-        if previous >= self.max_hashing {
-            return Err(Error::Busy {
-                what: "password hashing",
-            });
-        }
-        Ok(slot)
+        self.hashing.take(self.max_hashing, HASH_WAIT)
     }
 
     /// Check a session token: the validation, and whether the token is a
@@ -2590,8 +2603,14 @@ impl AuthEngine {
             Some(digest) => match self.account_for(digest)? {
                 Some(account) => {
                     let epoch = self.epochs.get(account);
-                    self.load_account(account)?
-                        .map(|record| (account, epoch, record))
+                    match self.load_account(account)? {
+                        // A row naming an account that does not list it:
+                        // see `account_proven`.
+                        Some(record) if !record.all_identifiers().any(|d| d == digest) => {
+                            return Err(identifier_mismatch());
+                        }
+                        record => record.map(|record| (account, epoch, record)),
+                    }
                 }
                 None => None,
             },
@@ -2715,14 +2734,14 @@ impl AuthEngine {
     /// The account `identifier` names, if any.
     fn account_named(&self, identifier: &str) -> Result<Option<AccountId>> {
         match normalize_identifier(identifier) {
-            Ok(normalized) => self.account_for(&self.identifier_digest(&normalized)?),
+            Ok(normalized) => self.account_proven(&self.identifier_digest(&normalized)?),
             Err(_) => Ok(None),
         }
     }
 
     /// The account an external identity is linked to, if any.
     fn account_external(&self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
-        self.account_for(&self.external_digest(provider, subject)?)
+        self.account_proven(&self.external_digest(provider, subject)?)
     }
 
     /// Refuse an admin listing once the minute's listing budget is used up.
@@ -3108,12 +3127,62 @@ impl AuthRef<'_> {
     }
 }
 
+/// The longest a password hash waits for a slot.
+const HASH_WAIT: Duration = Duration::from_millis(250);
+
+/// The hashing slots: how many hashes run and how many callers wait.
+#[derive(Debug, Default)]
+struct Hashing {
+    state: Mutex<HashingState>,
+    freed: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct HashingState {
+    running: usize,
+    waiting: usize,
+}
+
+impl Hashing {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One of `max` slots, waiting up to `wait` behind at most `2 * max`
+    /// other waiting callers; else `Busy`.
+    fn take(&self, max: usize, wait: Duration) -> Result<HashingSlot<'_>> {
+        let busy = || Error::Busy {
+            what: "password hashing",
+        };
+        let mut state = self.lock();
+        if state.running < max {
+            state.running += 1;
+            return Ok(HashingSlot(self));
+        }
+        if state.waiting >= max.saturating_mul(2) {
+            return Err(busy());
+        }
+        state.waiting += 1;
+        let (mut state, _) = self
+            .freed
+            .wait_timeout_while(state, wait, |s| s.running >= max)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiting -= 1;
+        if state.running < max {
+            state.running += 1;
+            return Ok(HashingSlot(self));
+        }
+        Err(busy())
+    }
+}
+
 /// A held password-hashing slot.
-struct HashingSlot<'a>(&'a AtomicUsize);
+struct HashingSlot<'a>(&'a Hashing);
 
 impl Drop for HashingSlot<'_> {
     fn drop(&mut self) {
-        let _ = self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.lock().running -= 1;
+        self.0.freed.notify_one();
     }
 }
 
@@ -4756,10 +4825,9 @@ impl Throttle {
     }
 }
 
-/// The wrong second-factor codes of one account. Without `totp` no code is
-/// counted, and only lock-outs read back from a checkpoint are held.
+/// The wrong second-factor codes of one account: TOTP codes and (since
+/// 0.9.56) recovery codes.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "totp"), allow(dead_code))]
 struct CodeThrottle {
     /// Wrong codes since the last accepted one (or the last lock-out).
     count: u32,
@@ -4771,7 +4839,6 @@ struct CodeThrottle {
     until: u64,
 }
 
-#[cfg(feature = "totp")]
 impl CodeThrottle {
     /// Still meaningful at `now`: a day still counting or a lock-out in
     /// force. A count since the last accepted code is kept while its day
@@ -4783,11 +4850,19 @@ impl CodeThrottle {
 
 /// Whether `session`, last used at `seen`, is still in time at `now`: before
 /// its absolute expiry and within its idle limit. The one rule `validate` and
-/// `rotate` share.
-/// True when `session`, last used at `seen`, holds at `now`. A last use
-/// after `now` counts as now: `SessionTable::get_seen_at` moves it back.
+/// `rotate` share. A last use after `now` counts as now:
+/// `SessionTable::get_seen_at` moves it back.
 fn in_time(session: &Session, seen: u64, now: u64) -> bool {
     now < session.expires_ms && (session.idle_ms == 0 || now - seen.min(now) < session.idle_ms)
+}
+
+/// An identifier row naming an account whose sealed record does not list
+/// the identifier.
+fn identifier_mismatch() -> Error {
+    Error::corrupt(
+        "an identifier record (it names an account that does not list it)",
+        0,
+    )
 }
 
 /// The mark of a stored credential: whether it is still the one a check
@@ -5819,15 +5894,26 @@ impl AuthTx<'_, '_> {
     /// otherwise. Two uses of one code at once give `true` to one. Sign the
     /// account in, or let it set a new password, only on `true`.
     ///
+    /// Since 0.9.56 a refused code counts as a wrong second-factor code (the
+    /// count TOTP codes share): enough of them lock the account's codes out
+    /// for the realm's lock-out time, and then every code is refused
+    /// unchecked. Each refusal raises
+    /// [`SecurityEvent::RecoveryCodeFailed`] once the commit lands.
+    ///
     /// # Errors
     ///
     /// Only storage errors.
     pub fn use_recovery_code(&mut self, account: AccountId, code: &str) -> Result<bool> {
-        match &mut *self.part {
+        let used = match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.use_recovery_code(account, code),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.use_recovery_code(account, code),
+        }?;
+        if !used {
+            self.security
+                .push(SecurityEvent::RecoveryCodeFailed { account });
         }
+        Ok(used)
     }
 
     /// Make an API key for `account`: a credential for a program, with
@@ -5918,6 +6004,22 @@ impl AuthTx<'_, '_> {
 }
 
 impl LocalTx<'_, '_> {
+    /// True when `account` is in the store and this work has not erased
+    /// it: a key, device, or token made after an erasure in the same commit
+    /// is refused as for any missing account (0.9.56; before, it was
+    /// written for the erased account).
+    fn live_account(&self, account: AccountId) -> Result<bool> {
+        Ok(!self.erased_here(account) && self.staged.engine.account_exists(account)?)
+    }
+
+    /// True when this work erases `account`.
+    fn erased_here(&self, account: AccountId) -> bool {
+        self.staged
+            .ops
+            .iter()
+            .any(|op| matches!(op, StagedOp::EraseAccount { account: a, .. } if *a == account))
+    }
+
     fn create_account(&mut self, identifier: &str, password: &HashedPassword) -> Result<AccountId> {
         let engine = self.staged.engine;
         let normalized = normalize_identifier(identifier)?;
@@ -6114,7 +6216,7 @@ impl LocalTx<'_, '_> {
         if !self.staged.accounts.contains(&account)
             && !{
                 self.staged.note(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -6228,7 +6330,7 @@ impl LocalTx<'_, '_> {
         if !self.staged.accounts.contains(&account)
             && !{
                 self.staged.note(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -6328,7 +6430,7 @@ impl LocalTx<'_, '_> {
                     && {
                         self.staged
                             .note(account_key(engine.collection, session.account));
-                        engine.account_exists(session.account)
+                        self.live_account(session.account)
                     }? =>
             {
                 session.account
@@ -6528,7 +6630,7 @@ impl LocalTx<'_, '_> {
         if !self.staged.accounts.contains(&account)
             && !{
                 self.staged.note(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -6954,6 +7056,10 @@ impl LocalTx<'_, '_> {
     }
 
     fn record(&self, account: AccountId) -> Result<Option<AccountRecord>> {
+        // Erased by this work: gone for what it stages after.
+        if self.erased_here(account) {
+            return Ok(None);
+        }
         if let Some(record) = self.staged.updated.get(&account) {
             return Ok(Some(record.clone()));
         }
@@ -7202,7 +7308,7 @@ impl LocalTx<'_, '_> {
     #[cfg(feature = "totp")]
     fn add_totp(&mut self, account: AccountId) -> Result<totp::TotpEnrollment> {
         let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        if !self.staged.accounts.contains(&account) && !self.live_account(account)? {
             return Err(Error::invalid("account", "no such account"));
         }
         self.staged.note(totp_conflict(&account));
@@ -7334,8 +7440,7 @@ impl LocalTx<'_, '_> {
 
     #[cfg(feature = "passkey")]
     fn passkey_registration(&mut self, account: AccountId) -> Result<passkey::PasskeyChallenge> {
-        let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        if !self.staged.accounts.contains(&account) && !self.live_account(account)? {
             return Err(Error::invalid("account", "no such account"));
         }
         self.passkey_challenge(PASSKEY_REGISTRATION_PAYLOAD, account)
@@ -7464,7 +7569,7 @@ impl LocalTx<'_, '_> {
                 self.staged
                     .writes
                     .push(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -7636,7 +7741,7 @@ impl LocalTx<'_, '_> {
 
     fn new_recovery_codes(&mut self, account: AccountId) -> Result<recovery::RecoveryCodes> {
         let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        if !self.staged.accounts.contains(&account) && !self.live_account(account)? {
             return Err(Error::invalid("account", "no such account"));
         }
         let mut codes = Vec::with_capacity(recovery::COUNT);
@@ -7652,7 +7757,14 @@ impl LocalTx<'_, '_> {
 
     fn use_recovery_code(&mut self, account: AccountId, code: &str) -> Result<bool> {
         let engine = self.staged.engine;
+        let key = *account.as_bytes();
+        let now = now_ms();
+        // Locked out by wrong codes: none is checked.
+        if engine.code_locked_until(key, now).is_some() {
+            return Ok(false);
+        }
         let Some(symbols) = recovery::normalize(code) else {
+            let _ = engine.count_code_failure(key, now);
             return Ok(false);
         };
         let digest = engine.recovery_digest(account, &symbols[..])?;
@@ -7678,9 +7790,12 @@ impl LocalTx<'_, '_> {
         // Keyed digests: comparing them reveals nothing of the code.
         digests.retain(|d| *d != digest);
         if digests.len() == before {
+            let _ = engine.count_code_failure(key, now);
             self.staged.writes.push(recovery_conflict(&account));
             return Ok(false);
         }
+        // An accepted code, as with TOTP: the count starts again.
+        engine.clear_code_failures(key);
         self.stage_recovery(account, &digests, true)?;
         Ok(true)
     }
@@ -7723,7 +7838,7 @@ impl LocalTx<'_, '_> {
                 self.staged
                     .writes
                     .push(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -10214,6 +10329,48 @@ mod tests {
             assert!(db.auth().sessions(ann).unwrap().is_empty());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With every hashing slot taken, a caller waits for one to be freed,
+    /// up to its limit, behind at most two waiting per slot.
+    #[test]
+    fn test_a_hash_waits_briefly_for_a_slot() {
+        let hashing = Hashing::default();
+        let wait = Duration::from_secs(5);
+        let held = hashing.take(1, wait).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| hashing.take(1, wait).map(drop).is_ok());
+            while hashing.lock().waiting == 0 {
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert!(waiter.join().unwrap());
+        });
+        // Not freed in time: `Busy` after the wait, not before it.
+        let held = hashing.take(1, wait).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            hashing.take(1, Duration::from_millis(100)),
+            Err(Error::Busy { .. })
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        // Two waiting per slot at most: a third is `Busy` at once.
+        std::thread::scope(|scope| {
+            let waiters: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| hashing.take(1, wait).map(drop).is_ok()))
+                .collect();
+            while hashing.lock().waiting < 2 {
+                std::thread::yield_now();
+            }
+            let started = std::time::Instant::now();
+            assert!(matches!(hashing.take(1, wait), Err(Error::Busy { .. })));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            drop(held);
+            for waiter in waiters {
+                assert!(waiter.join().unwrap());
+            }
+        });
+        assert_eq!(hashing.lock().running, 0);
     }
 
     /// A passkey sign-in challenge holds for five minutes from the second

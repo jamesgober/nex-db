@@ -130,3 +130,52 @@ fn test_repeated_failures_report_the_lock_out() {
     assert!(events.contains(&SecurityEvent::LockedOut { account: ann }));
     assert_eq!(events.last(), Some(&SecurityEvent::SignInBlocked));
 }
+
+/// On Unix the database makes its directories owner-only, narrows `auth`
+/// when an earlier release left it wider, and reports a database directory
+/// others can read without changing it.
+#[cfg(unix)]
+#[test]
+fn test_directories_others_can_read_are_narrowed_or_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    #[derive(Clone, Default)]
+    struct Wide(Arc<Mutex<Vec<(PathBuf, u32)>>>);
+    impl Observer for Wide {
+        fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+            if let nex_db::StorageEvent::OpenToOthers { path, mode } = event {
+                self.0.lock().unwrap().push((path.clone(), *mode));
+            }
+        }
+    }
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = TempDir::new("modes");
+    let made = dir.0.join("db");
+    let wide = Wide::default();
+    drop(
+        Database::builder(&made)
+            .observer(wide.clone())
+            .open()
+            .unwrap(),
+    );
+    assert_eq!(mode(&dir.0), 0o700);
+    assert_eq!(mode(&made), 0o700);
+    assert_eq!(mode(&made.join("auth")), 0o700);
+    assert_eq!(mode(&made.join("auth").join("keys")), 0o600);
+    assert!(wide.0.lock().unwrap().is_empty());
+
+    let set = |path: &std::path::Path, bits| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    set(&made, 0o755);
+    set(&made.join("auth"), 0o755);
+    drop(
+        Database::builder(&made)
+            .observer(wide.clone())
+            .open()
+            .unwrap(),
+    );
+    assert_eq!(mode(&made), 0o755);
+    assert_eq!(mode(&made.join("auth")), 0o700);
+    assert_eq!(*wide.0.lock().unwrap(), [(made.clone(), 0o755)]);
+}

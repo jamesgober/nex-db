@@ -361,6 +361,13 @@ pub enum SecurityEvent {
         /// The account.
         account: AccountId,
     },
+    /// A recovery code was refused for `account` (0.9.56): wrong, already
+    /// used, or tried while the account was locked out by wrong codes.
+    /// Raised once the commit that tried it lands.
+    RecoveryCodeFailed {
+        /// The account.
+        account: AccountId,
+    },
 }
 
 /// A scheduled content release ran, or could not (0.9.30): raised after
@@ -444,6 +451,20 @@ pub enum StorageEvent {
         /// source.
         error: Error,
     },
+    /// On Unix, the database directory, or a key file kept outside it
+    /// ([`Keys::file`](crate::Keys::file)), can be read by other users:
+    /// its mode gives group or others any access (0.9.56). Reported once
+    /// at open; nothing is changed, as the directory or file is the
+    /// application's. The database makes its own directories (and a new
+    /// database directory) owner-only and narrows `auth` to owner-only at
+    /// open. Never reported on Windows, where access comes from the
+    /// directory's ACL (see the API documentation, "File permissions").
+    OpenToOthers {
+        /// The directory or file.
+        path: std::path::PathBuf,
+        /// Its permission bits, as `ls -l` shows them in octal (0o755).
+        mode: u32,
+    },
 }
 
 /// The observer, or none.
@@ -473,7 +494,6 @@ impl Observers {
         }
     }
 
-    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn storage(&self, event: &StorageEvent) {
         if let Some(o) = &self.0 {
             o.on_storage_event(event);

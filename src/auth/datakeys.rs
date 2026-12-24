@@ -346,11 +346,18 @@ impl DataKeys {
             file.seek(SeekFrom::Start(at))
                 .and_then(|_| file.write_all(data))
         };
+        // A copy an earlier reseal left (the file itself is there, or this
+        // would not run), then a new file that follows no link.
+        match std::fs::remove_file(next) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::storage("writing the data key file", e));
+            }
+            _ => {}
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(next)
             .map_err(io("writing the data key file"))?;
         write(&mut file, 0, &out)

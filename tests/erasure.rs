@@ -120,3 +120,42 @@ fn test_an_erased_account_is_gone_everywhere_and_stays_gone() {
         ));
     }
 }
+
+/// One commit that erases an account and then makes a credential for it is
+/// refused whole: the credential would outlive the erasure.
+#[test]
+fn test_nothing_is_made_for_an_account_erased_in_the_same_commit() {
+    let dir = TempDir::new("erase-then-make");
+    let db = Database::open(&dir.0).unwrap();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    type Make<'a> = &'a dyn Fn(&mut nex_db::AuthTx<'_, '_>) -> nex_db::Result<()>;
+    let make: [Make<'_>; 3] = [
+        &|auth| auth.create_api_key(ann, &["read"], None).map(drop),
+        &|auth| auth.issue_session(ann, SessionSpec::web()).map(drop),
+        &|auth| {
+            auth.single_use_token(
+                nex_db::Purpose::ResetPassword,
+                ann,
+                std::time::Duration::from_secs(600),
+            )
+            .map(drop)
+        },
+    ];
+    for make in make {
+        let refused = db.commit(|tx| {
+            let mut auth = tx.auth();
+            auth.erase_account(ann)?;
+            make(&mut auth)
+        });
+        assert!(
+            matches!(refused, Err(nex_db::Error::Invalid { .. })),
+            "{refused:?}"
+        );
+    }
+    // Nothing of those commits landed: the account is still there.
+    assert!(matches!(
+        db.auth().verify_password("ann@example.com", PASSWORD).unwrap(),
+        PasswordCheck::Verified(account) if account == ann
+    ));
+    db.auth().erase_account(ann).unwrap();
+}

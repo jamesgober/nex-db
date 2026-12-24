@@ -629,3 +629,70 @@ fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
         SignIn::Success { .. }
     ));
 }
+
+/// Attack: with write access to the directory but no key, point another
+/// account's identifier rows (kept in the clear) at the administrator's
+/// account, then sign in, reset a password, or sign in through the linked
+/// identity with that identifier. Stopped by the account's sealed record,
+/// which lists its identifiers: a row naming an account that does not list
+/// it is refused as `Corrupt` on every lookup (0.9.56).
+#[test]
+fn test_an_identifier_row_pointed_at_another_account_is_refused() {
+    let dir = TempDir::new("moved-identifier");
+    let db_dir = dir.0.join("db");
+    let keys = || Keys::file(dir.0.join("elsewhere.key"));
+    let open = || Database::builder(&db_dir).keys(keys()).open().unwrap();
+    let password = "a long enough password";
+    let (admin, mallory) = {
+        let db = open();
+        let admin = db.auth().sign_up("admin@example.com", password).unwrap();
+        let mallory = db.auth().sign_up("mallory@example.com", password).unwrap();
+        db.auth()
+            .link_external(mallory, "https://idp.example.com", "mallory-1")
+            .unwrap();
+        db.compact().unwrap();
+        (admin, mallory)
+    };
+    {
+        let store = lsm_db::Lsm::open(db_dir.join("auth").join("accounts")).unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = store.scan(vec![0u8]..vec![0xffu8]).unwrap().collect();
+        let moved: Vec<_> = rows
+            .iter()
+            .filter(|(k, v)| k.get(4) == Some(&b'i') && v.as_slice() == mallory.as_bytes())
+            .collect();
+        assert_eq!(moved.len(), 2, "the address and the linked identity");
+        for (key, _) in moved {
+            store.put(key.clone(), admin.as_bytes()).unwrap();
+        }
+        store.flush().unwrap();
+    }
+    let db = open();
+    let refused = |result: Result<String, Error>| match result {
+        Err(Error::Corrupt { .. }) => {}
+        other => panic!("refused as corrupt, got {other:?}"),
+    };
+    refused(
+        db.auth()
+            .verify_password("mallory@example.com", password)
+            .map(|c| format!("{c:?}")),
+    );
+    refused(
+        db.auth()
+            .single_use_token_for(
+                "mallory@example.com",
+                nex_db::Purpose::ResetPassword,
+                Duration::from_secs(600),
+            )
+            .map(|t| format!("{:?}", t.is_some())),
+    );
+    refused(
+        db.auth()
+            .find_external("https://idp.example.com", "mallory-1")
+            .map(|a| format!("{a:?}")),
+    );
+    // The administrator's own identifier still works.
+    assert!(matches!(
+        db.auth().verify_password("admin@example.com", password).unwrap(),
+        nex_db::PasswordCheck::Verified(account) if account == admin
+    ));
+}

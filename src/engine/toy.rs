@@ -479,9 +479,9 @@ fn test_a_failed_checkpoint_stops_writes_and_marks_the_database() {
     let a = db.collection("a");
     db.commit(&[&ToyStaged::new(&db.toys.a, a).put(1, 1)])
         .unwrap();
-    // The toy store's next write fails: a directory where its temporary
-    // file goes.
-    let blocker = db.toys.a.file.with_extension("tmp");
+    // The toy store's next write fails: a directory where its whole new
+    // file is renamed to before it replaces the old one.
+    let blocker = fs::next_of(&db.toys.a.file);
     std::fs::create_dir(&blocker).unwrap();
     assert!(matches!(
         db.core.checkpoint(&db.toys, true),

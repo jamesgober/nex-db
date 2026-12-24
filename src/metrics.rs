@@ -33,7 +33,7 @@ const CODES: [&str; 15] = [
 ];
 
 /// Security event kinds, as labels.
-const KINDS: [&str; 14] = [
+const KINDS: [&str; 15] = [
     "sign_in_failed",
     "locked_out",
     "sign_in_blocked",
@@ -48,6 +48,7 @@ const KINDS: [&str; 14] = [
     "external_linked",
     "external_unlinked",
     "rotated_token_reused",
+    "recovery_code_failed",
 ];
 
 /// Reports a database's commits, errors, and security events into a
@@ -141,6 +142,7 @@ impl Observer for Recorder {
             SecurityEvent::ExternalLinked { .. } => 11,
             SecurityEvent::ExternalUnlinked { .. } => 12,
             SecurityEvent::RotatedTokenReused { .. } => 13,
+            SecurityEvent::RecoveryCodeFailed { .. } => 14,
         };
         if let Some(counter) = self.security.get(kind) {
             counter.inc();
@@ -150,6 +152,7 @@ impl Observer for Recorder {
     fn on_storage_event(&self, event: &StorageEvent) {
         match event {
             StorageEvent::CompactionFailed { .. } => self.compaction_failures.inc(),
+            StorageEvent::OpenToOthers { .. } => {}
         }
     }
 }
@@ -235,6 +238,12 @@ mod tests {
                     account: crate::AccountId::from_bytes([1; 16]),
                 },
                 "rotated_token_reused",
+            ),
+            (
+                SecurityEvent::RecoveryCodeFailed {
+                    account: crate::AccountId::from_bytes([1; 16]),
+                },
+                "recovery_code_failed",
             ),
         ] {
             recorder.on_security_event(&event);

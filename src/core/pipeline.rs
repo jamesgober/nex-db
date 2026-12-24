@@ -251,6 +251,8 @@ impl Core {
         if fs::sync_failed_marked(dir)? {
             return Err(Error::SyncFailed);
         }
+        fs::remove_leftovers(dir)?;
+        fs::remove_leftovers(&core_dir)?;
         let catalog = Catalog::open(&core_dir)?;
         let log = CommitLog::open(&core_dir.join("log"))?;
         let new_database = log.is_empty();

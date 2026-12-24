@@ -38,6 +38,7 @@ pub(crate) fn create_dir(dir: &Path) -> Result<()> {
     disk::create_dir_all(dir).map_err(err)?;
     // Shallowest first: each name lands in a parent already durable.
     for created in missing.iter().rev() {
+        narrow(created, 0o700)?;
         sync_dir(parent(created)).map_err(err)?;
     }
     if missing.is_empty() {
@@ -77,6 +78,115 @@ pub(crate) fn next_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// On Unix, the permission bits of `path` when they give group or others
+/// any access; `None` when they give none, when it cannot be read, and on
+/// other systems.
+pub(crate) fn open_to_others(path: &Path) -> Option<u32> {
+    #[cfg(all(unix, not(outage)))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o7777;
+        (mode & 0o077 != 0).then_some(mode)
+    }
+    #[cfg(not(all(unix, not(outage))))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// On Unix, set `path`'s permission bits to `mode` (owner-only: 0o700 for
+/// a directory, 0o600 for a file) when they give group or others any
+/// access. Nothing on other systems.
+pub(crate) fn narrow(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(all(unix, not(outage)))]
+    if open_to_others(path).is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| Error::storage("making a database directory owner-only", e))?;
+    }
+    #[cfg(not(all(unix, not(outage))))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// A new name for a temporary file beside `path`: `path`, a dot, 32 random
+/// hex digits, and `.tmp`. Nobody can place a file or link under it ahead
+/// of time, and [`create_new`] refuses one that is there anyway.
+pub(crate) fn temp_name(path: &Path) -> io::Result<PathBuf> {
+    let random = crypt_io::generate_key().map_err(io::Error::other)?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    for byte in &random[..16] {
+        name.push(format!("{byte:02x}"));
+    }
+    name.push(".tmp");
+    Ok(PathBuf::from(name))
+}
+
+/// Open a new file at `path` for writing, owner-only on Unix: fails when
+/// anything is there already, a file or a link, so nothing else is written
+/// through it.
+pub(crate) fn create_new(path: &Path) -> io::Result<disk::File> {
+    let mut options = disk::OpenOptions::new();
+    let _ = options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Remove what a crash left of a temporary file in `dir`: names
+/// [`temp_name`] makes, and the fixed `.tmp` names releases before 0.9.56
+/// used for the files [`write_atomic`] replaces. Called at open, before
+/// those files are written.
+pub(crate) fn remove_leftovers(dir: &Path) -> Result<()> {
+    let entries = match disk::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::storage("listing a database directory", e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::storage("listing a database directory", e))?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(is_leftover) {
+            disk::remove_file(entry.path())
+                .map_err(|e| Error::storage("removing a temporary file", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// The temporary names releases before 0.9.56 gave the files
+/// [`write_atomic`] replaces in the database's own directories: the file's
+/// name with its extension made `tmp` (`key.check` gave `key.tmp`).
+const OLD_TEMPS: &[&str] = &[
+    "catalog.tmp",
+    "keys.tmp",
+    "key.tmp",
+    "keyring.tmp",
+    "sealed.tmp",
+    "sessions.tmp",
+    "BACKUP.tmp",
+    "SWITCH.tmp",
+];
+
+fn is_leftover(name: &str) -> bool {
+    if OLD_TEMPS.contains(&name) {
+        return true;
+    }
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    stem.len() > 33
+        && stem.as_bytes()[stem.len() - 33] == b'.'
+        && stem[stem.len() - 32..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The directory holding `path`: `.` for a bare name.
 fn parent(path: &Path) -> &Path {
     match path.parent() {
@@ -86,34 +196,35 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// Replace `path` with `bytes` so that a crash leaves either the old file or
-/// the new one, never a mix: write a temporary file, sync it, rename it to
+/// the new one, never a mix: write a new file under a [`temp_name`] (made
+/// with [`create_new`], so it follows no link), sync it, rename it to
 /// `path` with `.next` added, rename that over `path`, then sync the
 /// directory. A file under the `.next` name is always whole, so where the
 /// rename over `path` is not one step (FAT and exFAT remove the old file
 /// first) and a crash leaves the new file alone, [`read_optional`] takes it.
 /// Read these files only through [`read_optional`].
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
     let next = next_of(path);
-    let write = || -> io::Result<()> {
-        let mut options = disk::OpenOptions::new();
-        let _ = options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let _ = options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
+    let mut tmp = None;
+    let mut write = || -> io::Result<()> {
+        let name = tmp.insert(temp_name(path)?);
+        let mut file = create_new(name)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         crash_point!();
-        disk::rename(&tmp, &next)?;
+        disk::rename(&*name, &next)?;
         crash_point!();
         disk::rename(&next, path)?;
         sync_dir(parent(path))
     };
-    write().map_err(|e| Error::storage("replacing a database file", e))
+    write().map_err(|e| {
+        // Never past the rename to `.next`: then the name is gone.
+        if let Some(tmp) = &tmp {
+            let _ = disk::remove_file(tmp);
+        }
+        Error::storage("replacing a database file", e)
+    })
 }
 
 /// Make a rename in `dir` durable. Windows offers no way to open a directory
@@ -577,6 +688,79 @@ mod tests {
         assert_eq!(read_optional(&path).unwrap().unwrap(), b"two");
         assert!(!path.with_extension("tmp").exists());
         assert!(!next_of(&path).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The temporary file is new each time and taken only when nothing is
+    /// there: a file planted under the name the write uses before 0.9.56
+    /// is neither written through nor moved, and none is left behind.
+    #[test]
+    fn test_a_write_goes_through_no_file_that_was_there() {
+        let dir = temp_dir("planted");
+        let path = dir.join("catalog");
+        let planted = dir.join("catalog.tmp");
+        fs::write(&planted, b"not the database's").unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let outside = dir.join("outside");
+            fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("keys.tmp")).unwrap();
+            outside
+        };
+        write_atomic(&path, b"one").unwrap();
+        #[cfg(unix)]
+        write_atomic(&dir.join("keys"), b"key").unwrap();
+        assert_eq!(fs::read(&planted).unwrap(), b"not the database's");
+        #[cfg(unix)]
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        let first = temp_name(&path).unwrap();
+        assert_ne!(first, temp_name(&path).unwrap());
+        assert!(is_leftover(first.file_name().unwrap().to_str().unwrap()));
+        fs::write(&first, b"there").unwrap();
+        assert!(create_new(&first).is_err());
+        fs::remove_file(&first).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with("keys") && n != "outside")
+            .collect();
+        names.sort();
+        assert_eq!(names, ["catalog", "catalog.tmp"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a crash leaves of temporary files goes at open, and nothing
+    /// else does.
+    #[test]
+    fn test_leftover_temporary_files_go_at_open() {
+        let dir = temp_dir("leftovers");
+        drop(crate::open(&dir).unwrap());
+        let random = "0123456789abcdef0123456789abcdef";
+        let core = dir.join("core");
+        let auth = dir.join("auth");
+        let left = [
+            core.join(format!("catalog.{random}.tmp")),
+            core.join("catalog.tmp"),
+            dir.join("SWITCH.tmp"),
+            auth.join(format!("keyring.{random}.tmp")),
+            auth.join("key.tmp"),
+        ];
+        let kept = [
+            core.join("notes.tmp"),
+            core.join(format!("catalog.{}.tmp", &random[1..])),
+            core.join(format!("catalog-{random}.tmp")),
+            auth.join(format!("keyring.{random}.tmp.old")),
+        ];
+        for file in left.iter().chain(&kept) {
+            fs::write(file, b"left").unwrap();
+        }
+        drop(crate::open(&dir).unwrap());
+        for file in &left {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        for file in &kept {
+            assert!(file.exists(), "{}", file.display());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

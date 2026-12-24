@@ -330,10 +330,15 @@ impl Host {
         let done = self
             .each(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))
             .and_then(|()| crate::auth::clear_sealed(&auth_dir));
-        // A failed unseal keeps no key it fetched; a failed undo keeps the
-        // one it held.
+        // A failed unseal keeps no key it fetched, and seals again the
+        // realms it unsealed; a failed undo keeps the one it held.
         if done.is_ok() || was_held {
             *self.root.write().unwrap_or_else(PoisonError::into_inner) = Some(root);
+        } else {
+            let _ = self.each(&mut |engine| {
+                engine.seal_finish();
+                Ok(())
+            });
         }
         done?;
         self.sealed.store(false, Ordering::Release);

@@ -532,8 +532,14 @@ fn copy_synced(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
     }
-    let tmp = to.with_extension("tmp");
-    let _ = fs::copy(from, &tmp).map_err(io("copying a file"))?;
+    // A new name, taken with `create_new`: the copy goes through no file
+    // or link that was there before.
+    let tmp = nfs::temp_name(to).map_err(io("copying a file"))?;
+    drop(nfs::create_new(&tmp).map_err(io("copying a file"))?);
+    if let Err(e) = fs::copy(from, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::storage("copying a file", e));
+    }
     // Windows syncs only a handle open for writing.
     fs::OpenOptions::new()
         .write(true)

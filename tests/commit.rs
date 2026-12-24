@@ -1618,6 +1618,48 @@ fn test_api_keys_check_scope_expire_revoke_and_survive_reopen() {
     let _ = id;
 }
 
+/// Wrong recovery codes count as wrong second-factor codes: the realm's
+/// tenth locks the account's codes out, and then a good code is refused
+/// unchecked; each refusal is reported.
+#[test]
+fn test_wrong_recovery_codes_lock_the_codes_out() {
+    let dir = TempDir::new("recovery-guesses");
+    let events = Events::default();
+    let db = Database::builder(&dir.0)
+        .observer(events.clone())
+        .open()
+        .unwrap();
+    let password = db.auth().hash_password(PASSWORD).unwrap();
+    let ann = db
+        .auth()
+        .create_account("ann@example.com", &password)
+        .unwrap();
+    let codes = db.auth().new_recovery_codes(ann).unwrap();
+    let good: Vec<String> = codes.codes().map(str::to_owned).collect();
+    for guess in 0..9 {
+        let wrong = if guess % 2 == 0 {
+            "not a code"
+        } else {
+            "zzzzz-zzzzz"
+        };
+        assert!(!db.auth().use_recovery_code(ann, wrong).unwrap());
+    }
+    // Nine wrong: a good code still works, and starts the count again.
+    assert!(db.auth().use_recovery_code(ann, &good[0]).unwrap());
+    for _ in 0..10 {
+        assert!(!db.auth().use_recovery_code(ann, "zzzzz-zzzzz").unwrap());
+    }
+    assert!(!db.auth().use_recovery_code(ann, &good[1]).unwrap());
+    let refused = events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| **e == SecurityEvent::RecoveryCodeFailed { account: ann })
+        .count();
+    assert_eq!(refused, 20);
+}
+
 #[test]
 fn test_recovery_codes_work_once_and_replace_each_other() {
     let dir = TempDir::new("recovery");

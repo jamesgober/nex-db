@@ -167,7 +167,10 @@ impl Engines {
             for event in &mut events {
                 let crate::observe::StorageEvent::CompactionFailed {
                     store, failures, ..
-                } = event;
+                } = event
+                else {
+                    continue;
+                };
                 *failures = match counts.iter_mut().find(|(dir, _)| dir == store) {
                     Some((_, n)) => {
                         *n += 1;
@@ -324,11 +327,27 @@ impl Engines {
     /// The sealed mark is removed once every realm holds its keys and has
     /// written its session checkpoint.
     #[cfg(feature = "auth")]
-    fn unseal_with(&self, root: keys::Root) -> Result<()> {
+    /// Unseal every realm with `root`. `undo` for a seal that failed, where
+    /// realms may still hold their keys; else a failure seals again the
+    /// realms it unsealed (0.9.56; before, they kept their keys while the
+    /// database stayed sealed).
+    fn unseal_with(&self, root: keys::Root, undo: bool) -> Result<()> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
-        self.local_realms(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))?;
-        crash_point!();
-        crate::auth::clear_sealed(&self.dir.join("auth"))?;
+        let done = self
+            .local_realms(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))
+            .and_then(|()| {
+                crash_point!();
+                crate::auth::clear_sealed(&self.dir.join("auth"))
+            });
+        if let Err(err) = done {
+            if !undo {
+                let _ = self.local_realms(&mut |engine| {
+                    engine.seal_finish();
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
         *self.root.write().unwrap_or_else(PoisonError::into_inner) = Some(root);
         self.sealed.store(false, Ordering::Release);
         self.local_realms(&mut |engine| {
@@ -351,7 +370,7 @@ impl Engines {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        self.unseal_with(keys::root_key(&keys, &self.dir.join("auth"), false)?)
+        self.unseal_with(keys::root_key(&keys, &self.dir.join("auth"), false)?, false)
     }
 
     /// Re-key: a new root key from `keys`, and new encryption keys for
@@ -488,7 +507,7 @@ impl Engines {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         match root {
-            Some(root) => self.unseal_with(root),
+            Some(root) => self.unseal_with(root, true),
             // The keys were dropped: the seal took effect.
             None => Ok(()),
         }
@@ -1244,6 +1263,18 @@ impl Database {
             let found = core.catalog().collection(expected.id);
             if !found.is_some_and(|c| c.engine == expected.engine && c.name == expected.name) {
                 return Err(Error::corrupt("the catalog (default collections)", 0));
+            }
+        }
+        // Unix only: a directory or key file others can read, reported and
+        // left as it is.
+        for path in std::iter::once(builder.dir.as_path()).chain(builder.keys.key_file_path()) {
+            if let Some(mode) = fs::open_to_others(path) {
+                builder
+                    .observers
+                    .storage(&crate::observe::StorageEvent::OpenToOthers {
+                        path: path.to_path_buf(),
+                        mode,
+                    });
             }
         }
         #[cfg_attr(not(feature = "content"), allow(unused_mut))]
@@ -3220,6 +3251,75 @@ mod tests {
 
     use crate::{Database, Health, Observer, StorageEvent};
 
+    /// An unseal that fails after some realms took their keys back drops
+    /// those keys again: no realm holds keys while the database is sealed.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_failed_unseal_leaves_no_realm_with_its_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-unseal-fails-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = crate::open(&dir).unwrap();
+        db.define_realm("staff", crate::RealmPolicy::new()).unwrap();
+        let _ = db
+            .auth_realm("staff")
+            .unwrap()
+            .sign_up("ann", "a long password");
+        db.seal().unwrap();
+        let held = || {
+            let mut held = 0;
+            db.inner
+                .engines
+                .local_realms(&mut |engine| {
+                    held += usize::from(!engine.sealed());
+                    Ok(())
+                })
+                .unwrap();
+            held
+        };
+        assert_eq!(held(), 0);
+        // The sealed mark cannot be removed: the unseal's last step fails.
+        let mark = dir.join("auth").join(crate::auth::SEALED_FILE);
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&mark)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let lock = {
+            use std::os::unix::fs::PermissionsExt;
+            let auth = dir.join("auth");
+            std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o500)).unwrap();
+            auth
+        };
+        let failed = db.unseal();
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        if failed.is_ok() {
+            // Run with rights that remove it anyway (root): nothing shown.
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert!(db.is_sealed());
+        assert_eq!(held(), 0);
+        db.unseal().unwrap();
+        assert_eq!(held(), 2);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Keeps the store and count of each compaction failure reported.
     #[derive(Default)]
     struct Failures(Mutex<Vec<(PathBuf, u64)>>);
@@ -3235,6 +3335,7 @@ mod tests {
                     assert!(matches!(error, crate::Error::Storage { .. }), "{error:?}");
                     self.0.lock().unwrap().push((store.clone(), *failures));
                 }
+                StorageEvent::OpenToOthers { .. } => {}
             }
         }
     }

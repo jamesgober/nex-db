@@ -598,7 +598,9 @@ assert!(matches!(
 Passwords are hashed with Argon2id inside the auth engine; the hash never
 leaves it. `HashedPassword` is opaque and wiped on drop. Hashing takes tens of
 milliseconds by design, and only as many hashes run at once as there are
-hashing slots; past that, `Error::Busy`. An unknown identifier costs the same
+hashing slots; past that a call waits up to 250 ms for a slot, behind at most
+two waiting per slot (since 0.9.56), then gets `Error::Busy`. An unknown
+identifier costs the same
 work as a wrong password, and both give `SignIn::Failed`, so the outcome does
 not reveal which accounts exist.
 
@@ -1238,6 +1240,12 @@ restricted, `ReadProcessMemory` on Windows) and can drive every auth operation
 over the channel. Running the auth process as another user, with its key file
 readable by that user only, would add protection against a compromised
 application; nex-db does not do that itself.
+
+A core dump of the auth process holds its keys, password hashes, and
+decrypted records. Turn core dumps off for the service that runs it: on
+Linux `LimitCORE=0` in the systemd unit (or `ulimit -c 0` before it starts)
+and no crash collector that keeps dumps of it; on Windows no full dump
+under Windows Error Reporting's `LocalDumps` for the program.
 
 `serve_auth_process` does not belong in a program that runs with raised
 privileges (setuid or setgid, or started by a service with rights the user
@@ -2205,6 +2213,35 @@ The steps for each error that keeps a database closed are in
 | `LogCut::kept_records() -> u64` | 0.9.40 | records the cut log keeps |
 | `LogCut::last_kept() -> Option<Position>` | 0.9.40 | the last commit the cut log keeps; compare it with the last position known to be saved |
 | `LogCut::cut_bytes() -> u64` | 0.9.40 | bytes of log the cut removes |
+
+## File permissions
+
+The database directory holds the key file (with the default
+`Keys::directory`), the sealed account records, and the session checkpoint.
+Who can read it is decided by the operating system.
+
+- **Unix.** Since 0.9.56 every directory the database makes (a new database
+  directory included) is owner-only (0700), and the files it writes whole
+  (the key file, the key check, the key ring, the catalog, the session
+  checkpoint) are 0600. At open, `auth` is narrowed to 0700 when an earlier
+  release left it wider. A database directory, or a key file named with
+  `Keys::file`, that group or others can read is reported once at open as
+  `StorageEvent::OpenToOthers` and left as it is: run `chmod 700` on the
+  directory (and `chmod 600` on the key file). Store files keep the modes
+  their crates give them, inside directories only the owner can enter.
+- **Windows.** A new directory takes the access list of the one it is made
+  in, and nex-db sets none of its own yet (it forbids unsafe code and has no
+  Windows bindings; the call is to come through a building block). Keep the
+  database directory under a folder only the service account can read, not
+  under a shared root such as `C:\data`, or narrow it once with `icacls`:
+
+  ```text
+  icacls D:\db /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+  ```
+
+  Better still, keep the root key out of the directory: `Keys::vault`
+  (Credential Manager), `Keys::env`, or `Keys::secret`. No event is
+  reported on Windows.
 
 ## Errors
 

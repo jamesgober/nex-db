@@ -66,17 +66,11 @@ const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Before 0.8 a checkpoint or backup had two minutes like any request, and
 /// past them the auth process was ended and writes stopped.
 fn limit(op: u16) -> (Duration, &'static str) {
-    if matches!(
-        op,
-        super::op::CHECKPOINT
-            | super::op::BACKUP
-            | super::op::SEAL_BEGIN
-            | super::op::UNSEAL
-            | super::op::REKEY
-    ) {
+    if LONG_OPS.contains(&op) {
         (
             LONG_WAIT,
-            "it did not finish a checkpoint, backup, seal, unseal, or re-key in an hour, and was ended",
+            "it did not finish a long operation (opening its stores, a checkpoint, backup, \
+             compaction, seal, unseal, re-key, or audit export) in an hour, and was ended",
         )
     } else {
         (
@@ -85,6 +79,22 @@ fn limit(op: u16) -> (Duration, &'static str) {
         )
     }
 }
+/// The operations whose time grows with the data: they wait up to
+/// [`LONG_WAIT`]. A test checks that every operation is in this list or
+/// named as short on purpose.
+const LONG_OPS: &[u16] = &[
+    super::op::HOST,
+    super::op::CHECKPOINT,
+    super::op::BACKUP,
+    super::op::SEAL_BEGIN,
+    super::op::UNSEAL,
+    super::op::REKEY,
+    super::op::RETIRE,
+    super::op::COMPACT,
+    #[cfg(feature = "audit-export")]
+    super::op::AUDIT_EXPORT,
+];
+
 /// How often the watchdog checks the auth process and the waiting requests.
 /// An auth process that ends while no request is waiting stops writes
 /// within this time; one that ends during a request fails it at once.
@@ -737,7 +747,122 @@ mod tests {
         assert_eq!(limit(op::VALIDATE).0, REQUEST_WAIT);
         assert_eq!(limit(op::CHECKPOINT).0, LONG_WAIT);
         assert_eq!(limit(op::BACKUP).0, LONG_WAIT);
+        assert_eq!(limit(op::COMPACT).0, LONG_WAIT);
         assert!(LONG_WAIT > REQUEST_WAIT * 10);
+    }
+
+    /// Every operation is long or short on purpose: read from the module
+    /// that numbers them, so one added later fails here until it is put in
+    /// one list or the other.
+    #[test]
+    fn test_every_operation_has_its_limit_on_purpose() {
+        const LONG: &[&str] = &[
+            "HOST",
+            "CHECKPOINT",
+            "BACKUP",
+            "SEAL_BEGIN",
+            "UNSEAL",
+            "REKEY",
+            "RETIRE",
+            "COMPACT",
+            "AUDIT_EXPORT",
+        ];
+        // Bounded by what one call reads or writes, not by the data.
+        const SHORT: &[&str] = &[
+            "HELLO",
+            "APPLY",
+            "DURABLE",
+            "RECLAIM",
+            "SEAL_FINISH",
+            "SEALED",
+            "CONTENT_KEYS",
+            "VALIDATE",
+            "HASH",
+            "FORGET_HASH",
+            "CHECK",
+            "CLEAR_FAILURES",
+            "COUNT_FAILURE",
+            "NEEDS_SECOND_FACTOR",
+            "ACCOUNT_VIEW",
+            "ACCOUNT_NAMED",
+            "SESSIONS",
+            "API_KEY_CHECK",
+            "PASSKEYS",
+            "POLICY",
+            "LOCKED_UNTIL",
+            "API_KEYS",
+            "ACCOUNT_EXTERNAL",
+            "SEAL_AUDIT",
+            "AUDIT_KEY",
+            "DEVICES",
+            "DEVICE_CHALLENGE",
+            "PROVE_DEVICE",
+            "TX_VALIDATE_READS",
+            "TX_SEAL",
+            "TX_RELEASE",
+            "CREATE_ACCOUNT",
+            "ISSUE_SESSION",
+            "SINGLE_USE_TOKEN",
+            "STAGE_SINGLE_USE",
+            "REDEEM",
+            "REVOKE_ALL",
+            "ROTATE",
+            "SET_STANDING",
+            "ERASE_ACCOUNT",
+            "REAPPLY",
+            "SET_PASSWORD",
+            "ADD_IDENTIFIER",
+            "REMOVE_IDENTIFIER",
+            "DEFINE_ROLE",
+            "ASSIGN_ROLES",
+            "NEW_RECOVERY_CODES",
+            "USE_RECOVERY_CODE",
+            "CREATE_API_KEY",
+            "REVOKE_API_KEY",
+            "REVOKE_SESSION",
+            "REVOKE",
+            "PLANT_DECOY",
+            "RETIRE_DECOY",
+            "MARK_REKEYED",
+            "ADD_TOTP",
+            "CONFIRM_TOTP",
+            "CHECK_TOTP",
+            "REMOVE_TOTP",
+            "PASSKEY_REGISTRATION",
+            "PASSKEY_SIGN_IN",
+            "ADD_PASSKEY",
+            "REMOVE_PASSKEY",
+            "COMPLETE_PASSKEY",
+            "COMPLETE_SECOND_FACTOR",
+            "BIND_DEVICE",
+            "REMOVE_DEVICE",
+            "LINK_EXTERNAL",
+            "UNLINK_EXTERNAL",
+            "REVOKE_REUSED",
+            "ISSUE_SESSION_WITH_ID",
+            "ISSUE_SESSION_MARKED",
+            "STAGE_CHALLENGE_MARKED",
+        ];
+        let source = include_str!("mod.rs");
+        let start = source.find("pub(crate) mod op {").unwrap();
+        let end = start + source[start..].find("\n}\n").unwrap();
+        let mut seen = 0;
+        for line in source[start..end].lines() {
+            let Some(rest) = line.trim().strip_prefix("pub(crate) const ") else {
+                continue;
+            };
+            let (name, value) = rest.split_once(": u16 = ").unwrap();
+            let value: u16 = value.trim_end_matches(';').parse().unwrap();
+            seen += 1;
+            let long = LONG.contains(&name);
+            assert!(long != SHORT.contains(&name), "{name}: in one list, once");
+            if name == "AUDIT_EXPORT" && !cfg!(feature = "audit-export") {
+                continue;
+            }
+            let wait = if long { LONG_WAIT } else { REQUEST_WAIT };
+            assert_eq!(limit(value).0, wait, "{name}");
+        }
+        assert_eq!(seen, LONG.len() + SHORT.len());
     }
 
     /// The application takes the reply of an auth program that speaks its

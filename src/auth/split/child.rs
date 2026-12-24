@@ -721,7 +721,10 @@ impl<'h> State<'h> {
     /// flags, error or not: bit 0 nothing staged, bit 1 priority class.
     fn tx(&self, op: u16, r: &mut Reader<'_>, body: &mut Vec<u8>) -> u8 {
         let mut flags = 1u8;
-        let mut result = Vec::with_capacity(64);
+        // Holds new tokens, API keys, recovery codes and TOTP secrets: wiped
+        // when dropped, and large enough that none of those makes it grow
+        // (growing leaves the old copy behind).
+        let mut result = Zeroizing::new(Vec::with_capacity(1024));
         let outcome = (|| -> Result<()> {
             let id = r.u64()?;
             let collection = r.u32()?;

@@ -1268,8 +1268,14 @@ that touches auth one round trip per staged operation and two more. Since
 0.8 a session check allocates nothing in the application once its thread has
 made one, as in embedded mode, and both processes wipe every frame (which
 carries passwords, tokens, and secrets) once it is sent or handled. A request
-waits at most two minutes for its answer, a checkpoint or backup one hour;
-past that the auth process is ended and writes stop, as below. An answer too
+waits at most two minutes for its answer, and one whose time grows with the
+data one hour: opening the auth stores, a checkpoint, backup, compaction
+(since 0.9.56; before, a long compaction ended the auth process), seal,
+unseal, re-key, or audit export. Past that the auth process is ended and
+writes stop, as below. Since 0.9.56 a request carries no value longer than
+the auth process accepts for it (it sends one the auth process answers the
+same way), and the request that reads the answers hands that turn only to a
+request it has sent whole. An answer too
 long for one frame (16 MiB) returns `Error::Invalid`. In split
 mode `hash_password` returns a handle to a hash the auth process keeps; it
 works with the database that made it for ten minutes, then gives

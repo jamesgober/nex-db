@@ -19,7 +19,7 @@ const FORMAT: u8 = 1;
 /// Most scopes one key has.
 pub(crate) const MAX_SCOPES: usize = 32;
 /// Longest scope, in bytes.
-const MAX_SCOPE: usize = 64;
+pub(crate) const MAX_SCOPE: usize = 64;
 
 /// The id of an API key: for listing and revoking it. Its text form is 32
 /// hex digits; it cannot be turned into the key.

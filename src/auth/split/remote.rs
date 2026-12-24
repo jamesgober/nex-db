@@ -17,12 +17,13 @@ use super::{
 };
 use crate::{
     auth::{
-        AccountView, Checked, FORMAT, HashedPassword,
-        keys::{ApiKey, ApiKeyCheck, ApiKeyId},
+        AccountView, Checked, FORMAT, HashedPassword, MAX_IDENTIFIER, MAX_PASSWORD, MAX_PROVIDER,
+        MAX_SUBJECT,
+        keys::{ApiKey, ApiKeyCheck, ApiKeyId, MAX_SCOPE, MAX_SCOPES},
         realm::RealmPolicy,
-        recovery::RecoveryCodes,
+        recovery::{self, RecoveryCodes},
         roles::{Policy, Role, RoleId},
-        token::Token,
+        token::{self, Token},
         types::{
             Hashed, PasswordMark, Purpose, SessionId, SessionInfo, SessionSpec, Standing,
             Validation,
@@ -152,13 +153,17 @@ impl RemoteAuth {
     pub(crate) fn validate(&self, token: &str) -> Result<(Validation, bool)> {
         self.call(
             op::VALIDATE,
-            |w| put_str(w, token),
+            |w| put_str(w, token_text(token)),
             wire::get_checked_validation,
         )
     }
 
     pub(crate) fn hash_password(&self, password: &str) -> Result<HashedPassword> {
-        let id = self.call(op::HASH, |w| put_str(w, password), |r| r.fixed::<16>())?;
+        let id = self.call(
+            op::HASH,
+            |w| put_str(w, at_most(password, MAX_PASSWORD)),
+            |r| r.fixed::<16>(),
+        )?;
         Ok(HashedPassword(Hashed::Remote(HashHandle {
             id,
             channel: Arc::downgrade(&self.channel),
@@ -169,8 +174,8 @@ impl RemoteAuth {
         self.call(
             op::CHECK,
             |w| {
-                put_str(w, identifier)?;
-                put_str(w, password)
+                put_str(w, identifier_text(identifier))?;
+                put_str(w, at_most(password, MAX_PASSWORD))
             },
             wire::get_checked,
         )
@@ -249,7 +254,7 @@ impl RemoteAuth {
     pub(crate) fn account_named(&self, identifier: &str) -> Result<Option<AccountId>> {
         self.call(
             op::ACCOUNT_NAMED,
-            |w| put_str(w, identifier),
+            |w| put_str(w, identifier_text(identifier)),
             wire::get_opt_account,
         )
     }
@@ -262,8 +267,8 @@ impl RemoteAuth {
         self.call(
             op::ACCOUNT_EXTERNAL,
             |w| {
-                put_str(w, provider)?;
-                put_str(w, subject)
+                put_str(w, at_most(provider, MAX_PROVIDER))?;
+                put_str(w, at_most(subject, MAX_SUBJECT))
             },
             wire::get_opt_account,
         )
@@ -281,7 +286,11 @@ impl RemoteAuth {
     }
 
     pub(crate) fn api_key_check(&self, text: &str) -> Result<ApiKeyCheck> {
-        self.call(op::API_KEY_CHECK, |w| put_str(w, text), wire::get_key_check)
+        self.call(
+            op::API_KEY_CHECK,
+            |w| put_str(w, token_text(text)),
+            wire::get_key_check,
+        )
     }
 
     pub(crate) fn api_keys(
@@ -336,7 +345,7 @@ impl RemoteAuth {
     ) -> Result<(Option<crate::auth::device::DeviceChallenge>, bool)> {
         self.call(
             op::DEVICE_CHALLENGE,
-            |w| put_str(w, token),
+            |w| put_str(w, token_text(token)),
             wire::device::get_challenge,
         )
     }
@@ -352,9 +361,16 @@ impl RemoteAuth {
         self.call(
             op::PROVE_DEVICE,
             |w| {
-                put_str(w, token)?;
+                put_str(w, token_text(token))?;
                 w.bytes(challenge);
-                w.bytes32(signature)
+                // A signature of another length fails the check, as an
+                // empty one does.
+                let longest = crate::auth::device::SIGNATURE_LEN;
+                w.bytes32(if signature.len() > longest {
+                    &[]
+                } else {
+                    signature
+                })
             },
             wire::device::get_proof,
         )
@@ -567,7 +583,7 @@ impl<'db> RemoteStaged<'db> {
         self.tx(
             op::CREATE_ACCOUNT,
             |w| {
-                put_str(w, identifier)?;
+                put_str(w, identifier_text(identifier))?;
                 put_password(w, password)
             },
             wire::get_account,
@@ -675,7 +691,7 @@ impl<'db> RemoteStaged<'db> {
         self.tx(
             op::REDEEM,
             |w| {
-                put_str(w, token)?;
+                put_str(w, token_text(token))?;
                 wire::put_purpose(w, purpose);
                 Ok(())
             },
@@ -688,13 +704,17 @@ impl<'db> RemoteStaged<'db> {
     }
 
     pub(crate) fn rotate(&mut self, token: &str) -> Result<Token> {
-        self.tx(op::ROTATE, |w| put_str(w, token), wire::get_token)
+        self.tx(
+            op::ROTATE,
+            |w| put_str(w, token_text(token)),
+            wire::get_token,
+        )
     }
 
     pub(crate) fn revoke_reused(&mut self, token: &str) -> Result<Option<AccountId>> {
         self.tx(
             op::REVOKE_REUSED,
-            |w| put_str(w, token),
+            |w| put_str(w, token_text(token)),
             wire::get_opt_account,
         )
     }
@@ -755,7 +775,7 @@ impl<'db> RemoteStaged<'db> {
             op::ADD_IDENTIFIER,
             |w| {
                 wire::put_account(w, account);
-                put_str(w, identifier)
+                put_str(w, identifier_text(identifier))
             },
             |_| Ok(()),
         )
@@ -770,7 +790,7 @@ impl<'db> RemoteStaged<'db> {
             op::REMOVE_IDENTIFIER,
             |w| {
                 wire::put_account(w, account);
-                put_str(w, identifier)
+                put_str(w, identifier_text(identifier))
             },
             get_bool,
         )
@@ -786,8 +806,8 @@ impl<'db> RemoteStaged<'db> {
             op::LINK_EXTERNAL,
             |w| {
                 wire::put_account(w, account);
-                put_str(w, provider)?;
-                put_str(w, subject)
+                put_str(w, at_most(provider, MAX_PROVIDER))?;
+                put_str(w, at_most(subject, MAX_SUBJECT))
             },
             |_| Ok(()),
         )
@@ -803,8 +823,8 @@ impl<'db> RemoteStaged<'db> {
             op::UNLINK_EXTERNAL,
             |w| {
                 wire::put_account(w, account);
-                put_str(w, provider)?;
-                put_str(w, subject)
+                put_str(w, at_most(provider, MAX_PROVIDER))?;
+                put_str(w, at_most(subject, MAX_SUBJECT))
             },
             get_bool,
         )
@@ -841,7 +861,14 @@ impl<'db> RemoteStaged<'db> {
             op::USE_RECOVERY_CODE,
             |w| {
                 wire::put_account(w, account);
-                put_str(w, code)
+                // The code as the auth process reads it (it skips dashes
+                // and spaces, however many), or empty when it is no code.
+                let symbols = recovery::normalize(code);
+                let normalized = symbols
+                    .as_ref()
+                    .and_then(|symbols| std::str::from_utf8(&symbols[..]).ok())
+                    .unwrap_or("");
+                put_str(w, normalized)
             },
             get_bool,
         )
@@ -857,12 +884,18 @@ impl<'db> RemoteStaged<'db> {
             op::CREATE_API_KEY,
             |w| {
                 wire::put_account(w, account);
-                w.u32(
-                    u32::try_from(scopes.len())
-                        .map_err(|_| Error::invalid("scopes", "at most 32"))?,
-                );
-                for scope in scopes {
-                    put_str(w, scope)?;
+                // Too many scopes go as one more than allowed, each empty:
+                // refused for their number all the same.
+                if scopes.len() > MAX_SCOPES {
+                    w.u32(MAX_SCOPES as u32 + 1);
+                    for _ in 0..=MAX_SCOPES {
+                        put_str(w, "")?;
+                    }
+                } else {
+                    w.u32(scopes.len() as u32);
+                    for scope in scopes {
+                        put_str(w, at_most(scope, MAX_SCOPE))?;
+                    }
                 }
                 wire::put_opt_time(w, expiry);
                 Ok(())
@@ -895,11 +928,15 @@ impl<'db> RemoteStaged<'db> {
     }
 
     pub(crate) fn revoke(&mut self, token: &str) -> Result<bool> {
-        self.tx(op::REVOKE, |w| put_str(w, token), get_bool)
+        self.tx(op::REVOKE, |w| put_str(w, token_text(token)), get_bool)
     }
 
     pub(crate) fn retire_decoy(&mut self, token: &str) -> Result<bool> {
-        self.tx(op::RETIRE_DECOY, |w| put_str(w, token), get_bool)
+        self.tx(
+            op::RETIRE_DECOY,
+            |w| put_str(w, token_text(token)),
+            get_bool,
+        )
     }
 }
 
@@ -917,7 +954,7 @@ impl RemoteStaged<'_> {
             op,
             |w| {
                 wire::put_account(w, account);
-                put_str(w, code)
+                put_str(w, at_most(code, crate::auth::totp::DIGITS as usize))
             },
             get_bool,
         )
@@ -1057,13 +1094,33 @@ impl RemoteStaged<'_> {
         self.tx(
             op::COMPLETE_SECOND_FACTOR,
             |w| {
-                put_str(w, challenge)?;
-                put_str(w, code)?;
+                put_str(w, token_text(challenge))?;
+                put_str(w, at_most(code, crate::auth::totp::DIGITS as usize))?;
                 wire::put_spec(w, &spec)
             },
             wire::totp::get_second,
         )
     }
+}
+
+/// `text`, or the empty string in its place when it is longer than
+/// `longest`, the most the auth process accepts for it: it refuses the
+/// empty string, or finds nothing for it, as it does for the longer one.
+/// So no request is longer than the longest values allowed make it,
+/// whatever the application passes.
+fn at_most(text: &str, longest: usize) -> &str {
+    if text.len() > longest { "" } else { text }
+}
+
+/// A token or an API key: no longer than one this version issues.
+fn token_text(text: &str) -> &str {
+    at_most(text, token::TEXT_LEN)
+}
+
+/// An identifier trimmed, as the auth process reads it, and no longer
+/// than allowed.
+fn identifier_text(text: &str) -> &str {
+    at_most(text.trim(), MAX_IDENTIFIER)
 }
 
 /// A hashed password as an argument: the handle the auth process knows it
@@ -1176,5 +1233,36 @@ impl Drop for RemoteStaged<'_> {
                 Ok(())
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every string a request carries is bounded (see `at_most`): read
+    /// from this file, so a request added later that sends a string as the
+    /// application passed it fails here.
+    #[test]
+    fn test_every_string_a_request_carries_is_bounded() {
+        let source = include_str!("remote.rs");
+        let needle = concat!("put_", "str(w, ");
+        let bounded = ["at_most(", "token_text(", "identifier_text("];
+        // Bounded otherwise: a backup's paths (by the system), a hash this
+        // program made, a recovery code normalized, the empty string.
+        let own = ["root)", "base)", "phc)", "normalized)", "\"\")"];
+        let mut seen = 0;
+        for (n, line) in source.lines().enumerate() {
+            let Some(at) = line.find(needle) else {
+                continue;
+            };
+            let sent = &line[at + needle.len()..];
+            seen += 1;
+            assert!(
+                bounded.iter().chain(&own).any(|b| sent.starts_with(b)),
+                "line {}: {}",
+                n + 1,
+                line.trim()
+            );
+        }
+        assert!(seen > 20, "{seen}");
     }
 }

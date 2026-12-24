@@ -1252,6 +1252,216 @@ fn test_threads_share_the_channel() {
     });
 }
 
+/// Many requests at once, long ones (values of the longest lengths
+/// allowed, and commits whose changes go to the auth process whole) and
+/// replies longer than a pipe holds: every thread keeps getting answers.
+/// The pipes fill both ways, so the request that reads must be one whose
+/// request is written whole. `NEX_SPLIT_CROWD_SECS` sets how long it runs,
+/// and `NEX_SPLIT_CROWD_CHECKS`, `_SIGNS`, `_LISTS` and `_COMMITS` how many
+/// threads send each kind.
+fn test_a_crowd_of_long_requests_keeps_getting_answers() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::Instant;
+    let crowd = |name: &str, default: u64| {
+        std::env::var(format!("NEX_SPLIT_CROWD_{name}"))
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let secs = crowd("SECS", 15);
+    let t = TempDir::new("crowd");
+    let db = split(&t.at("db"));
+    // The lists here are the application's own, many a second.
+    db.set_realm_policy("users", RealmPolicy::new().unlimited_listings())
+        .unwrap();
+    let ann = sign_up(&db, "ann@example.com");
+    let token = token_of(sign_in(&db, "ann@example.com"));
+    // 120 keys of 32 scopes: a list of about 250 KiB.
+    let scopes: Vec<String> = (0..32)
+        .map(|i| format!("{i:02}{}", "x".repeat(60)))
+        .collect();
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    for _ in 0..12 {
+        db.commit(|tx| {
+            for _ in 0..10 {
+                let _ = tx.auth().create_api_key(ann, &scopes, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let committers: Vec<nex_db::AccountId> = (0..crowd("COMMITS", 4))
+        .map(|i| sign_up(&db, &format!("bo{i}@example.com")))
+        .collect();
+    // An identifier and a password of the longest lengths allowed.
+    let stranger = format!("{}@example.com", "s".repeat(320 - 12));
+    let long = "p".repeat(1024);
+    let started = Instant::now();
+    let last = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let calls = AtomicU64::new(0);
+    let answered = || {
+        last.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+        let _ = calls.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut longest = 0;
+    std::thread::scope(|s| {
+        for _ in 0..crowd("CHECKS", 48) {
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    assert!(db.auth().validate(&token).unwrap().session().is_some());
+                    answered();
+                }
+            });
+        }
+        for _ in 0..crowd("SIGNS", 64) {
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    // Failed, locked out after ten failures, or Busy once
+                    // every hashing slot is taken.
+                    match db.auth().sign_in(&stranger, &long, SessionSpec::web()) {
+                        Ok(SignIn::Failed | SignIn::LockedOut { .. }) | Err(Error::Busy { .. }) => {
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    answered();
+                }
+            });
+        }
+        for _ in 0..crowd("LISTS", 4) {
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    assert_eq!(db.auth().api_keys(ann).unwrap().len(), 120);
+                    answered();
+                }
+            });
+        }
+        // Commits of 30 keys each, staged at once: requests of 2 KiB, and
+        // about 64 KiB of changes to apply.
+        // Each on an account of its own; a conflict is an answer too.
+        for &bo in &committers {
+            let (db, scopes, stop, answered) = (&db, &scopes, &stop, &answered);
+            let _ = s.spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match db.commit(|tx| {
+                        for _ in 0..30 {
+                            let _ = tx.auth().create_api_key(bo, scopes, None)?;
+                        }
+                        Ok(())
+                    }) {
+                        Ok(()) | Err(Error::Conflict) => {}
+                        Err(err) => panic!("{err:?}"),
+                    }
+                    answered();
+                }
+            });
+        }
+        while started.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(50));
+            let idle =
+                (started.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::SeqCst));
+            longest = longest.max(idle);
+            if idle > 10_000 {
+                break;
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+    eprintln!(
+        "  {} calls in {:.1?}, longest wait for any answer {longest} ms",
+        calls.load(Ordering::Relaxed),
+        started.elapsed()
+    );
+    assert!(longest <= 10_000, "no answer for {longest} ms");
+    assert!(matches!(db.health(), Health::Ready), "{:?}", db.health());
+}
+
+/// Values longer than allowed get the answers an embedded database
+/// gives: refused, not found, or (an identifier padded with spaces, a
+/// recovery code with many dashes) taken as the value they hold. A split
+/// database sends none of them whole: in place of a value too long it
+/// sends one the auth process answers the same way.
+fn test_values_too_long_get_the_answers_embedded_gives() {
+    fn answers(db: &Database) -> Vec<String> {
+        fn say<T: std::fmt::Debug>(result: nex_db::Result<T>) -> String {
+            match result {
+                Ok(value) => format!("ok {value:?}"),
+                Err(err) => format!("err {err}"),
+            }
+        }
+        let auth = db.auth();
+        let ann = sign_up(db, "ann@example.com");
+        let hash = auth.hash_password(PASSWORD).unwrap();
+        let huge = 1 << 20;
+        let long_password = "p".repeat(huge);
+        let long_identifier = format!("{}@example.com", "a".repeat(huge));
+        let padded = format!("{0}ann@example.com{0}", " ".repeat(huge));
+        let long_token = "t".repeat(huge);
+        let long_scope = "s".repeat(huge);
+        let many_scopes = vec!["s"; 100_000];
+        let code = auth
+            .new_recovery_codes(ann)
+            .unwrap()
+            .codes()
+            .next()
+            .unwrap()
+            .to_owned();
+        let dashed: String = code
+            .chars()
+            .flat_map(|c| std::iter::once(c).chain(std::iter::repeat_n('-', 10_000)))
+            .collect();
+        let outcome = |s: SignIn| match s {
+            SignIn::Success { .. } => "signed in".to_owned(),
+            other => format!("{other:?}"),
+        };
+        #[cfg_attr(not(feature = "totp"), allow(unused_mut))]
+        let mut said = vec![
+            say(auth.hash_password(&long_password).map(|_| ())),
+            say(auth
+                .sign_in("ann@example.com", &long_password, SessionSpec::web())
+                .map(outcome)),
+            say(auth
+                .sign_in(&long_identifier, PASSWORD, SessionSpec::web())
+                .map(outcome)),
+            say(auth
+                .sign_in(&padded, PASSWORD, SessionSpec::web())
+                .map(outcome)),
+            say(auth.verify_password(&padded, &long_password).map(|_| ())),
+            say(auth.create_account(&long_identifier, &hash)),
+            say(auth.add_identifier(ann, &long_identifier)),
+            say(auth.remove_identifier(ann, &long_identifier)),
+            say(auth.validate(&long_token).map(|v| format!("{v:?}"))),
+            say(auth.validate_api_key(&long_token).map(|c| format!("{c:?}"))),
+            say(auth.rotate(&long_token).map(|_| ())),
+            say(auth.revoke(&long_token)),
+            say(auth.redeem(&long_token, Purpose::ResetPassword)),
+            say(auth.link_external(ann, &long_scope, "subject")),
+            say(auth.link_external(ann, "provider", &long_scope)),
+            say(auth.find_external(&long_scope, "subject")),
+            say(auth.create_api_key(ann, &[&long_scope], None).map(|_| ())),
+            say(auth.create_api_key(ann, &many_scopes, None).map(|_| ())),
+            say(auth.use_recovery_code(ann, &long_token)),
+            say(auth.use_recovery_code(ann, &dashed)),
+            say(auth.use_recovery_code(ann, &code)),
+        ];
+        #[cfg(feature = "totp")]
+        {
+            let _ = auth.add_totp(ann).unwrap();
+            said.push(say(auth.confirm_totp(ann, &"1".repeat(huge))));
+            said.push(say(auth.check_totp(ann, &"1".repeat(huge))));
+        }
+        said
+    }
+    let t = TempDir::new("too-long");
+    let embedded_says = answers(&embedded(&t.at("embedded")));
+    let split_says = answers(&split(&t.at("split")));
+    assert_eq!(split_says, embedded_says);
+    // The padded identifier signs in, the dashed code works once.
+    assert_eq!(embedded_says[3], "ok \"signed in\"");
+    assert_eq!(embedded_says[19], "ok true");
+    assert_eq!(embedded_says[20], "ok false");
+}
+
 #[cfg(all(feature = "totp", feature = "passkey"))]
 fn base32_decode(text: &str) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1918,6 +2128,14 @@ fn test_rotations_stay_bounded_while_split() {
 }
 
 const TESTS: &[Test] = &[
+    (
+        "values_too_long_get_the_answers_embedded_gives",
+        test_values_too_long_get_the_answers_embedded_gives,
+    ),
+    (
+        "a_crowd_of_long_requests_keeps_getting_answers",
+        test_a_crowd_of_long_requests_keeps_getting_answers,
+    ),
     (
         "rotations_stay_bounded_while_split",
         test_rotations_stay_bounded_while_split,

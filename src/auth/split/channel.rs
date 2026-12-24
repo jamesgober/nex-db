@@ -170,6 +170,11 @@ struct Wait {
     reply: Option<std::result::Result<u8, ()>>,
     /// The buffer the reply's frame is copied into.
     frame: Vec<u8>,
+    /// Set once the whole request is in the pipe. Only such a request is
+    /// given the read side's turn: one still writing cannot read, and the
+    /// auth process may be waiting for someone to read before it takes the
+    /// rest of the request.
+    written: bool,
     lead: bool,
 }
 
@@ -197,6 +202,7 @@ impl Slot {
                 kept.deadline = deadline;
                 let wait = kept.wait.get_mut().unwrap_or_else(PoisonError::into_inner);
                 wait.reply = None;
+                wait.written = false;
                 wait.lead = false;
                 if wait.frame.capacity() == 0 {
                     wait.frame = buffer();
@@ -208,6 +214,7 @@ impl Slot {
             wait: Mutex::new(Wait {
                 reply: None,
                 frame: buffer(),
+                written: false,
                 lead: false,
             }),
             ready: Condvar::new(),
@@ -249,11 +256,6 @@ impl Slot {
                 status
             }));
         }
-        self.ready.notify_one();
-    }
-
-    fn lead(&self) {
-        self.lock().lead = true;
         self.ready.notify_one();
     }
 }
@@ -326,11 +328,21 @@ impl Shared {
         false
     }
 
-    /// Give the read side's turn to one waiting request, if any. Called by
-    /// a request after it let go of the read side.
+    /// Give the read side's turn to one waiting request whose request is
+    /// written whole, if any. Called by a request after it let go of the
+    /// read side. A request still writing is passed over: it marks itself
+    /// written before it tries the read side, so it either finds the read
+    /// side free or is seen here by the request that let go of it.
     fn pass_lead(&self) {
-        if let Some(slot) = self.pending().values().next() {
-            slot.lead();
+        let pending = self.pending();
+        for slot in pending.values() {
+            let mut wait = slot.lock();
+            if wait.written {
+                wait.lead = true;
+                drop(wait);
+                slot.ready.notify_one();
+                return;
+            }
         }
     }
 
@@ -498,6 +510,8 @@ impl Channel {
                 let _ = pending.insert(id, Arc::clone(&slot));
             }
             self.write(&frame);
+            // Before the read side is tried: see `pass_lead`.
+            slot.lock().written = true;
             Ok(slot)
         });
         wire::wipe_frame(&mut frame);
@@ -676,6 +690,46 @@ impl Drop for Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read side's turn goes only to a request written whole: never to
+    /// one still writing (or waiting to write), which could not read, and
+    /// to none when no waiting request is written.
+    #[test]
+    fn test_the_read_turn_goes_only_to_a_request_written_whole() {
+        // A pipe to build the channel's state on; nothing is read from it.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let shared = Shared {
+            pending: Mutex::new(HashMap::new()),
+            dead: AtomicBool::new(false),
+            output: Mutex::new(FrameReader::new(child.stdout.take().unwrap())),
+            child: Mutex::new(None),
+            closing: AtomicBool::new(false),
+        };
+        let led = |slot: &Arc<Slot>| std::mem::take(&mut slot.lock().lead);
+        let writing: Vec<Arc<Slot>> = (0..16)
+            .map(|_| Slot::take(Duration::from_secs(60)))
+            .collect();
+        for (id, slot) in writing.iter().enumerate() {
+            let _ = shared.pending().insert(id as u64, Arc::clone(slot));
+        }
+        shared.pass_lead();
+        assert!(writing.iter().all(|slot| !led(slot)));
+        let written = Slot::take(Duration::from_secs(60));
+        written.lock().written = true;
+        let _ = shared.pending().insert(99, Arc::clone(&written));
+        for _ in 0..8 {
+            shared.pass_lead();
+            assert!(led(&written));
+            assert!(writing.iter().all(|slot| !led(slot)));
+        }
+        let _ = child.wait();
+    }
 
     #[test]
     fn test_checkpoints_and_backups_have_their_own_limit() {

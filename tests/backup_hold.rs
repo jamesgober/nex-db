@@ -9,6 +9,16 @@
 //! no step of the hold growing with size. The limit and the sizes are the
 //! same as when it ran among them.
 //!
+//! Alone, it still failed now and then, and each time the disk or the
+//! checkpoint the seeding had set off was the cause, not the backup. On a
+//! Linux runner the hold at 10x was 355 ms, 354 ms of it the freeze step:
+//! the backup waited there for that checkpoint to end, while commits went
+//! on. On a macOS Intel runner it was 240 ms at 10x, spread over steps that
+//! each read or sync a few small files (81, 41, and 95 ms), against 21 ms
+//! at 1x: the disk was busy with the store merges and the checkpoint that
+//! the 43 MiB of seeding set off. Each backup is now taken after `compact`,
+//! which finishes both, so the hold measured is the backup's own.
+//!
 //! The figures are printed on every run, with the hold split by step
 //! (`BackupInfo::held_steps`, 0.9.54).
 
@@ -135,8 +145,10 @@ fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
     let t = TempDir::new("flat");
     let db = open(&t.at("live"));
     seed_pages(&db, 0, 300);
+    db.compact().unwrap();
     let (took_1, held_1, during_1, at_1, steps_1) = first_backup_under_writes(&db, &t.at("one"));
     seed_pages(&db, 300, 2700);
+    db.compact().unwrap();
     let (took_10, held_10, during_10, at_10, steps_10) =
         first_backup_under_writes(&db, &t.at("ten"));
     println!(

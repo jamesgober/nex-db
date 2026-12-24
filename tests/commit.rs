@@ -1978,6 +1978,97 @@ fn test_passkeys_register_sign_in_and_refuse_replays() {
     assert!(db.auth().passkeys(ann).unwrap().is_empty());
 }
 
+/// Base64url without padding, as browsers send a challenge back.
+#[cfg(feature = "passkey")]
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// Sign-in challenges take no place in the session table: many more than
+/// it once held for them leave the first one working. Each works once,
+/// also after a restart, only within the realm that made it, and only as
+/// made. The authenticator here has no counter, so the counter check does
+/// not stop a replay: the challenge's own record does.
+#[cfg(feature = "passkey")]
+#[test]
+fn test_passkey_sign_in_challenges_take_no_place_and_work_once() {
+    use nex_db::{PasskeyAssertion, PasskeyRegistration, RelyingParty};
+    let dir = TempDir::new("passkey-challenges");
+    let other = TempDir::new("passkey-challenges-other");
+    let origin = "https://example.com";
+    let rp = RelyingParty::new("example.com", origin);
+    let device = Authenticator::new("example.com");
+    let db = Database::open(&dir.0).unwrap();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let challenge = db.auth().passkey_registration(ann).unwrap();
+    let (data, client) = device.register(&challenge, origin);
+    let _ = db
+        .auth()
+        .add_passkey(ann, &rp, &PasskeyRegistration::new(&client, &data))
+        .unwrap();
+    let answer = |challenge: &[u8; 32]| {
+        let mut data = device.rp_hash.to_vec();
+        data.push(0x05);
+        data.extend_from_slice(&0u32.to_be_bytes());
+        let client = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
+            base64url(challenge)
+        )
+        .into_bytes();
+        let mut signed = data.clone();
+        signed.extend_from_slice(&crypt_io::hash::sha256(&client));
+        (data, client, device.key.sign(&signed).to_vec())
+    };
+    let signs_in = |db: &Database, (data, client, sig): &(Vec<u8>, Vec<u8>, Vec<u8>)| {
+        let assertion = PasskeyAssertion::new(&device.id, client, data, sig);
+        match db
+            .auth()
+            .verify_passkey(&rp, &assertion, SessionSpec::web())
+            .unwrap()
+        {
+            SignIn::Success { account, .. } => account == ann,
+            SignIn::Failed => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Twice as many challenges as the shared pool held before 0.9.56.
+    let first = *db.auth().passkey_sign_in().unwrap().as_bytes();
+    for _ in 0..20_000 {
+        let _ = db.auth().passkey_sign_in().unwrap();
+    }
+    let used = answer(&first);
+    assert!(signs_in(&db, &used));
+    assert!(!signs_in(&db, &used));
+    drop(db);
+    let db = Database::open(&dir.0).unwrap();
+    assert!(!signs_in(&db, &used));
+    // Its time moved, or made by another database: refused.
+    let mut moved = *db.auth().passkey_sign_in().unwrap().as_bytes();
+    moved[12] ^= 1;
+    assert!(!signs_in(&db, &answer(&moved)));
+    let elsewhere = *Database::open(&other.0)
+        .unwrap()
+        .auth()
+        .passkey_sign_in()
+        .unwrap()
+        .as_bytes();
+    assert!(!signs_in(&db, &answer(&elsewhere)));
+    // A new one still signs in.
+    let fresh = *db.auth().passkey_sign_in().unwrap().as_bytes();
+    assert!(signs_in(&db, &answer(&fresh)));
+}
+
 /// `Session::id` is the id `sessions` lists for that session, so an
 /// application can mark "this device" and sign out the others.
 #[test]

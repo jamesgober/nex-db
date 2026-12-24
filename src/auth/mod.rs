@@ -297,6 +297,10 @@ const PASSKEY_LABEL: &[u8] = b"nex-db 2026 auth passkey credential digest";
 /// so it needs no place of its own in the key ring.
 #[cfg(feature = "device")]
 const DEVICE_CHALLENGE_LABEL: &[u8] = b"nex-db 2026 auth device challenge";
+/// Keys passkey sign-in challenges. Derived from the passkey key, a
+/// lasting key, so it needs no place of its own in the key ring.
+#[cfg(feature = "passkey")]
+const PASSKEY_SIGN_IN_LABEL: &[u8] = b"nex-db 2026 auth passkey sign-in challenge";
 
 /// The longest a single-use token lives: 30 days.
 const MAX_SINGLE_USE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -676,6 +680,9 @@ struct Unsealed {
     /// Keys device challenges.
     #[cfg(feature = "device")]
     device_key: Zeroizing<[u8; 32]>,
+    /// Keys passkey sign-in challenges.
+    #[cfg(feature = "passkey")]
+    sign_in_key: Zeroizing<[u8; 32]>,
     /// The encryption keys: of the log sections and the account store.
     enc: GenKeys,
     /// The lasting keys, for the next generation.
@@ -784,6 +791,8 @@ impl Unsealed {
             identifier_key: key(6),
             #[cfg(feature = "device")]
             device_key: Zeroizing::new(mac::blake3_keyed(&lasting.0[2], DEVICE_CHALLENGE_LABEL)),
+            #[cfg(feature = "passkey")]
+            sign_in_key: Zeroizing::new(mac::blake3_keyed(&lasting.0[5], PASSKEY_SIGN_IN_LABEL)),
             enc,
             lasting: lasting.clone(),
             keys,
@@ -1699,6 +1708,33 @@ impl AuthEngine {
             )),
             None => Ok(None),
         }
+    }
+
+    /// The tag of a passkey sign-in challenge whose first 16 bytes are
+    /// `head` (its random part and the second it was made in).
+    #[cfg(feature = "passkey")]
+    fn sign_in_tag(&self, head: &[u8; 16]) -> Result<[u8; 16]> {
+        let mac = self.with_keys(|keys| mac::blake3_keyed(&keys.sign_in_key, head))?;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&mac[..16]);
+        Ok(tag)
+    }
+
+    /// True when this realm made the sign-in challenge (its tag holds) at
+    /// most five minutes before `now`, and not after it. `None` when the
+    /// tag does not hold: a challenge made before 0.9.56, or none at all.
+    #[cfg(feature = "passkey")]
+    fn sign_in_challenge_fresh(&self, challenge: &[u8; 32], now: u64) -> Result<Option<bool>> {
+        let mut head = [0u8; 16];
+        head.copy_from_slice(&challenge[..16]);
+        let tag = self.sign_in_tag(&head)?;
+        if !crypt_io::Tag::from(tag).ct_eq(&challenge[16..]) {
+            return Ok(None);
+        }
+        let mut second = [0u8; 4];
+        second.copy_from_slice(&head[12..]);
+        let made_ms = u64::from(u32::from_le_bytes(second)) * 1000;
+        Ok(Some(made_ms <= now && now - made_ms <= CHALLENGE_MS))
     }
 
     fn single_use_digest(&self, random: &[u8; 32]) -> Result<[u8; 32]> {
@@ -5618,11 +5654,14 @@ impl AuthTx<'_, '_> {
 
     /// Make a challenge to sign in with a passkey: give it to
     /// `navigator.credentials.get`, then pass what it returns to
-    /// [`Auth::verify_passkey`].
+    /// [`Auth::verify_passkey`]. It works once, within five minutes, and
+    /// stages nothing: since 0.9.56 a challenge is not stored, so asking
+    /// for many fills nothing (before, they shared 10,000 places, and a
+    /// stranger asking for more pushed out the oldest).
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when the session table is full.
+    /// [`Error::Sealed`] while the database is sealed.
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn passkey_sign_in(&mut self) -> Result<passkey::PasskeyChallenge> {
@@ -7300,9 +7339,67 @@ impl LocalTx<'_, '_> {
         self.passkey_challenge(PASSKEY_REGISTRATION_PAYLOAD, account)
     }
 
+    /// A sign-in challenge that takes no place in the session table:
+    /// 12 random bytes, the second it was made in (4 bytes), and a tag of
+    /// both under the realm's sign-in key (16 bytes). Anyone may ask for
+    /// one, so none is kept (before 0.9.56 each took a place in a pool all
+    /// sign-ins shared). Its use is recorded when it is redeemed.
     #[cfg(feature = "passkey")]
     fn passkey_sign_in(&mut self) -> Result<passkey::PasskeyChallenge> {
-        self.passkey_challenge(PASSKEY_SIGN_IN_PAYLOAD, AccountId::from_bytes([0; 16]))
+        let engine = self.staged.engine;
+        let random =
+            crypt_io::generate_key().map_err(|e| Error::storage("drawing random bytes", e))?;
+        let mut head = [0u8; 16];
+        head[..12].copy_from_slice(&random[..12]);
+        // Seconds since 1970 fit 4 bytes until 2106.
+        head[12..].copy_from_slice(&((now_ms() / 1000) as u32).to_le_bytes());
+        let tag = engine.sign_in_tag(&head)?;
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes[..16].copy_from_slice(&head);
+        bytes[16..].copy_from_slice(&tag);
+        Ok(passkey::PasskeyChallenge { bytes })
+    }
+
+    /// Redeem a sign-in challenge: `false` unless this realm made it within
+    /// its five minutes and it was not redeemed before. The use is recorded
+    /// in the commit, as a revoked entry of its digest in the session
+    /// table: it holds across a restart, two uses at once conflict, and it
+    /// needs no new form on disk. A full table answers `Busy`, as an issue
+    /// does. A challenge made before 0.9.56 is redeemed from the table.
+    #[cfg(feature = "passkey")]
+    fn redeem_sign_in_challenge(&mut self, challenge: &[u8; 32]) -> Result<bool> {
+        let engine = self.staged.engine;
+        let now = now_ms();
+        // Sealed, no challenge redeems; the commit is refused anyway.
+        match engine.sign_in_challenge_fresh(challenge, now) {
+            Ok(Some(true)) => {}
+            Ok(None) => {
+                return Ok(self
+                    .redeem_passkey_challenge(challenge, PASSKEY_SIGN_IN_PAYLOAD)
+                    .is_some());
+            }
+            Ok(Some(false)) | Err(_) => return Ok(false),
+        }
+        let digest = engine.single_use_digest(challenge)?;
+        self.staged.note(session_key(&digest));
+        let staged = self
+            .staged
+            .ops
+            .iter()
+            .any(|op| matches!(op, StagedOp::RevokeSession { digest: d, .. } if *d == digest));
+        if staged || engine.sessions.get(&digest).is_some() {
+            return Ok(false);
+        }
+        if engine.sessions.len() + self.staged.issued.len() >= engine.max_sessions {
+            return Err(table_full());
+        }
+        self.staged.writes.push(session_key(&digest));
+        self.staged.ops.push(StagedOp::RevokeSession {
+            digest,
+            reason: RevokeReason::Revoked,
+            at_ms: now,
+        });
+        Ok(true)
     }
 
     #[cfg(feature = "passkey")]
@@ -7478,10 +7575,7 @@ impl LocalTx<'_, '_> {
         {
             return Ok(None);
         }
-        if self
-            .redeem_passkey_challenge(&challenge, PASSKEY_SIGN_IN_PAYLOAD)
-            .is_none()
-        {
+        if !self.redeem_sign_in_challenge(&challenge)? {
             return Ok(None);
         }
         let account = record.account;
@@ -8356,8 +8450,8 @@ impl Auth<'_> {
         })
     }
 
-    /// Make a passkey sign-in challenge in its own commit. See
-    /// [`AuthTx::passkey_sign_in`].
+    /// Make a passkey sign-in challenge. See [`AuthTx::passkey_sign_in`]:
+    /// it stages nothing, so the commit writes nothing.
     ///
     /// # Errors
     ///
@@ -8381,7 +8475,9 @@ impl Auth<'_> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Database::commit`].
+    /// - [`Error::Busy`] when the session table has no room for the
+    ///   challenge's record of its use or for the session.
+    /// - The errors of [`Database::commit`].
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn verify_passkey(
@@ -10063,6 +10159,50 @@ mod tests {
             // The bound session ends: format 2 again.
             assert!(db.auth().revoke(&bound).unwrap());
             assert_eq!(checkpoint_format(engine), SESSIONS_FORMAT);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A passkey sign-in challenge holds for five minutes from the second
+    /// it was made in, never before it, and only with its own tag.
+    #[cfg(feature = "passkey")]
+    #[test]
+    fn test_a_sign_in_challenge_holds_for_its_five_minutes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-passkey-stale-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::open(&dir).unwrap();
+            #[allow(irrefutable_let_patterns)]
+            let AuthRef::Local(engine) = db.auth().engine else {
+                unreachable!("an embedded database")
+            };
+            let made = |second: u32| {
+                let mut challenge = [7u8; 32];
+                challenge[12..16].copy_from_slice(&second.to_le_bytes());
+                let mut head = [0u8; 16];
+                head.copy_from_slice(&challenge[..16]);
+                challenge[16..].copy_from_slice(&engine.sign_in_tag(&head).unwrap());
+                challenge
+            };
+            let second = 1_900_000_000u32;
+            let at = u64::from(second) * 1000;
+            let fresh = |challenge: &[u8; 32], now: u64| {
+                engine.sign_in_challenge_fresh(challenge, now).unwrap()
+            };
+            let challenge = made(second);
+            assert_eq!(fresh(&challenge, at), Some(true));
+            assert_eq!(fresh(&challenge, at + CHALLENGE_MS), Some(true));
+            assert_eq!(fresh(&challenge, at + CHALLENGE_MS + 1), Some(false));
+            assert_eq!(fresh(&challenge, at - 1), Some(false));
+            let mut forged = challenge;
+            forged[31] ^= 1;
+            assert_eq!(fresh(&forged, at), None);
+            // One made by `passkey_sign_in` holds now.
+            let issued = *db.auth().passkey_sign_in().unwrap().as_bytes();
+            assert_eq!(fresh(&issued, now_ms()), Some(true));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

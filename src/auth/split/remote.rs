@@ -1,7 +1,7 @@
 //! The application's stand-ins for the auth engines in the auth process.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -54,6 +54,8 @@ pub(crate) struct RemoteAuth {
     policy: Mutex<Option<Arc<Policy>>>,
     /// The last reclaim watermark sent.
     reclaimed: AtomicU64,
+    /// When the realm's storage events were last asked for, in ms.
+    reported: AtomicU64,
 }
 
 impl std::fmt::Debug for RemoteAuth {
@@ -77,6 +79,7 @@ impl RemoteAuth {
             realm: RwLock::new(RealmPolicy::new()),
             policy: Mutex::new(None),
             reclaimed: AtomicU64::new(0),
+            reported: AtomicU64::new(0),
         };
         remote.adopt(definition)?;
         Ok(remote)
@@ -365,12 +368,7 @@ impl RemoteAuth {
                 w.bytes(challenge);
                 // A signature of another length fails the check, as an
                 // empty one does.
-                let longest = crate::auth::device::SIGNATURE_LEN;
-                w.bytes32(if signature.len() > longest {
-                    &[]
-                } else {
-                    signature
-                })
+                w.bytes32(bytes_at_most(signature, crate::auth::device::SIGNATURE_LEN))
             },
             wire::device::get_proof,
         )
@@ -463,17 +461,39 @@ impl Engine for RemoteAuth {
         });
     }
 
+    /// The auth process reads the backup's key files itself.
+    fn backup_check(&self, out: &dyn BackupSink) -> Result<()> {
+        let (root, base, _) = out.target();
+        let (root, base) = (utf8(root)?, utf8(base)?);
+        self.call(
+            op::BACKUP_CHECK,
+            |w| {
+                put_str(w, root)?;
+                put_str(w, base)?;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
     /// The auth process writes its files into the backup itself; this
     /// process never reads them.
     fn backup(&self, out: &mut dyn BackupSink) -> Result<()> {
         let (root, base, keys_only) = out.target();
         let (root, base) = (utf8(root)?, utf8(base)?);
+        let pass = out.keys_pass();
         let items = self.call(
             op::BACKUP,
             |w| {
                 put_str(w, root)?;
                 put_str(w, base)?;
                 put_bool(w, keys_only);
+                w.u8(pass.to_byte());
+                w.u8(match out.began_sealed() {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                });
                 Ok(())
             },
             |r| {
@@ -483,10 +503,51 @@ impl Engine for RemoteAuth {
                     let kind = r.u8()?;
                     items.push((kind, get_str(r)?.to_owned()));
                 }
-                Ok(items)
+                let n = r.u32()? as usize;
+                let mut damaged = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    let path = PathBuf::from(get_str(r)?);
+                    damaged.push((path, r.u32()?, get_bool(r)?));
+                }
+                Ok((items, damaged))
             },
         )?;
+        let (items, damaged) = items;
+        for (path, slot, kept) in damaged {
+            out.slot_damaged(&path, slot, kept);
+        }
         out.merge(items)
+    }
+
+    fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
+        // Asked at most once a second: this runs after every checkpoint
+        // and at every `Database::health`. A channel that fails is told
+        // elsewhere; nothing is reported then.
+        let now = crate::core::now_ms();
+        let last = self.reported.load(Ordering::Acquire);
+        if now.saturating_sub(last) < 1_000
+            || self
+                .reported
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let events = self.call(
+            op::REPORTS,
+            |_| Ok(()),
+            |r| {
+                let n = r.u32()? as usize;
+                let mut events = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    events.push(wire::get_event(r)?);
+                }
+                Ok(events)
+            },
+        );
+        for event in events.unwrap_or_default() {
+            out(event);
+        }
     }
 }
 
@@ -741,7 +802,11 @@ impl<'db> RemoteStaged<'db> {
         self.account_op(op::ERASE_ACCOUNT, account, |_| Ok(()))
     }
 
-    pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
+    pub(crate) fn reapply(
+        &mut self,
+        seq: Seq,
+        section: &Section<'_>,
+    ) -> Result<Vec<(AccountId, Seq, bool)>> {
         self.tx(
             op::REAPPLY,
             |w| {
@@ -751,7 +816,11 @@ impl<'db> RemoteStaged<'db> {
                 w.u32(section.collection);
                 w.bytes32(section.body)
             },
-            |_| Ok(()),
+            |r| {
+                (0..r.u16()?)
+                    .map(|_| Ok((wire::get_account(r)?, r.u64()?, r.u8()? != 0)))
+                    .collect()
+            },
         )
     }
 
@@ -1008,6 +1077,9 @@ impl RemoteStaged<'_> {
 }
 
 #[cfg(feature = "passkey")]
+use crate::auth::passkey::{MAX_AUTH_DATA, MAX_CLIENT_DATA, MAX_CREDENTIAL_ID, MAX_SIGNATURE};
+
+#[cfg(feature = "passkey")]
 impl RemoteStaged<'_> {
     pub(crate) fn passkey_registration(
         &mut self,
@@ -1039,8 +1111,14 @@ impl RemoteStaged<'_> {
             |w| {
                 wire::put_account(w, account);
                 wire::passkey::put_rp(w, rp)?;
-                w.bytes32(registration.client_data_json)?;
-                w.bytes32(registration.authenticator_data)
+                w.bytes32(bytes_at_most(
+                    registration.client_data_json,
+                    MAX_CLIENT_DATA,
+                ))?;
+                w.bytes32(bytes_at_most(
+                    registration.authenticator_data,
+                    MAX_AUTH_DATA,
+                ))
             },
             |r| Ok(crate::auth::passkey::PasskeyId(r.fixed()?)),
         )
@@ -1072,10 +1150,10 @@ impl RemoteStaged<'_> {
             op::COMPLETE_PASSKEY,
             |w| {
                 wire::passkey::put_rp(w, rp)?;
-                w.bytes32(assertion.credential_id)?;
-                w.bytes32(assertion.client_data_json)?;
-                w.bytes32(assertion.authenticator_data)?;
-                w.bytes32(assertion.signature)?;
+                w.bytes32(bytes_at_most(assertion.credential_id, MAX_CREDENTIAL_ID))?;
+                w.bytes32(bytes_at_most(assertion.client_data_json, MAX_CLIENT_DATA))?;
+                w.bytes32(bytes_at_most(assertion.authenticator_data, MAX_AUTH_DATA))?;
+                w.bytes32(bytes_at_most(assertion.signature, MAX_SIGNATURE))?;
                 wire::put_spec(w, &spec)
             },
             wire::passkey::get_outcome,
@@ -1110,6 +1188,13 @@ impl RemoteStaged<'_> {
 /// whatever the application passes.
 fn at_most(text: &str, longest: usize) -> &str {
     if text.len() > longest { "" } else { text }
+}
+
+/// `bytes`, or none in their place when longer than `longest`, as
+/// [`at_most`] does for text: the auth process refuses both alike.
+#[cfg(any(feature = "passkey", feature = "device"))]
+fn bytes_at_most(bytes: &[u8], longest: usize) -> &[u8] {
+    if bytes.len() > longest { &[] } else { bytes }
 }
 
 /// A token or an API key: no longer than one this version issues.
@@ -1238,9 +1323,9 @@ impl Drop for RemoteStaged<'_> {
 
 #[cfg(test)]
 mod tests {
-    /// Every string a request carries is bounded (see `at_most`): read
-    /// from this file, so a request added later that sends a string as the
-    /// application passed it fails here.
+    /// Every string and byte string a request carries is bounded (see
+    /// `at_most` and `bytes_at_most`): read from this file, so a request
+    /// added later that sends one as the application passed it fails here.
     #[test]
     fn test_every_string_a_request_carries_is_bounded() {
         let source = include_str!("remote.rs");
@@ -1264,5 +1349,24 @@ mod tests {
             );
         }
         assert!(seen > 20, "{seen}");
+        // Byte strings: bounded, or made by this program (an engine's
+        // definition, a section it sealed).
+        let needle = concat!("w.", "bytes32(");
+        let ok = ["bytes_at_most(", "definition)", "section.body)"];
+        let mut seen = 0;
+        for (n, line) in source.lines().enumerate() {
+            let Some(at) = line.find(needle) else {
+                continue;
+            };
+            let sent = &line[at + needle.len()..];
+            seen += 1;
+            assert!(
+                ok.iter().any(|b| sent.starts_with(b)),
+                "line {}: {}",
+                n + 1,
+                line.trim()
+            );
+        }
+        assert!(seen >= 9, "{seen}");
     }
 }

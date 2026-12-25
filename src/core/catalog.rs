@@ -287,7 +287,7 @@ impl Catalog {
 ///
 /// # Errors
 ///
-/// [`Error::Corrupt`] when the section does not decode.
+/// [`Error::Unreadable`] when the section does not decode.
 pub(crate) fn defined_by(seq: Seq, section: &Section<'_>) -> Result<Vec<u32>> {
     check_format(section.format, "a catalog section", seq)?;
     if section.flags != 0 {
@@ -736,7 +736,7 @@ mod tests {
         }
         for format in [0, 1] {
             let err = decode_checkpoint(&stamped(&bytes, format)).unwrap_err();
-            assert!(matches!(err, Error::Corrupt { .. }), "{err:?}");
+            assert!(matches!(err, Error::Unreadable { .. }), "{err:?}");
         }
         let body = bootstrap_body();
         let mut newer = section(&body);
@@ -903,11 +903,11 @@ mod tests {
         let cut = &body[..body.len() - 1];
         assert!(matches!(
             defined_by(1, &section(cut)),
-            Err(Error::Corrupt { .. })
+            Err(Error::Unreadable { .. })
         ));
         assert!(matches!(
             defined_by(1, &section(&[9])),
-            Err(Error::Corrupt { .. })
+            Err(Error::Unreadable { .. })
         ));
     }
 
@@ -938,7 +938,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             catalog.apply(2, &section(&body), &mut Vec::new()),
-            Err(Error::Corrupt { .. })
+            Err(Error::Unreadable { .. })
         ));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -955,7 +955,7 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[4] ^= 1;
         std::fs::write(&path, bytes).unwrap();
-        assert!(matches!(Catalog::open(&dir), Err(Error::Corrupt { .. })));
+        assert!(matches!(Catalog::open(&dir), Err(Error::Unreadable { .. })));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

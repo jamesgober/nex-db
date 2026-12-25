@@ -441,7 +441,7 @@ pub(crate) trait Engine: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] when the section cannot be decoded, and
+    /// [`Error::Unreadable`] when the section cannot be decoded, and
     /// [`Error::Storage`] when the engine's own files refuse the change. Any
     /// error halts the database's writes.
     fn apply(&self, seq: Seq, section: &Section<'_>, changes: &mut Vec<Change>) -> Result<()>;
@@ -486,7 +486,7 @@ pub(crate) trait Engine: Send + Sync {
     /// # Errors
     ///
     /// [`Error::Sealed`] when the engine cannot open the section now, and
-    /// [`Error::Corrupt`] when it does not decode.
+    /// [`Error::Unreadable`] when it does not decode.
     fn keyed_accounts(
         &self,
         _seq: Seq,
@@ -596,6 +596,21 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// The first step of a later backup into `out`'s directory, before it
+    /// reads or appends anything there: refuse now what copying the key
+    /// files ([`backup`](Self::backup)) would refuse, so a refused backup
+    /// leaves the directory as it was. A seal or unseal since then is
+    /// refused at the copy itself (see
+    /// [`BackupSink::began_sealed`]). Nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// The refusal the key copy would give.
+    fn backup_check(&self, out: &dyn BackupSink) -> Result<()> {
+        let _ = out;
+        Ok(())
+    }
+
     /// True when a first backup can copy this engine while writes go on:
     /// its stores are in this process ([`begin_dump`](Self::begin_dump)).
     /// An engine that cannot is copied with [`backup`](Self::backup) while
@@ -648,7 +663,45 @@ pub(crate) trait Engine: Send + Sync {
 
 /// Gives a data key file's bytes for a backup, checked against the
 /// backup's copy from an earlier backup when there is one.
-pub(crate) type KeysRead<'a> = &'a dyn Fn(Option<&[u8]>) -> Result<Vec<u8>>;
+pub(crate) type KeysRead<'a> = &'a dyn Fn(Option<&[u8]>) -> Result<KeysCopy>;
+
+/// Which copy of the key files a backup is taking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeysPass {
+    /// A later backup's first copy, while writes go on: the one that
+    /// checks every stored account against its slot (see
+    /// `AuthEngine::lacking_keys`) and reports what it finds.
+    Scan,
+    /// Another copy of a later backup while writes go on: not reported.
+    Again,
+    /// The copy taken with writes held (or a first backup's): reported.
+    Last,
+}
+
+impl KeysPass {
+    #[cfg_attr(not(feature = "split-auth"), allow(dead_code))]
+    pub(crate) fn to_byte(self) -> u8 {
+        match self {
+            KeysPass::Scan => 0,
+            KeysPass::Again => 1,
+            KeysPass::Last => 2,
+        }
+    }
+
+    #[cfg_attr(not(feature = "split-auth"), allow(dead_code))]
+    pub(crate) fn from_byte(b: u8) -> Result<Self> {
+        match b {
+            0 => Ok(KeysPass::Scan),
+            1 => Ok(KeysPass::Again),
+            2 => Ok(KeysPass::Last),
+            _ => Err(Error::corrupt("a backup message", 0)),
+        }
+    }
+}
+
+/// A key file's bytes for a backup, and the slots of it that did not open
+/// with whether their bytes from the backup's earlier copy were kept.
+pub(crate) type KeysCopy = (Vec<u8>, Vec<(u32, bool)>);
 
 /// Where an engine's files go in a backup.
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
@@ -676,9 +729,35 @@ pub(crate) trait BackupSink {
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] for an item of no known kind.
+    /// [`Error::Unreadable`] for an item of no known kind.
     #[cfg_attr(not(feature = "split-auth"), allow(dead_code))]
     fn merge(&mut self, items: Vec<(u8, String)>) -> Result<()>;
+    /// The backup's copy of `path` from its last backup, read where it is
+    /// (nothing is written), or `None` when it holds none.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    fn backed_up(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let _ = path;
+        Ok(None)
+    }
+    /// A slot of the key file at `path` did not open; `kept` says whether
+    /// the copy keeps its earlier bytes. The application's sink reports it
+    /// once the backup has let go of its locks; the auth process's sends it
+    /// back with its reply.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    fn slot_damaged(&mut self, path: &Path, slot: u32, kept: bool);
+    /// Which copy of the key files this is.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    fn keys_pass(&self) -> KeysPass {
+        KeysPass::Last
+    }
+    /// For a later backup: whether the database was sealed when it began.
+    /// A key copy that finds it otherwise refuses before it writes: a copy
+    /// taken sealed cannot check slots, and could replace a whole copy an
+    /// earlier pass kept.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    fn began_sealed(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// One transaction's work in one engine.
@@ -773,8 +852,11 @@ pub(crate) trait Registry {
         None
     }
 
-    /// Called after every checkpoint whose flushes all succeeded: the
-    /// facade reports background compactions that failed.
+    /// Called after a checkpoint (one that failed too), once its caller
+    /// holds no lock: the facade raises the storage events gathered since
+    /// the last call (background compactions that failed, records left out
+    /// of a listing). See
+    /// [`Core::take_report_due`](crate::core::pipeline::Core::take_report_due).
     fn after_checkpoint(&self) {}
 
     /// Called after a checkpoint that dropped the log below `floor`, the
@@ -830,6 +912,7 @@ mod dump_tests {
         fn merge(&mut self, _items: Vec<(u8, String)>) -> Result<()> {
             Ok(())
         }
+        fn slot_damaged(&mut self, _path: &Path, _slot: u32, _kept: bool) {}
     }
 
     fn temp_dir(name: &str) -> PathBuf {

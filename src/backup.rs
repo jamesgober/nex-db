@@ -38,7 +38,7 @@ use crate::{
     core::{
         codec::{Reader, Writer},
         fs as nfs,
-        log::CommitLog,
+        log::{CommitLog, DumpLog},
         pipeline::{Core, Frozen},
         record::{self, Class, Seq},
     },
@@ -71,6 +71,54 @@ thread_local! {
     /// pass, just before writes are held for the log tail.
     static TEST_BEFORE_TAIL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: called by later backups on this thread at each step;
+    /// an error ends the backup there, as a failed write would.
+    static TEST_STEP: std::cell::RefCell<Option<StepHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Tests only: called by restores on this thread once they hold the
+    /// backup directory's lock.
+    static TEST_RESTORE_LOCKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Tests only: how long restores on this thread wait for the lock.
+    static TEST_LOCK_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: a hook on the steps of a later backup.
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(Step) -> Result<()>>;
+
+/// A step of a later backup, for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Step {
+    /// Pass `n` read the last visible commit, before its key copy.
+    BeforeKeys(usize),
+    /// Pass `n` copied the key files, before its log append.
+    AfterKeys(usize),
+    /// Pass `n` appended and synced the log.
+    AfterLog(usize),
+    /// Writes are held; the key files are next.
+    Frozen,
+    /// Writes held, the key files copied; the log tail is next.
+    FrozenKeys,
+    /// The tail appended and synced; the manifest is next.
+    BeforeManifest,
+}
+
+/// Tests only: run the step hook set for this thread, if any.
+#[cfg_attr(not(test), allow(clippy::unnecessary_wraps))]
+fn step(at: Step) -> Result<()> {
+    let _ = at;
+    #[cfg(test)]
+    {
+        let hook = TEST_STEP.with(std::cell::RefCell::take);
+        if let Some(mut hook) = hook {
+            let result = hook(at);
+            TEST_STEP.with(|cell| *cell.borrow_mut() = Some(hook));
+            return result;
+        }
+    }
+    Ok(())
 }
 
 /// Tests only: run the hook set for this thread, if any.
@@ -81,6 +129,50 @@ fn before_tail() {
         if let Some(mut hook) = hook {
             hook();
             TEST_BEFORE_TAIL.with(|cell| *cell.borrow_mut() = Some(hook));
+        }
+    }
+}
+
+/// How long a restore or a check of a backup waits for a backup into the
+/// same directory to finish before it refuses with [`Error::Locked`].
+const READ_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// The lock on the backup directory `dir`, taken by a restore or a check
+/// before it opens anything there. The archive and the dumps are opened
+/// for writing (the open cuts an unfinished last record), so a reader
+/// next to a backup that appends would cut the record the backup is
+/// writing, and the backup would go on past the cut. Waits up to
+/// [`READ_LOCK_WAIT`] for a backup that runs. The same lock as the
+/// backup's: the system lets go of it when its process ends, however it
+/// ends.
+fn lock_to_read(dir: &Path) -> Result<nfs::DirLock> {
+    // The lock file is opened for writing: never through a planted link.
+    refuse_links(dir, nfs::LOCK_FILE)?;
+    #[cfg(test)]
+    let wait = TEST_LOCK_WAIT
+        .with(std::cell::Cell::get)
+        .unwrap_or(READ_LOCK_WAIT);
+    #[cfg(not(test))]
+    let wait = READ_LOCK_WAIT;
+    let started = Instant::now();
+    loop {
+        match nfs::DirLock::acquire(dir) {
+            Err(Error::Locked) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Tests only: the hook a restore calls once it holds the lock.
+fn restore_locked() {
+    #[cfg(test)]
+    {
+        let hook = TEST_RESTORE_LOCKED.with(std::cell::RefCell::take);
+        if let Some(mut hook) = hook {
+            hook();
+            TEST_RESTORE_LOCKED.with(|cell| *cell.borrow_mut() = Some(hook));
         }
     }
 }
@@ -503,6 +595,19 @@ fn refuse_links(root: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// The backed-up file `path`, or the copy a crash left under its `.next`
+/// name alone (a rename over a file is two steps on FAT and exFAT; see
+/// `write_atomic`), read where it is: a restore or a check writes nothing
+/// in the backup directory.
+fn settled(path: &Path) -> PathBuf {
+    let next = nfs::next_of(path);
+    if fs::symlink_metadata(path).is_err() && fs::symlink_metadata(&next).is_ok() {
+        next
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// `path` under `root`, `/`-separated.
 fn relative(root: &Path, path: &Path) -> Result<String> {
     let rel = path
@@ -574,7 +679,25 @@ pub(crate) struct Sink<'a> {
     rate: Option<u64>,
     /// What the dumps keep, while they are paced.
     kept: Option<Arc<Kept>>,
+    /// Where a damaged slot of a key file is reported; none in the auth
+    /// process, which keeps them in `damaged` for its reply.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    report: Option<Report<'a>>,
+    #[cfg_attr(not(feature = "split-auth"), allow(dead_code))]
+    damaged: DamagedSlots,
+    /// Which copy of the key files this is.
+    pub(crate) pass: crate::engine::KeysPass,
+    /// For a later backup: whether the database was sealed when it began.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) began_sealed: Option<bool>,
 }
+
+/// Damaged key file slots a backup found: the file, the slot, and whether
+/// the copy kept its earlier bytes.
+pub(crate) type DamagedSlots = Vec<(PathBuf, u32, bool)>;
+
+/// Where a backup reports what it found, as storage events.
+pub(crate) type Report<'a> = &'a dyn Fn(&crate::observe::StorageEvent);
 
 #[cfg(feature = "split-auth")]
 impl<'a> Sink<'a> {
@@ -588,18 +711,66 @@ impl<'a> Sink<'a> {
             keys_only,
             rate: None,
             kept: None,
+            report: None,
+            damaged: Vec::new(),
+            pass: crate::engine::KeysPass::Last,
+            began_sealed: None,
         }
     }
 
-    /// What it wrote, for the application's manifest.
-    pub(crate) fn into_items(self) -> Vec<(u8, String)> {
-        self.items
+    /// What it wrote, for the application's manifest, and the damaged
+    /// slots it found.
+    pub(crate) fn into_items(self) -> (Vec<(u8, String)>, DamagedSlots) {
+        (self.items, self.damaged)
     }
 }
 
 impl BackupSink for Sink<'_> {
     fn target(&self) -> (&Path, &Path, bool) {
         (self.root, &self.base, self.keys_only)
+    }
+
+    fn backed_up(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        // As `keys` reads it: a copy under its `.next` name alone counts.
+        // Read only: the check before a later backup writes nothing, so
+        // the `.next` copy keeps its name until the key copy renames it.
+        let at = under(&self.base, &relative(self.root, path)?);
+        let read = |p: &Path| match fs::read(p) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::storage("reading a backup file", e)),
+        };
+        match read(&at)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => read(&nfs::next_of(&at)),
+        }
+    }
+
+    fn keys_pass(&self) -> crate::engine::KeysPass {
+        self.pass
+    }
+
+    fn began_sealed(&self) -> Option<bool> {
+        self.began_sealed
+    }
+
+    fn slot_damaged(&mut self, path: &Path, slot: u32, kept: bool) {
+        // Each pass of a later backup finds it again: told once.
+        if self
+            .damaged
+            .iter()
+            .any(|(p, n, _)| p.as_path() == path && *n == slot)
+        {
+            return;
+        }
+        self.damaged.push((path.to_path_buf(), slot, kept));
+        if let Some(report) = self.report {
+            report(&crate::observe::StorageEvent::DataKeySlotDamaged {
+                file: path.to_path_buf(),
+                slot,
+                kept,
+            });
+        }
     }
 
     fn merge(&mut self, items: Vec<(u8, String)>) -> Result<()> {
@@ -632,16 +803,21 @@ impl BackupSink for Sink<'_> {
         }
         let rel = relative(self.root, path)?;
         let to = under(&self.base, &rel);
-        let old = match fs::read(&to) {
-            Ok(old) => Some(old),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(Error::storage("reading a backup's data key file", e)),
-        };
-        let bytes = read(old.as_deref())?;
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
+        // Through `read_optional`: a copy a crash left under its `.next`
+        // name alone on FAT or exFAT is the copy.
+        let old = nfs::read_optional(&to)?;
+        let (bytes, damaged) = read(old.as_deref())?;
+        for (slot, kept) in damaged {
+            self.slot_damaged(path, slot, kept);
         }
-        nfs::write_atomic(&to, &bytes)?;
+        // Written only when it changed: each pass of a later backup copies
+        // the file before the part of the log it covers.
+        if old.as_deref() != Some(bytes.as_slice()) {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
+            }
+            nfs::write_atomic(&to, &bytes)?;
+        }
         if !self.items.iter().any(|(_, r)| *r == rel) {
             self.items.push((ITEM_KEYS, rel));
         }
@@ -698,11 +874,25 @@ fn last_record(log: &CommitLog) -> Result<Option<(Seq, Vec<u8>)>> {
 
 /// Back up the database (its directory `root`) into `to`; see
 /// [`Database::backup`](crate::Database::backup).
+///
+/// A later backup copies the key files before each part of the log they
+/// cover, so whatever the directory holds after a crash, a full disk, or a
+/// seal, it holds the keys of: each pass reads the last visible commit
+/// `P`, copies the key files (written only when they changed), then
+/// appends the log up to `P`. A slot is synced before its account's commit
+/// and `P` is read before the file, so every commit up to `P` has its slot
+/// in the copy. A key file the manifest does not name yet (a new realm's)
+/// is named before the log that needs it is appended, since a restore
+/// copies only what the manifest names. The last pass runs with writes
+/// held. No seal lock is held:
+/// a seal or unseal while it runs ends it with `Invalid` at its next step,
+/// and the directory restores whole to its last finished pass.
 pub(crate) fn backup(
     core: &Core,
     engines: &dyn Registry,
     root: &Path,
     to: &Path,
+    report: Report<'_>,
 ) -> Result<BackupInfo> {
     // One backup at a time into a directory, from any process: the archive
     // is opened before writes wait, and two handles on it would interleave.
@@ -717,17 +907,46 @@ pub(crate) fn backup(
     }
     let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
     let Some(manifest) = existing else {
-        let result = first_backup(core, engines, root, to, &key_check);
+        let result = first_backup(core, engines, root, to, &key_check, report);
         if result.is_err() {
             remove_first_backup(to);
         }
         return result;
     };
-    // A later backup does most of its work before writes wait: it opens
-    // the archive (the open reads and checks every record, flushes what it
-    // cannot vouch for, and leaves the names of its directories to the
-    // first sync), reads its last record, and copies the commits durable by
-    // then. Nothing else writes to the archive while the lock is held.
+    // A seal or an unseal from here on ends the backup at its next step.
+    let turn = engines.seal_turn();
+    let was_sealed = sealed_mark(root).is_some();
+    let moved = || engines.seal_turn() != turn || sealed_mark(root).is_some() != was_sealed;
+    // Before anything is read from or appended to the archive: each engine
+    // refuses now what its key copy would refuse, so a refused backup
+    // leaves the directory as it was.
+    let sealed = sealed_base(&manifest.items);
+    let head = (manifest.base, manifest.from, manifest.holds_key);
+    let mut sink = Sink {
+        root,
+        base: to.join(BASE),
+        items: manifest.items,
+        keys_only: true,
+        rate: None,
+        kept: None,
+        report: Some(report),
+        damaged: Vec::new(),
+        pass: crate::engine::KeysPass::Scan,
+        began_sealed: Some(was_sealed),
+    };
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        if failed.is_none() {
+            failed = engine.backup_check(&sink).err();
+        }
+    });
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    // The archive is opened before writes wait (the open reads and checks
+    // every record, flushes what it cannot vouch for, and leaves the names
+    // of its directories to the first sync), and its last record read.
+    // Nothing else writes to the archive while the lock is held.
     let archive = CommitLog::open(&to.join(ARCHIVE))?;
     let (seq, bytes) = last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
     // Keep the log from the archive's last record on: a checkpoint during
@@ -742,25 +961,45 @@ pub(crate) fn backup(
         bytes,
         at: None,
     };
+    // Before any key file is written: the live log still holds the
+    // archive's last record, the same bytes (this database's backup, and
+    // nothing missing between), and a base taken sealed has no auth
+    // commit after it yet. Appends nothing.
     let durable = core.visible();
-    // Read after `durable`: a re-key writes the new key check before
-    // anything commits under the new keys, so while it still matches,
-    // every commit up to `durable` is under this backup's.
     same_keys(to, &key_check)?;
-    // A log that no longer holds the archive's last record fails here,
-    // before writes wait.
-    let sealed = sealed_base(&manifest.items);
-    copy_durable(core, &archive, &mut tail, durable, sealed)?;
-    // Catch up: each pass reads only the records since the last, so writes
-    // wait below only for the few committed during the last pass.
-    for _ in 0..2 {
+    check_durable(core, &mut tail, durable, sealed)?;
+    // The items the manifest on disk names.
+    let mut named = sink.items.len();
+    for (n, pass) in [
+        crate::engine::KeysPass::Scan,
+        crate::engine::KeysPass::Again,
+        crate::engine::KeysPass::Again,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Read before the key files: every commit up to it has its slot
+        // in their copy.
         let durable = core.visible();
+        step(Step::BeforeKeys(n))?;
+        // Read after `durable`: a re-key writes the new key check before
+        // anything commits under the new keys, so while it still matches,
+        // every commit up to `durable` is under this backup's.
         same_keys(to, &key_check)?;
+        sink.pass = pass;
+        copy_keys(engines, &mut sink)?;
+        if moved() {
+            return Err(sealed_changed());
+        }
+        name_new_keys(to, head, &sink.items, &mut named)?;
+        // A stop here leaves key files ahead of the log: they cover it.
+        crash_point!();
+        step(Step::AfterKeys(n))?;
         copy_durable(core, &archive, &mut tail, durable, sealed)?;
+        archive.sync()?;
+        crash_point!();
+        step(Step::AfterLog(n))?;
     }
-    archive.sync()?;
-    // A crash here leaves a backup that restores up to the commits copied.
-    crash_point!();
     before_tail();
     let held = Instant::now();
     let mut lap = Lap(held);
@@ -768,8 +1007,23 @@ pub(crate) fn backup(
     let frozen = core.freeze()?;
     steps.freeze = lap.take();
     let last = frozen.last();
+    step(Step::Frozen)?;
     same_keys(to, &key_check)?;
+    if moved() {
+        return Err(sealed_changed());
+    }
     steps.checks = lap.take();
+    // Every erasure up to `last` has cleared its slot (a commit is visible
+    // once applied, and the freeze waits for that): the copy holds no key
+    // of an account erased in the log it covers.
+    sink.pass = crate::engine::KeysPass::Last;
+    copy_keys(engines, &mut sink)?;
+    // A realm made since the last pass: named before the tail that holds
+    // it, with writes held. Cost: one manifest write and sync, only then.
+    name_new_keys(to, head, &sink.items, &mut named)?;
+    steps.keys = lap.take();
+    crash_point!();
+    step(Step::FrozenKeys)?;
     // The live log must still hold the archive's last record, the same
     // bytes, so nothing between them is missing. Only the commits made
     // since it was copied are left to append.
@@ -777,24 +1031,7 @@ pub(crate) fn backup(
     steps.log_tail = lap.take();
     archive.sync()?;
     steps.sync = lap.take();
-    let mut sink = Sink {
-        root,
-        base: to.join(BASE),
-        items: manifest.items,
-        keys_only: true,
-        rate: None,
-        kept: None,
-    };
-    let mut failed = None;
-    engines.each(&mut |engine| {
-        if failed.is_none() {
-            failed = engine.backup(&mut sink).err();
-        }
-    });
-    if let Some(err) = failed {
-        return Err(err);
-    }
-    steps.keys = lap.take();
+    step(Step::BeforeManifest)?;
     let next = Manifest {
         base: manifest.base,
         from: manifest.from,
@@ -815,6 +1052,43 @@ pub(crate) fn backup(
         held,
         steps,
     })
+}
+
+/// Write the manifest with `items` when a key copy added one the manifest
+/// on disk does not name (`named` counts those): a restore copies only
+/// what the manifest names, so the key file of a realm made since the
+/// directory's last finished backup is named before the log that needs it
+/// is appended. The base and the archive's start stay as they were.
+fn name_new_keys(
+    to: &Path,
+    head: (Seq, Seq, bool),
+    items: &[(u8, String)],
+    named: &mut usize,
+) -> Result<()> {
+    if items.len() == *named {
+        return Ok(());
+    }
+    let (base, from, holds_key) = head;
+    let now = Manifest {
+        base,
+        from,
+        holds_key,
+        items: items.to_vec(),
+    };
+    nfs::write_atomic(&to.join(MANIFEST), &now.encode()?)?;
+    *named = items.len();
+    Ok(())
+}
+
+/// Copy every engine's key files into the backup.
+fn copy_keys(engines: &dyn Registry, sink: &mut Sink<'_>) -> Result<()> {
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        if failed.is_none() {
+            failed = engine.backup(sink).err();
+        }
+    });
+    failed.map_or(Ok(()), Err)
 }
 
 /// Append to `archive` the records of the frozen log after the archive's
@@ -902,10 +1176,11 @@ fn first_backup(
     root: &Path,
     to: &Path,
     key_check: &Path,
+    report: Report<'_>,
 ) -> Result<BackupInfo> {
     #[cfg(test)]
     if TEST_FROZEN.with(std::cell::Cell::get) {
-        return frozen_first(core, engines, root, to, key_check);
+        return frozen_first(core, engines, root, to, key_check, report);
     }
     let token = TOKENS.fetch_add(1, Ordering::Relaxed);
     let kept = Kept::new(dump_cap());
@@ -916,6 +1191,10 @@ fn first_backup(
         keys_only: false,
         rate: None,
         kept: None,
+        report: Some(report),
+        damaged: Vec::new(),
+        pass: crate::engine::KeysPass::Last,
+        began_sealed: None,
     };
     let key = root.join("auth").join(crate::core::keys::KEY_FILE);
     let holds_key = key.exists();
@@ -1003,7 +1282,7 @@ fn first_backup(
         if base_dir.exists() {
             fs::remove_dir_all(&base_dir).map_err(io("emptying the backup directory"))?;
         }
-        return frozen_first(core, engines, root, to, key_check);
+        return frozen_first(core, engines, root, to, key_check, report);
     }
     // 4. The log from its pinned start, while writes go on.
     let archive = CommitLog::open(&to.join(ARCHIVE))?;
@@ -1134,6 +1413,7 @@ fn frozen_first(
     root: &Path,
     to: &Path,
     key_check: &Path,
+    report: Report<'_>,
 ) -> Result<BackupInfo> {
     let started = Instant::now();
     let turn = engines.seal_turn();
@@ -1148,6 +1428,10 @@ fn frozen_first(
         keys_only: false,
         rate: None,
         kept: None,
+        report: Some(report),
+        damaged: Vec::new(),
+        pass: crate::engine::KeysPass::Last,
+        began_sealed: None,
     };
     // As in `first_backup`: a checkpoint while sealed leaves the session
     // checkpoint as the seal wrote it.
@@ -1233,12 +1517,14 @@ pub(crate) fn mark_switch(dir: &Path, what: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// [`Error::LogDamaged`] for a damaged record (of a dump or the archive),
-/// [`Error::Corrupt`] or [`Error::Storage`] naming what failed, or
+/// [`Error::LogDamaged`] for a damaged record of the archive,
+/// [`Error::Corrupt`] naming the store for a damaged or cut store dump
+/// (which is left as it is), [`Error::Unreadable`] or [`Error::Storage`]
+/// naming what failed, or
 /// [`Error::Invalid`] when the backup is not the one `info` describes.
 #[cfg_attr(not(feature = "content"), allow(dead_code))]
 pub(crate) fn verify(dir: &Path, info: &BackupInfo) -> Result<()> {
-    let _lock = nfs::DirLock::acquire(dir)?;
+    let _lock = lock_to_read(dir)?;
     let manifest =
         Manifest::read(dir)?.ok_or_else(|| Error::corrupt("the backup manifest (missing)", 0))?;
     if manifest.base != info.base.get() {
@@ -1267,7 +1553,7 @@ pub(crate) fn verify(dir: &Path, info: &BackupInfo) -> Result<()> {
     let base = dir.join(BASE);
     for (kind, rel) in &manifest.items {
         if *kind == ITEM_STORE {
-            let dump = CommitLog::open(&under(&base, &format!("{rel}.dump")))?;
+            let dump = DumpLog::open(&under(&base, &format!("{rel}.dump")), dump_name(rel))?;
             dump.replay(|at, bytes| {
                 let mut r = Reader::new(bytes, "a store dump record", at);
                 let _key = r.bytes32()?;
@@ -1275,7 +1561,8 @@ pub(crate) fn verify(dir: &Path, info: &BackupInfo) -> Result<()> {
                 r.finish()
             })?;
         } else {
-            let _ = fs::read(under(&base, rel)).map_err(io("reading a backed-up file"))?;
+            let _ =
+                fs::read(settled(&under(&base, rel))).map_err(io("reading a backed-up file"))?;
         }
     }
     Ok(())
@@ -1305,6 +1592,43 @@ fn same_keys(to: &Path, key_check: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Check, appending nothing, that the live log holds the archive's last
+/// record (`tail`) with the same bytes, and, for a base taken while sealed,
+/// that no auth commit up to `durable` follows it: what `copy_durable`
+/// would refuse, found before a later backup writes any file. Records the
+/// tail's offset, so the passes read only what follows. Cost: a read of
+/// the log up to the tail record, and for a sealed base on to `durable`.
+fn check_durable(core: &Core, tail: &mut Tail, durable: Seq, sealed_base: bool) -> Result<()> {
+    let mut found = false;
+    let mut failed = None;
+    let mut scan = |at, record: &[u8]| {
+        let seq = seq_of(record, at)?;
+        if seq == tail.seq {
+            if record != tail.bytes.as_slice() {
+                failed = Some(another_database());
+                return Err(another_database());
+            }
+            found = true;
+            tail.at = Some(at);
+            if !sealed_base {
+                // Nothing after it to look at: stop the read here.
+                return Err(Error::invalid("backup", "stop"));
+            }
+        } else if found && seq > tail.seq && seq <= durable && touches_auth(record, at)? {
+            failed = Some(sealed_base_moved_on());
+            return Err(sealed_base_moved_on());
+        }
+        Ok(())
+    };
+    let read = core.records(&mut scan);
+    match (read, failed) {
+        (_, Some(err)) => Err(err),
+        (_, None) if found => Ok(()),
+        (Ok(()), None) => Err(moved_past()),
+        (Err(err), None) => Err(err),
+    }
 }
 
 /// Copy to `archive` the live log's commits after the archive's last one
@@ -1393,7 +1717,7 @@ fn sealed_base(items: &[(u8, String)]) -> bool {
 
 /// A backup that saw the database sealed or unsealed between its base and
 /// its end: its files and its log would disagree on what is sealed.
-fn sealed_changed() -> Error {
+pub(crate) fn sealed_changed() -> Error {
     Error::invalid(
         "backup",
         "the database was sealed or unsealed while the backup ran; take it again",
@@ -1468,6 +1792,14 @@ fn holds_more_than_its_lock(dir: &Path) -> Result<bool> {
 /// directory). When it opens, the revocations committed after `point` are
 /// applied again in one commit.
 ///
+/// A restore may tidy the end of the backup's log: it writes again,
+/// unchanged, the bytes past the log's synced mark, and cuts an unfinished
+/// last record (a later backup into `backup` that stopped). A damaged last
+/// record is cut the same way, so [`RestorePoint::Latest`] then reaches one
+/// commit less than the backup returned: compare the position returned
+/// with [`BackupInfo::position`], or restore to a known position, which is
+/// refused when the backup no longer holds it.
+///
 /// ```no_run
 /// # fn main() -> nex_db::Result<()> {
 /// use nex_db::RestorePoint;
@@ -1487,14 +1819,36 @@ fn holds_more_than_its_lock(dir: &Path) -> Result<bool> {
 ///   file or directory of the backup is a link (a junction on Windows).
 /// - [`Error::Corrupt`] when the backup fails its checks, among them a
 ///   manifest path that a system could read as another file: a part that
-///   ends in a dot or a space, or a device name such as `NUL`.
-/// - [`Error::Storage`] when a file cannot be read or written.
+///   ends in a dot or a space, or a device name such as `NUL`; and a copy
+///   of a store whose last record is damaged or cut short, named in the
+///   error. Every store copy is checked before anything is written into
+///   `into`, and none is ever written.
+/// - [`Error::Locked`] when a backup into `backup` runs for longer than
+///   30 seconds: a restore waits for it before it opens anything there,
+///   and then refuses. Restores of one backup run one after another.
+/// - [`Error::Storage`] when a file cannot be read or written, among them
+///   the backup's lock file: a backup on read-only storage cannot be
+///   restored in place. Copy it first.
 pub fn restore(
     backup: impl AsRef<Path>,
     into: impl AsRef<Path>,
     point: RestorePoint,
 ) -> Result<Position> {
-    let (backup, into) = (backup.as_ref(), into.as_ref());
+    restore_checked(backup.as_ref(), into.as_ref(), point).map_err(Error::at_open)
+}
+
+/// [`restore`], where a backup that fails a check is still
+/// [`Error::Corrupt`].
+fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Position> {
+    // Not a backup: refused before a lock file is made there.
+    if Manifest::read(backup)?.is_none() {
+        return Err(Error::invalid("backup", "no backup here"));
+    }
+    // A backup into the directory is waited for, and none starts until
+    // this restore ends. Read again under the lock: the backup that ran
+    // may have written it.
+    let _lock = lock_to_read(backup)?;
+    restore_locked();
     let manifest =
         Manifest::read(backup)?.ok_or_else(|| Error::invalid("backup", "no backup here"))?;
     if into.exists()
@@ -1509,7 +1863,10 @@ pub fn restore(
     for (kind, rel) in &manifest.items {
         match *kind {
             ITEM_STORE => refuse_links(backup, &format!("{BASE}/{rel}.dump"))?,
-            _ => refuse_links(backup, &format!("{BASE}/{rel}"))?,
+            _ => {
+                refuse_links(backup, &format!("{BASE}/{rel}"))?;
+                refuse_links(backup, &format!("{BASE}/{rel}.next"))?;
+            }
         }
     }
     refuse_links(backup, ARCHIVE)?;
@@ -1558,12 +1915,28 @@ pub fn restore(
             }
         }
     };
-    nfs::create_dir(into)?;
+    // Every store dump opens, and is checked to its end, before anything
+    // is written into `into`. A dump is never changed: a damaged one is
+    // refused as it is.
     let base = backup.join(BASE);
+    let mut dumps = Vec::new();
+    for (kind, rel) in &manifest.items {
+        if *kind == ITEM_STORE {
+            let dir = under(&base, &format!("{rel}.dump"));
+            dumps.push(DumpLog::open(&dir, dump_name(rel))?);
+        }
+    }
+    nfs::create_dir(into)?;
+    let mut dumps = dumps.iter();
     for (kind, rel) in &manifest.items {
         match *kind {
-            ITEM_STORE => restore_store(&under(&base, &format!("{rel}.dump")), &under(into, rel))?,
-            _ => copy_synced(&under(&base, rel), &under(into, rel))?,
+            ITEM_STORE => {
+                let dump = dumps
+                    .next()
+                    .ok_or_else(|| Error::corrupt("the backup manifest", 0))?;
+                restore_store(dump, &under(into, rel))?;
+            }
+            _ => copy_synced(&settled(&under(&base, rel)), &under(into, rel))?,
         }
     }
     let log = CommitLog::open(&into.join("core").join("log"))?;
@@ -1594,7 +1967,9 @@ pub fn restore(
 
 /// Apply again the revocations a restore kept aside, in one commit, then
 /// drop them. Called when a database opens, after recovery.
-pub(crate) fn reapply(db: &crate::Database) -> Result<()> {
+// Without auth the list is only handed on: nothing is told.
+#[cfg_attr(not(feature = "auth"), allow(clippy::ptr_arg))]
+pub(crate) fn reapply(db: &crate::Database, told: &mut Vec<crate::db::Told>) -> Result<()> {
     let core_dir = db.path().join("core");
     let dir = core_dir.join(REAPPLY);
     if !dir.exists() {
@@ -1608,15 +1983,28 @@ pub(crate) fn reapply(db: &crate::Database) -> Result<()> {
             Ok(())
         })?;
     }
-    reapply_records(db, &records)?;
+    reapply_records(db, &records, told)?;
     fs::remove_dir_all(&dir).map_err(io("removing the revocations applied again"))?;
     nfs::sync_names(&core_dir)
 }
 
+/// The accounts of one realm whose change a restore's replay could not
+/// read: each with the last commit holding such a change, and whether the
+/// account is there at the restore point.
 #[cfg(feature = "auth")]
-fn reapply_records(db: &crate::Database, records: &[Vec<u8>]) -> Result<()> {
+type Unapplied = Vec<(crate::AccountId, Seq, bool)>;
+
+#[cfg(feature = "auth")]
+fn reapply_records(
+    db: &crate::Database,
+    records: &[Vec<u8>],
+    told: &mut Vec<crate::db::Told>,
+) -> Result<()> {
     use crate::engine::EngineId;
-    db.commit(|tx| {
+    db.commit_told(told, &mut |tx: &mut crate::Transaction<'_>| {
+        // By realm: the accounts with a change that could not be read and
+        // no erasure after it, as the last section staged answered.
+        let mut unapplied: Vec<(u32, Unapplied)> = Vec::new();
         for (at, bytes) in records.iter().enumerate() {
             let view = record::decode(bytes, at as u64)?;
             for section in &view.sections {
@@ -1624,16 +2012,36 @@ fn reapply_records(db: &crate::Database, records: &[Vec<u8>]) -> Result<()> {
                 if section.engine == EngineId::AUTH
                     && db.catalog_binds(section.collection, EngineId::AUTH)
                 {
-                    tx.auth_of(section.collection).reapply(view.seq, section)?;
+                    let left = tx.auth_of(section.collection).reapply(view.seq, section)?;
+                    match unapplied.iter_mut().find(|(c, _)| *c == section.collection) {
+                        Some((_, now)) => *now = left,
+                        None => unapplied.push((section.collection, left)),
+                    }
                 }
             }
+        }
+        // Refused before this commit: nothing is written, the removals stay
+        // aside, and the next open (or a restore again) finds the same.
+        // The first account, and the last commit with any such change: a
+        // restore to it or later applies none of them again.
+        let left = unapplied.iter().flat_map(|(_, left)| left.iter());
+        if let Some(&(account, _, _)) = left.clone().find(|(_, _, live)| *live) {
+            let last = left.map(|(_, seq, _)| *seq).max().unwrap_or_default();
+            return Err(Error::RestoreRefused {
+                account,
+                position: crate::Position::from_u64(last),
+            });
         }
         Ok(())
     })
 }
 
 #[cfg(not(feature = "auth"))]
-fn reapply_records(_db: &crate::Database, records: &[Vec<u8>]) -> Result<()> {
+fn reapply_records(
+    _db: &crate::Database,
+    records: &[Vec<u8>],
+    _told: &mut [crate::db::Told],
+) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -1645,13 +2053,12 @@ fn reapply_records(_db: &crate::Database, records: &[Vec<u8>]) -> Result<()> {
 
 /// Rebuild the store in `dir` from the dump in `dump`.
 #[cfg(any(feature = "auth", feature = "content"))]
-fn restore_store(dump: &Path, dir: &Path) -> Result<()> {
+fn restore_store(dump: &DumpLog, dir: &Path) -> Result<()> {
     nfs::create_dir(dir)?;
     let store = nfs::open_store(dir, lsm_db::LsmConfig::new().secure_delete(true))?;
-    let log = CommitLog::open(dump)?;
     let mut batch = lsm_db::Batch::new();
     let mut failed = None;
-    log.replay(|at, bytes| {
+    dump.replay(|at, bytes| {
         let mut r = Reader::new(bytes, "a store dump record", at);
         let key = r.bytes32()?;
         let value = r.bytes32()?;
@@ -1675,11 +2082,27 @@ fn restore_store(dump: &Path, dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(feature = "auth", feature = "content")))]
-fn restore_store(_dump: &Path, _dir: &Path) -> Result<()> {
+fn restore_store(_dump: &DumpLog, _dir: &Path) -> Result<()> {
     Err(Error::invalid(
         "backup",
         "holds a store, and this build has no engine to read it",
     ))
+}
+
+/// The name of the store a dump at `rel` holds, for an error.
+fn dump_name(rel: &str) -> &'static str {
+    match rel {
+        "auth/accounts" => "the backup's dump of the account store (auth/accounts)",
+        "keys/store" => "the backup's dump of the key store (keys/store)",
+        "content/store" => "the backup's dump of the content store (content/store)",
+        _ if rel.starts_with("auth/realms/") => {
+            "the backup's dump of a realm's account store (auth/realms)"
+        }
+        _ if rel.starts_with("content/spaces/") => {
+            "the backup's dump of a space's content store (content/spaces)"
+        }
+        _ => "a store dump of the backup",
+    }
 }
 
 /// Runs this module's decoders on `data`, for fuzzing and tests. Errors are
@@ -1805,7 +2228,10 @@ mod tests {
         fs::write(&dump, bytes).unwrap();
         assert!(matches!(
             verify(&to, &info),
-            Err(Error::LogDamaged { .. } | Error::Corrupt { .. } | Error::Storage { .. })
+            Err(Error::LogDamaged { .. }
+                | Error::Unreadable { .. }
+                | Error::Corrupt { .. }
+                | Error::Storage { .. })
         ));
         let _ = fs::remove_dir_all(root);
     }
@@ -2157,6 +2583,87 @@ mod tests {
             let db = crate::Database::open(&into).unwrap();
             let _ = db.auth().sign_up("ann@example.com", password).unwrap();
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A seal that starts while a later backup runs does not wait for it:
+    /// it returns at once, the backup ends with `Invalid` at its next step,
+    /// and the directory restores whole to its last finished pass, with the
+    /// damaged slot's whole copy kept.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_seal_never_waits_for_a_later_backup() {
+        use std::sync::mpsc;
+        let root = temp_dir();
+        let dir = root.join("db");
+        let to = root.join("backup");
+        let password = "a password for the seal test";
+        let ann = {
+            let db = crate::Database::open(&dir).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", password).unwrap();
+            let _ = db.auth().sign_up("bob@example.com", password).unwrap();
+            let _ = db.backup(&to).unwrap();
+            ann
+        };
+        let path = dir.join("auth").join("account-keys");
+        let mut bytes = fs::read(&path).unwrap();
+        let n = (0..(bytes.len() - 16) / 96)
+            .find(|n| bytes[16 + n * 96..32 + n * 96] == ann.as_bytes()[..])
+            .unwrap();
+        let whole = bytes[16 + n * 96..16 + (n + 1) * 96].to_vec();
+        bytes[16 + n * 96 + 40] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let db = crate::Database::open(&dir).unwrap();
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/since"))
+            .unwrap();
+        let since = db.position();
+        let (ask, asked) = mpsc::channel::<()>();
+        let (done, acked) = mpsc::channel::<()>();
+        TEST_BEFORE_TAIL.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                ask.send(()).unwrap();
+                acked.recv().unwrap();
+            }));
+        });
+        let result = std::thread::scope(|scope| {
+            let db = &db;
+            let sealing = scope.spawn(move || {
+                asked.recv().unwrap();
+                // The backup waits in its hook: the seal must not.
+                db.seal().unwrap();
+                done.send(()).unwrap();
+            });
+            let result = db.backup(&to);
+            TEST_BEFORE_TAIL.with(|cell| drop(cell.borrow_mut().take()));
+            sealing.join().unwrap();
+            result
+        });
+        assert!(db.is_sealed());
+        match result {
+            Err(Error::Invalid {
+                field: "backup",
+                reason,
+            }) => {
+                assert!(reason.contains("sealed or unsealed"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(db);
+        let restored = root.join("restored");
+        let at = restore(&to, &restored, RestorePoint::Latest).unwrap();
+        assert!(at >= since, "{at:?} < {since:?}");
+        let copy = fs::read(to.join(BASE).join("auth").join("account-keys")).unwrap();
+        assert_eq!(copy[16 + n * 96..16 + (n + 1) * 96], whole[..]);
+        // The passes before the seal reached the page, and the slot kept
+        // whole gives ann her key.
+        let back = crate::Database::open(&restored).unwrap();
+        assert!(matches!(
+            back.auth().verify_password("ann@example.com", password),
+            Ok(crate::PasswordCheck::Verified(_))
+        ));
+        drop(back);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2533,6 +3040,877 @@ mod tests {
             compact.join().unwrap();
         });
         assert!(db.core().log_start().unwrap().unwrap() > start);
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A later backup of `db` into `to`, with `act` run on another thread
+    /// at each step writes are not held (the backup waits for it), and the
+    /// backup ended at `stop`, as by a failed write (a full disk).
+    #[cfg(feature = "auth")]
+    fn backup_stepping(
+        db: &crate::Database,
+        to: &Path,
+        act: impl Fn(&crate::Database, Step) + Send,
+        stop: Option<Step>,
+    ) -> Result<BackupInfo> {
+        use std::sync::mpsc;
+        let (ask, asked) = mpsc::channel::<Step>();
+        let (done, acked) = mpsc::channel::<()>();
+        TEST_STEP.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |at| {
+                if !matches!(at, Step::Frozen | Step::FrozenKeys | Step::BeforeManifest) {
+                    ask.send(at).unwrap();
+                    acked.recv().unwrap();
+                }
+                if Some(at) == stop {
+                    return Err(Error::storage(
+                        "a test stop",
+                        std::io::Error::other("no space left on the device"),
+                    ));
+                }
+                Ok(())
+            }));
+        });
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                while let Ok(at) = asked.recv() {
+                    act(db, at);
+                    done.send(()).unwrap();
+                }
+            });
+            let result = db.backup(to);
+            TEST_STEP.with(|cell| drop(cell.borrow_mut().take()));
+            worker.join().unwrap();
+            result
+        })
+    }
+
+    /// The slot of the data key file `bytes` that names `account`.
+    #[cfg(feature = "auth")]
+    fn slot_of(bytes: &[u8], account: crate::AccountId) -> Option<usize> {
+        (0..(bytes.len() - 16) / 96)
+            .find(|n| bytes[16 + n * 96..32 + n * 96] == account.as_bytes()[..])
+    }
+
+    /// Whether `identifier` signs in on `db` with `password`: `Some(true)`,
+    /// `Some(false)` when there is no such account, `None` when its record
+    /// cannot be read.
+    #[cfg(feature = "auth")]
+    fn signs_in(db: &crate::Database, identifier: &str, password: &str) -> Option<bool> {
+        match db.auth().verify_password(identifier, password) {
+            Ok(crate::PasswordCheck::Verified(_)) => Some(true),
+            Ok(crate::PasswordCheck::Failed) => Some(false),
+            Ok(other) => panic!("{identifier}: {other:?}"),
+            Err(err) if err.is_corrupt() => None,
+            Err(err) => panic!("{identifier}: {err}"),
+        }
+    }
+
+    #[cfg(feature = "auth")]
+    const STEP_PASSWORD: &str = "a password for the step tests";
+
+    /// A copy of the directory tree `from` at `to`.
+    #[cfg(feature = "auth")]
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                let _ = fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    /// Ann is banned (or, after a new password, erased) at every step of a
+    /// later backup, which then stops at every later step, or finishes. The
+    /// directory, with ann's slot damaged where it was at the first
+    /// backup's point, restored to that point: the open is refused exactly
+    /// when the directory's log holds a change to ann that the replay must
+    /// apply (the ban; the new password with no erasure after it), and
+    /// otherwise opens as the log leaves ann (not banned, signing in with
+    /// her password once her slot is repaired; erased). Never the account
+    /// at the point with a later change in the log lost.
+    #[cfg(feature = "auth")]
+    fn stopped_backup_table(erase: bool) {
+        let root = temp_dir();
+        let (live, first, whole) = (root.join("live"), root.join("first"), root.join("whole"));
+        let (ann, point, slot) = {
+            let db = crate::open(&live).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", STEP_PASSWORD).unwrap();
+            let _ = db.auth().sign_up("bob@example.com", STEP_PASSWORD).unwrap();
+            // Ann's slot whole, for a repair; taken first, as a first backup
+            // into a directory may let the log go past an earlier one.
+            let _ = db.backup(&whole).unwrap();
+            let point = db.backup(&first).unwrap().position();
+            let keys = fs::read(first.join("base").join("auth").join("account-keys")).unwrap();
+            let slot = slot_of(&keys, ann).unwrap();
+            (ann, point, slot)
+        };
+        let mut order = Vec::new();
+        for n in 0..3 {
+            order.extend([Step::BeforeKeys(n), Step::AfterKeys(n), Step::AfterLog(n)]);
+        }
+        order.extend([Step::Frozen, Step::FrozenKeys, Step::BeforeManifest]);
+        let mut bad = Vec::new();
+        let mut refusals = 0;
+        for at in 0..9 {
+            let stops = order[at..].iter().copied().map(Some).chain([None]);
+            for stop in stops {
+                let at = order[at];
+                let case = root.join("case");
+                let (db_dir, to) = (case.join("db"), case.join("to"));
+                copy_tree(&live, &db_dir);
+                copy_tree(&first, &to);
+                let db = crate::open(&db_dir).unwrap();
+                // Made with the database open: a close lets the log go.
+                let changed = if erase {
+                    let hash = db.auth().hash_password("a later password").unwrap();
+                    db.auth().set_password(ann, &hash).unwrap();
+                    Some(db.position())
+                } else {
+                    None
+                };
+                let result = backup_stepping(
+                    &db,
+                    &to,
+                    move |db, step| {
+                        if step == at {
+                            if erase {
+                                db.auth().erase_account(ann).unwrap();
+                            } else {
+                                db.auth()
+                                    .set_standing(ann, crate::Standing::Banned { reason: 7 }, None)
+                                    .unwrap();
+                            }
+                        }
+                    },
+                    stop,
+                );
+                // An erasure lets the log go past the directory's last step,
+                // so a backup it runs across can fail with no stop as well.
+                if !erase || stop.is_some() {
+                    assert_eq!(
+                        result.is_ok(),
+                        stop.is_none(),
+                        "{at:?} {stop:?}: {result:?}"
+                    );
+                }
+                drop(db);
+                // What the directory's log holds, read from a copy with the
+                // slot whole.
+                let clean = case.join("clean");
+                copy_tree(&to, &clean);
+                let latest = case.join("latest");
+                let _ = restore(&clean, &latest, RestorePoint::Latest).unwrap();
+                let (in_log, changed_in_log) = {
+                    let db = crate::open(&latest).unwrap();
+                    let changed_in_log = changed.is_none_or(|at| db.position() >= at);
+                    let in_log = if erase {
+                        // Still stored, its slot cleared, when the key file
+                        // was copied after the erasure and the log not.
+                        matches!(db.auth().account(ann), Ok(None))
+                    } else {
+                        db.auth().standing(ann).unwrap()
+                            == Some(crate::Standing::Banned { reason: 7 })
+                    };
+                    (in_log, changed_in_log)
+                };
+                let copy = to.join("base").join("auth").join("account-keys");
+                let mut bytes = fs::read(&copy).unwrap();
+                bytes[16 + slot * 96..32 + slot * 96].copy_from_slice(ann.as_bytes());
+                bytes[16 + slot * 96 + 50] ^= 1;
+                fs::write(&copy, bytes).unwrap();
+                let back = case.join("back");
+                let _ = restore(&to, &back, RestorePoint::Position(point)).unwrap();
+                // A refusal is right when the log holds the ban, or holds the
+                // new password and not the erasure.
+                let must_refuse = if erase {
+                    changed_in_log && !in_log
+                } else {
+                    in_log
+                };
+                let right = match crate::open(&back) {
+                    Err(Error::RestoreRefused { account, .. }) => {
+                        refusals += 1;
+                        account == ann && must_refuse
+                    }
+                    Ok(db) if !must_refuse && erase && in_log => {
+                        db.auth().account(ann).unwrap().is_none()
+                    }
+                    Ok(db) if !must_refuse => {
+                        let _ = db.auth().repair_data_key_slot(ann, &whole).unwrap();
+                        signs_in(&db, "ann@example.com", STEP_PASSWORD) == Some(true)
+                            && db.auth().standing(ann).unwrap() == Some(crate::Standing::Active)
+                    }
+                    Ok(_) => false,
+                    Err(err) => panic!("{at:?} {stop:?}: {err}"),
+                };
+                if !right {
+                    bad.push((at, stop, in_log));
+                }
+                fs::remove_dir_all(&case).unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+        assert!(bad.is_empty(), "{} wrong of 81: {bad:?}", bad.len());
+        // Both answers occur in the table.
+        assert!(refusals > 0 && refusals < 81, "{refusals} refusals of 81");
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_ban_during_a_stopped_backup_is_refused_or_applied() {
+        stopped_backup_table(false);
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_an_erasure_during_a_stopped_backup_is_refused_or_applied() {
+        stopped_backup_table(true);
+    }
+
+    /// Ann is erased and Bob signs up into her slot after a pass read its
+    /// commit, and the backup stops after the key copy, before either
+    /// commit is in the directory's log. Its restore has Ann's record and
+    /// Bob's slot under her number: Ann reads as damaged and is erased by
+    /// id, and a later sign-up, Bob's own included, takes another slot.
+    /// The next backup into the directory finishes, and its restore has
+    /// Bob and not Ann.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_slot_reused_while_a_backup_stops_restores_either_way() {
+        let root = temp_dir();
+        let (dir, to) = (root.join("db"), root.join("backup"));
+        let db = crate::Database::open(&dir).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", STEP_PASSWORD).unwrap();
+        let _ = db.backup(&to).unwrap();
+        let live = dir.join("auth").join("account-keys");
+        let n = slot_of(&fs::read(&live).unwrap(), ann).unwrap();
+        let result = backup_stepping(
+            &db,
+            &to,
+            |db, at| {
+                if at == Step::BeforeKeys(0) {
+                    db.auth().erase_account(ann).unwrap();
+                    let _ = db.auth().sign_up("bob@example.com", STEP_PASSWORD).unwrap();
+                }
+            },
+            Some(Step::AfterKeys(0)),
+        );
+        assert!(matches!(result, Err(Error::Storage { .. })), "{result:?}");
+        let Ok(crate::PasswordCheck::Verified(bob)) =
+            db.auth().verify_password("bob@example.com", STEP_PASSWORD)
+        else {
+            panic!("bob")
+        };
+        assert_eq!(
+            slot_of(&fs::read(&live).unwrap(), bob),
+            Some(n),
+            "not reused"
+        );
+        let copy = fs::read(to.join(BASE).join("auth").join("account-keys")).unwrap();
+        assert_eq!(slot_of(&copy, bob), Some(n));
+        // The stopped backup's directory.
+        let stopped = root.join("stopped");
+        let _ = restore(&to, &stopped, RestorePoint::Latest).unwrap();
+        {
+            let back = crate::Database::open(&stopped).unwrap();
+            assert_eq!(signs_in(&back, "ann@example.com", STEP_PASSWORD), None);
+            assert_eq!(
+                signs_in(&back, "bob@example.com", STEP_PASSWORD),
+                Some(false)
+            );
+            back.auth().erase_account(ann).unwrap();
+            assert_eq!(
+                signs_in(&back, "ann@example.com", STEP_PASSWORD),
+                Some(false)
+            );
+            let _ = back
+                .auth()
+                .sign_up("bob@example.com", STEP_PASSWORD)
+                .unwrap();
+            let _ = back
+                .auth()
+                .sign_up("cy@example.com", STEP_PASSWORD)
+                .unwrap();
+            assert_eq!(
+                signs_in(&back, "bob@example.com", STEP_PASSWORD),
+                Some(true)
+            );
+            assert_eq!(signs_in(&back, "cy@example.com", STEP_PASSWORD), Some(true));
+        }
+        // Finished into the same directory.
+        let _ = db.backup(&to).unwrap();
+        let finished = root.join("finished");
+        let _ = restore(&to, &finished, RestorePoint::Latest).unwrap();
+        {
+            let back = crate::Database::open(&finished).unwrap();
+            assert_eq!(
+                signs_in(&back, "ann@example.com", STEP_PASSWORD),
+                Some(false)
+            );
+            assert_eq!(
+                signs_in(&back, "bob@example.com", STEP_PASSWORD),
+                Some(true)
+            );
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An account erased in the log a finished backup covers has no slot in
+    /// its key copy: the erasure lands after the last pass, before writes
+    /// are held for the tail.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_finished_backup_holds_no_key_of_an_account_it_has_erased() {
+        let root = temp_dir();
+        let (dir, to) = (root.join("db"), root.join("backup"));
+        let db = crate::Database::open(&dir).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", STEP_PASSWORD).unwrap();
+        let _ = db.auth().sign_up("bob@example.com", STEP_PASSWORD).unwrap();
+        let _ = db.backup(&to).unwrap();
+        for at in [Step::AfterLog(2), Step::BeforeKeys(1), Step::AfterKeys(0)] {
+            let gone = db
+                .auth()
+                .sign_up("gone@example.com", STEP_PASSWORD)
+                .unwrap();
+            let info = backup_stepping(
+                &db,
+                &to,
+                |db, now| {
+                    if now == at {
+                        db.auth().erase_account(gone).unwrap();
+                    }
+                },
+                None,
+            )
+            .unwrap();
+            let copy = fs::read(to.join(BASE).join("auth").join("account-keys")).unwrap();
+            assert_eq!(slot_of(&copy, gone), None, "{at:?}");
+            let back = root.join(format!("back-{at:?}"));
+            let got = restore(&to, &back, RestorePoint::Latest).unwrap();
+            assert_eq!(got, info.position());
+            let back = crate::Database::open(&back).unwrap();
+            assert_eq!(
+                signs_in(&back, "gone@example.com", STEP_PASSWORD),
+                Some(false)
+            );
+            assert_eq!(
+                signs_in(&back, "bob@example.com", STEP_PASSWORD),
+                Some(true)
+            );
+        }
+        let _ = ann;
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A backup stopped at any step of a later backup, with an account and
+    /// a new realm with an account of its own made at every step writes
+    /// are not held, leaves a directory that restores to at least its last
+    /// finished backup, in which every account signs in, the newest
+    /// included, and a realm it holds has its account readable (its key
+    /// file is named before the log that holds it); the next backup into
+    /// it finishes, and its restore has them all.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_later_backup_stopped_at_any_step_restores_and_signs_in() {
+        let mut steps = Vec::new();
+        for n in 0..3 {
+            steps.extend([Step::BeforeKeys(n), Step::AfterKeys(n), Step::AfterLog(n)]);
+        }
+        steps.extend([Step::Frozen, Step::FrozenKeys, Step::BeforeManifest]);
+        for stop in steps {
+            let root = temp_dir();
+            let (dir, to) = (root.join("db"), root.join("backup"));
+            let db = crate::Database::open(&dir).unwrap();
+            let _ = db
+                .auth()
+                .sign_up("first@example.com", STEP_PASSWORD)
+                .unwrap();
+            let _ = db.backup(&to).unwrap();
+            let _ = db
+                .auth()
+                .sign_up("second@example.com", STEP_PASSWORD)
+                .unwrap();
+            let before = db.backup(&to).unwrap().position();
+            let made = std::sync::Mutex::new(Vec::new());
+            let realms = std::sync::Mutex::new(Vec::new());
+            let result = backup_stepping(
+                &db,
+                &to,
+                |db, at| {
+                    let who = format!("{at:?}@example.com").to_lowercase();
+                    let who = who.replace(['(', ')'], "-");
+                    let _ = db.auth().sign_up(&who, STEP_PASSWORD).unwrap();
+                    made.lock().unwrap().push(who);
+                    let mut realms = realms.lock().unwrap();
+                    let name = format!("r{}", realms.len());
+                    db.define_realm(&name, crate::RealmPolicy::new()).unwrap();
+                    let _ = db
+                        .auth_realm(&name)
+                        .unwrap()
+                        .sign_up("staff@example.com", STEP_PASSWORD)
+                        .unwrap();
+                    realms.push(name);
+                },
+                Some(stop),
+            );
+            assert!(result.is_err(), "{stop:?}");
+            let made = made.into_inner().unwrap();
+            let realms = realms.into_inner().unwrap();
+            // A realm's account in `db`: `Some(true)` signs in, `Some(false)`
+            // no such realm or account yet, `None` unreadable.
+            let staff = |db: &crate::Database, name: &str| match db.auth_realm(name) {
+                Err(_) => Some(false),
+                Ok(auth) => match auth.verify_password("staff@example.com", STEP_PASSWORD) {
+                    Ok(crate::PasswordCheck::Verified(_)) => Some(true),
+                    Ok(crate::PasswordCheck::Failed) => Some(false),
+                    Ok(other) => panic!("{name}: {other:?}"),
+                    Err(err) if err.is_corrupt() => None,
+                    Err(err) => panic!("{name}: {err}"),
+                },
+            };
+            let back = root.join("stopped");
+            let got = restore(&to, &back, RestorePoint::Latest)
+                .unwrap_or_else(|e| panic!("{stop:?}: {e}"));
+            assert!(got >= before, "{stop:?}");
+            {
+                let back = crate::Database::open(&back).unwrap();
+                for who in ["first@example.com", "second@example.com"] {
+                    assert_eq!(
+                        signs_in(&back, who, STEP_PASSWORD),
+                        Some(true),
+                        "{stop:?} {who}"
+                    );
+                }
+                // In order: once one is missing, the later ones are too.
+                let mut missing = false;
+                for who in &made {
+                    match signs_in(&back, who, STEP_PASSWORD) {
+                        Some(true) => assert!(!missing, "{stop:?}: {who} after a gap"),
+                        Some(false) => missing = true,
+                        None => panic!("{stop:?}: {who} unreadable"),
+                    }
+                }
+                let mut missing = false;
+                for name in &realms {
+                    match staff(&back, name) {
+                        Some(true) => assert!(!missing, "{stop:?}: realm {name} after a gap"),
+                        Some(false) => missing = true,
+                        None => panic!("{stop:?}: realm {name}'s account unreadable"),
+                    }
+                }
+            }
+            let _ = db.backup(&to).unwrap();
+            let again = root.join("finished");
+            let _ = restore(&to, &again, RestorePoint::Latest).unwrap();
+            {
+                let again = crate::Database::open(&again).unwrap();
+                for who in &made {
+                    assert_eq!(
+                        signs_in(&again, who, STEP_PASSWORD),
+                        Some(true),
+                        "{stop:?} {who}"
+                    );
+                }
+                for name in &realms {
+                    assert_eq!(staff(&again, name), Some(true), "{stop:?} realm {name}");
+                }
+            }
+            drop(db);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    /// A damaged slot found by a later backup that then fails is still
+    /// told to observers, once, after the backup returned.
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_failed_backup_still_tells_of_a_damaged_slot() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Told(Arc<Mutex<Vec<u32>>>);
+        impl crate::Observer for Told {
+            fn on_storage_event(&self, event: &crate::observe::StorageEvent) {
+                if let crate::observe::StorageEvent::DataKeySlotDamaged { slot, .. } = event {
+                    self.0.lock().unwrap().push(*slot);
+                }
+            }
+        }
+        let root = temp_dir();
+        let (dir, to) = (root.join("db"), root.join("backup"));
+        let ann = {
+            let db = crate::Database::open(&dir).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", STEP_PASSWORD).unwrap();
+            let _ = db.auth().sign_up("bob@example.com", STEP_PASSWORD).unwrap();
+            let _ = db.backup(&to).unwrap();
+            ann
+        };
+        let live = dir.join("auth").join("account-keys");
+        let mut bytes = fs::read(&live).unwrap();
+        let n = slot_of(&bytes, ann).unwrap();
+        bytes[16 + n * 96 + 40] ^= 1;
+        fs::write(&live, &bytes).unwrap();
+        let told = Told::default();
+        let db = crate::Database::builder(&dir)
+            .observer(told.clone())
+            .open()
+            .unwrap();
+        for stop in [Step::AfterKeys(0), Step::AfterLog(1), Step::FrozenKeys] {
+            told.0.lock().unwrap().clear();
+            let result = backup_stepping(&db, &to, |_, _| {}, Some(stop));
+            assert!(result.is_err(), "{stop:?}");
+            assert_eq!(*told.0.lock().unwrap(), vec![n as u32], "{stop:?}");
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Every file under `dir` with its bytes, but the lock file (a held
+    /// lock cannot be read on Windows).
+    fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(files_of(&path));
+            } else if path.file_name().is_some_and(|name| name == nfs::LOCK_FILE) {
+                out.push((path, Vec::new()));
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                out.push((path, bytes));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The archive segment of the backup in `to` that ends the log.
+    fn last_segment(to: &Path) -> PathBuf {
+        let mut segments: Vec<PathBuf> = fs::read_dir(to.join(ARCHIVE))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "wal"))
+            .collect();
+        segments.sort();
+        segments.pop().unwrap()
+    }
+
+    fn add_page(db: &crate::Database, path: &str) {
+        let body = "x".repeat(2_000);
+        let rid = db
+            .content()
+            .create(
+                crate::Entity::new("page")
+                    .field("body", body.as_str())
+                    .path(path),
+            )
+            .unwrap();
+        let _ = db.content().publish(rid).unwrap();
+    }
+
+    fn resolves(db: &crate::Database, path: &str) -> bool {
+        db.content()
+            .resolve(crate::DEFAULT_SITE, path)
+            .unwrap()
+            .is_some()
+    }
+
+    /// A store dump is synced before the manifest names it, so a whole
+    /// one never ends in an unfinished record. A restore or a read-back
+    /// that finds its last record damaged or cut short at any byte refuses
+    /// with `Corrupt` naming the store, writes nothing into the target, and
+    /// leaves the dump as it was. Zeros past the end are refused too: no
+    /// release writes them, so they stand where a record was lost. A whole
+    /// dump is read and never written.
+    #[test]
+    fn test_a_damaged_store_dump_is_refused_and_left_as_it_is() {
+        let root = temp_dir();
+        let db = crate::Database::open(root.join("db")).unwrap();
+        for i in 0..3 {
+            let rid = db
+                .content()
+                .create(
+                    crate::Entity::new("page")
+                        .field("body", "short")
+                        .path(format!("/p{i}")),
+                )
+                .unwrap();
+            let _ = db.content().publish(rid).unwrap();
+        }
+        let to = root.join("backup");
+        let info = db.backup(&to).unwrap();
+        drop(db);
+        let base = to.join(BASE);
+        let dump = base.join("content").join("store.dump");
+        let segment = fs::read_dir(&dump)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "wal"))
+            .unwrap();
+        let whole = fs::read(&segment).unwrap();
+        let mut last = 0;
+        DumpLog::open(&dump, "test")
+            .unwrap()
+            .replay(|at, _| {
+                last = at;
+                Ok(())
+            })
+            .unwrap();
+        let last = usize::try_from(last).unwrap();
+        assert!(last > 0 && last < whole.len());
+
+        // Whole: restored and read back, and not one byte of a dump (or a
+        // new file among them) written.
+        let dumps_before = files_of(&base);
+        assert_eq!(
+            restore(&to, root.join("whole"), RestorePoint::Latest).unwrap(),
+            info.position()
+        );
+        verify(&to, &info).unwrap();
+        assert_eq!(files_of(&base), dumps_before);
+
+        let name = dump_name("content/store");
+        let refused = |bytes: &[u8], case: &str| {
+            fs::write(&segment, bytes).unwrap();
+            let held = files_of(&base);
+            let into = root.join(format!("r-{case}"));
+            let err = restore(&to, &into, RestorePoint::Latest).unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt { what, .. } if what == name),
+                "{case}: {err:?}"
+            );
+            assert!(!into.exists(), "{case}: the target was written");
+            assert_eq!(files_of(&base), held, "{case}: the dump changed");
+            // The read-back runs on an open database: `Unreadable` there.
+            let err = verify(&to, &info).unwrap_err();
+            assert!(
+                matches!(err, Error::Unreadable { what, .. } if what == name),
+                "{case}: {err:?}"
+            );
+            assert_eq!(
+                files_of(&base),
+                held,
+                "{case}: the read-back changed the dump"
+            );
+        };
+        // Cut at every byte of the last record.
+        for len in last + 1..whole.len() {
+            refused(&whole[..len], &format!("cut-{len}"));
+        }
+        // One bit flipped in the last record: its header, its payload.
+        for at in [last, last + 4, whole.len() - 1] {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 0x10;
+            refused(&bytes, &format!("bit-{at}"));
+        }
+        // Zeros past the end.
+        let mut zeros = whole.clone();
+        zeros.extend_from_slice(&[0u8; 4096]);
+        refused(&zeros, "zeros");
+
+        fs::write(&segment, &whole).unwrap();
+        let back = root.join("again");
+        assert_eq!(
+            restore(&to, &back, RestorePoint::Latest).unwrap(),
+            info.position()
+        );
+        let db = crate::Database::open(&back).unwrap();
+        assert!(resolves(&db, "/p2"));
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A restore that starts while a later backup is writing a record of
+    /// the archive waits for the backup, and cuts nothing: the backup and
+    /// the restore both come out whole. One that waits too long refuses
+    /// with `Locked`, having opened nothing.
+    #[test]
+    fn test_a_restore_waits_for_a_backup_into_its_directory() {
+        use std::sync::{Arc, Mutex};
+        type Restoring = Arc<Mutex<Option<std::thread::JoinHandle<Result<Position>>>>>;
+        let root = temp_dir();
+        let db = crate::Database::open(root.join("db")).unwrap();
+        add_page(&db, "/first");
+        let to = root.join("backup");
+        let _ = db.backup(&to).unwrap();
+        add_page(&db, "/later");
+        let restoring: Restoring = Arc::new(Mutex::new(None));
+        let hook = {
+            let (to, root, restoring) = (to.clone(), root.clone(), Arc::clone(&restoring));
+            move |at: Step| -> Result<()> {
+                if at != Step::AfterLog(0) {
+                    return Ok(());
+                }
+                // A record in flight: the backup has written only part of
+                // the archive's last record so far.
+                let segment = last_segment(&to);
+                let whole = fs::read(&segment).unwrap();
+                let part = whole.len() - 100;
+                let file = fs::OpenOptions::new().write(true).open(&segment).unwrap();
+                file.set_len(part as u64).unwrap();
+                let before = files_of(&to);
+
+                // One that may wait only a moment refuses.
+                let (from, into) = (to.clone(), root.join("hurried"));
+                let hurried = std::thread::spawn(move || {
+                    TEST_LOCK_WAIT.with(|cell| cell.set(Some(Duration::from_millis(200))));
+                    restore(&from, &into, RestorePoint::Latest)
+                })
+                .join()
+                .unwrap();
+                assert!(matches!(hurried, Err(Error::Locked)), "{hurried:?}");
+                assert!(!root.join("hurried").exists());
+
+                let (from, into) = (to.clone(), root.join("restored"));
+                let waiting =
+                    std::thread::spawn(move || restore(&from, &into, RestorePoint::Latest));
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(!waiting.is_finished(), "the restore did not wait");
+                assert!(files_of(&to) == before, "the restore changed the backup");
+                *restoring.lock().unwrap() = Some(waiting);
+
+                // The rest of the record lands.
+                use std::io::{Seek, Write};
+                let mut file = file;
+                let _ = file.seek(std::io::SeekFrom::Start(part as u64)).unwrap();
+                file.write_all(&whole[part..]).unwrap();
+                file.sync_all().unwrap();
+                Ok(())
+            }
+        };
+        TEST_STEP.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+        let info = db.backup(&to);
+        TEST_STEP.with(|cell| drop(cell.borrow_mut().take()));
+        let info = info.unwrap();
+        let waiting = restoring.lock().unwrap().take().unwrap();
+        let at = waiting.join().unwrap().unwrap();
+        assert_eq!(at, info.position());
+        let restored = crate::Database::open(root.join("restored")).unwrap();
+        assert!(resolves(&restored, "/first") && resolves(&restored, "/later"));
+        drop(restored);
+
+        // The backup took the whole record: it restores and goes on.
+        add_page(&db, "/last");
+        let next = db.backup(&to).unwrap();
+        let at = restore(&to, root.join("again"), RestorePoint::Latest).unwrap();
+        assert_eq!(at, next.position());
+        let again = crate::Database::open(root.join("again")).unwrap();
+        assert!(resolves(&again, "/later") && resolves(&again, "/last"));
+        drop(again);
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A backup into a directory a restore is reading fails with `Locked`
+    /// and changes nothing; the next one works.
+    #[test]
+    fn test_a_backup_while_a_restore_reads_fails_busy_and_changes_nothing() {
+        use std::sync::Arc;
+        let root = temp_dir();
+        let db = Arc::new(crate::Database::open(root.join("db")).unwrap());
+        add_page(&db, "/first");
+        let to = root.join("backup");
+        let first = db.backup(&to).unwrap();
+        add_page(&db, "/later");
+        let hook = {
+            let (db, to) = (Arc::clone(&db), to.clone());
+            move || {
+                let before = files_of(&to);
+                let busy = db.backup(&to);
+                assert!(matches!(busy, Err(Error::Locked)), "{busy:?}");
+                assert!(
+                    files_of(&to) == before,
+                    "a refused backup changed the directory"
+                );
+            }
+        };
+        TEST_RESTORE_LOCKED.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+        let at = restore(&to, root.join("restored"), RestorePoint::Latest);
+        TEST_RESTORE_LOCKED.with(|cell| drop(cell.borrow_mut().take()));
+        assert_eq!(at.unwrap(), first.position());
+        let next = db.backup(&to).unwrap();
+        assert!(next.incremental() && next.position() > first.position());
+        let at = restore(&to, root.join("again"), RestorePoint::Latest).unwrap();
+        assert_eq!(at, next.position());
+        drop(db);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Run in a child process by the test below: a restore that holds the
+    /// backup directory's lock, until the process is killed. Does nothing
+    /// otherwise.
+    #[test]
+    fn test_child_restore_holding_the_lock() {
+        let (Some(from), Some(into)) = (
+            std::env::var_os("NEX_LOCK_CHILD_FROM"),
+            std::env::var_os("NEX_LOCK_CHILD_INTO"),
+        ) else {
+            return;
+        };
+        TEST_RESTORE_LOCKED.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(|| {
+                println!("lock held");
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }));
+        });
+        let _ = restore(from, into, RestorePoint::Latest);
+    }
+
+    /// A restore killed while it holds the lock blocks neither the next
+    /// restore nor the next backup: the system let go of the lock.
+    #[test]
+    fn test_a_killed_restore_leaves_no_lock_behind() {
+        use std::io::BufRead;
+        let root = temp_dir();
+        let db = crate::Database::open(root.join("db")).unwrap();
+        add_page(&db, "/first");
+        let to = root.join("backup");
+        let first = db.backup(&to).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backup::tests::test_child_restore_holding_the_lock",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("NEX_LOCK_CHILD_FROM", &to)
+            .env("NEX_LOCK_CHILD_INTO", root.join("killed"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut held = false;
+        for line in out.lines() {
+            if line.unwrap().contains("lock held") {
+                held = true;
+                break;
+            }
+        }
+        assert!(held, "the child never took the lock");
+        // Held: a restore that may wait only a moment is refused.
+        TEST_LOCK_WAIT.with(|cell| cell.set(Some(Duration::from_millis(200))));
+        let refused = restore(&to, root.join("refused"), RestorePoint::Latest);
+        TEST_LOCK_WAIT.with(|cell| cell.set(None));
+        assert!(matches!(refused, Err(Error::Locked)), "{refused:?}");
+        child.kill().unwrap();
+        let _ = child.wait().unwrap();
+
+        let started = Instant::now();
+        let at = restore(&to, root.join("restored"), RestorePoint::Latest).unwrap();
+        assert_eq!(at, first.position());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        add_page(&db, "/later");
+        let next = db.backup(&to).unwrap();
+        assert!(next.incremental());
         drop(db);
         let _ = fs::remove_dir_all(root);
     }

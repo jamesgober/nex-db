@@ -275,7 +275,7 @@ mod tests {
         for (seq, collection) in [(10, 2), (9, 3)] {
             assert!(matches!(
                 k.open_section(seq, &section(collection, &body)),
-                Err(Error::Corrupt { .. })
+                Err(Error::Unreadable { .. })
             ));
         }
         let mut flipped = body.clone();

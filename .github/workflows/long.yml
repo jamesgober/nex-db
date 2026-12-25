@@ -3,7 +3,8 @@ name: Long tests
 # Crash consistency at length: the kill test for thousands of iterations on
 # Linux and macOS, power cuts on a real file system with the checkpoint
 # thread racing commits, and two planted checkpoint bugs that those tests
-# must catch. Runs on pull requests that touch what those tests run, weekly,
+# must catch. Also split auth under a crowd of long requests for ten
+# minutes on Linux and macOS. Runs on pull requests that touch what those tests run, weekly,
 # and by hand. A release tags only a commit they passed on.
 on:
   pull_request:
@@ -19,6 +20,7 @@ on:
       - "tests/kill.rs"
       - "tests/crash.rs"
       - "tests/power_cut.rs"
+      - "tests/split.rs"
       - ".github/workflows/long.yml"
   schedule:
     - cron: "17 6 * * 1"
@@ -67,6 +69,31 @@ jobs:
             grep -E "^kill test: (stopped|[0-9]+ iterations)" "$RUNNER_TEMP/kill.log" || true
             exit 1
           fi
+
+  # Split auth for ten minutes under a crowd of threads sending the longest
+  # requests allowed and reading replies longer than a pipe holds
+  # (tests/split.rs): every thread must keep getting answers, with no gap
+  # longer than the test allows.
+  split-crowd:
+    name: Split auth crowd (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Ten minutes of the crowd
+        shell: bash
+        run: |
+          set -euo pipefail
+          NEX_SPLIT_CROWD_SECS=600 cargo test --release --features split-auth --test split \
+            -- a_crowd_of_long_requests_keeps_getting_answers
 
   # The database on ext4 and XFS over dm-log-writes: every state a power
   # cut could leave while the checkpoint thread races commits

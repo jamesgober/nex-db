@@ -1225,7 +1225,10 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
         }
         Error::KeyUnavailable => w.u8(5),
         Error::Locked => w.u8(6),
-        Error::Corrupt { what, at } => {
+        // One tag for both: what the auth process answers after the open is
+        // read as `Unreadable`, and an open turns it into `Corrupt`. A peer
+        // of 0.9.55 reads tag 7 as it always did.
+        Error::Corrupt { what, at } | Error::Unreadable { what, at } => {
             w.u8(7);
             put_text(w, what);
             w.u64(*at);
@@ -1265,11 +1268,62 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
             put_text(w, &store.to_string_lossy());
             put_text(w, reason);
         }
+        Error::RestoreRefused { account, position } => {
+            w.u8(19);
+            put_account(w, *account);
+            w.u64(position.get());
+        }
     }
 }
 
 /// The error a reply carries. A malformed one is itself an error, so the
 /// call fails either way.
+/// A storage event the auth process has to tell: a record left out, or a
+/// failed compaction. Other kinds never cross.
+pub(crate) fn put_event(w: &mut Writer<'_>, event: &crate::observe::StorageEvent) -> Result<()> {
+    use crate::observe::StorageEvent;
+    fn path(p: &std::path::Path) -> Result<&str> {
+        p.to_str()
+            .ok_or(Error::invalid("path", "must be UTF-8 with split auth"))
+    }
+    match event {
+        StorageEvent::UnreadableRecord { store, what } => {
+            w.u8(1);
+            put_str(w, path(store)?)?;
+            put_text(w, what);
+        }
+        StorageEvent::CompactionFailed { store, error, .. } => {
+            w.u8(2);
+            put_str(w, path(store)?)?;
+            put_error(w, error);
+        }
+        _ => return Err(Error::invalid("reports", "an event that does not cross")),
+    }
+    Ok(())
+}
+
+pub(crate) fn get_event(r: &mut Reader<'_>) -> Result<crate::observe::StorageEvent> {
+    use crate::observe::StorageEvent;
+    match r.u8()? {
+        1 => {
+            let store = std::path::PathBuf::from(get_str(r)?);
+            Ok(StorageEvent::UnreadableRecord {
+                store,
+                what: intern(r.str16()?),
+            })
+        }
+        2 => {
+            let store = std::path::PathBuf::from(get_str(r)?);
+            Ok(StorageEvent::CompactionFailed {
+                store,
+                failures: 0,
+                error: get_error(r),
+            })
+        }
+        _ => Err(Error::corrupt(REPLY, 0)),
+    }
+}
+
 pub(crate) fn get_error(r: &mut Reader<'_>) -> Error {
     match read_error(r) {
         Ok(err) => err,
@@ -1281,10 +1335,12 @@ pub(crate) fn get_error(r: &mut Reader<'_>) -> Error {
 /// stored data: [`Error::Storage`]. Other errors pass through.
 pub(crate) fn malformed(err: Error) -> Error {
     match err {
-        Error::Corrupt { what, .. } if what == REPLY => Error::storage(
-            "reading a reply from the auth process",
-            "the reply is malformed",
-        ),
+        Error::Corrupt { what, .. } | Error::Unreadable { what, .. } if what == REPLY => {
+            Error::storage(
+                "reading a reply from the auth process",
+                "the reply is malformed",
+            )
+        }
         err => err,
     }
 }
@@ -1301,7 +1357,7 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
         },
         5 => Error::KeyUnavailable,
         6 => Error::Locked,
-        7 => Error::Corrupt {
+        7 => Error::Unreadable {
             what: text(r)?,
             at: r.u64()?,
         },
@@ -1325,6 +1381,10 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
         18 => Error::StoreDamaged {
             store: text(r)?.into(),
             reason: text(r)?,
+        },
+        19 => Error::RestoreRefused {
+            account: get_account(r)?,
+            position: crate::Position::from_u64(r.u64()?),
         },
         _ => return Err(Error::corrupt(REPLY, 0)),
     };
@@ -1406,9 +1466,18 @@ mod tests {
             }
         ));
         assert!(matches!(round(&Error::Conflict), Error::Conflict));
+        // Both carry tag 7 and read back as `Unreadable`: the auth
+        // process answers while the database runs.
         assert!(matches!(
             round(&Error::corrupt("a sealed auth section", 7)),
-            Error::Corrupt { at: 7, .. }
+            Error::Unreadable { at: 7, .. }
+        ));
+        assert!(matches!(
+            round(&Error::Corrupt {
+                what: "a sealed auth section",
+                at: 7
+            }),
+            Error::Unreadable { at: 7, .. }
         ));
         let storage = round(&Error::storage("syncing", "disk gone"));
         assert!(storage.to_string().contains("disk gone"));
@@ -1445,6 +1514,15 @@ mod tests {
                     && *reason == "run-0000000001.sst missing or damaged"),
             "{damaged:?}"
         );
+        let ann = AccountId::from_bytes([3; 16]);
+        assert!(matches!(
+            round(&Error::RestoreRefused {
+                account: ann,
+                position: crate::Position::from_u64(9),
+            }),
+            Error::RestoreRefused { account, position }
+                if account == ann && position.get() == 9
+        ));
     }
 
     #[test]

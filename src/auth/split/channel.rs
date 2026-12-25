@@ -86,6 +86,7 @@ const LONG_OPS: &[u16] = &[
     super::op::HOST,
     super::op::CHECKPOINT,
     super::op::BACKUP,
+    super::op::BACKUP_CHECK,
     super::op::SEAL_BEGIN,
     super::op::UNSEAL,
     super::op::REKEY,
@@ -636,7 +637,9 @@ pub(crate) fn read_hello_reply(r: &mut Reader<'_>) -> Result<()> {
 /// does.
 fn hello_refused(err: Error) -> Error {
     match err {
-        Error::Corrupt { what, .. } if what == HELLO => super::older_peer(Peer::Program),
+        Error::Corrupt { what, .. } | Error::Unreadable { what, .. } if what == HELLO => {
+            super::older_peer(Peer::Program)
+        }
         err => err,
     }
 }
@@ -760,6 +763,7 @@ mod tests {
             "HOST",
             "CHECKPOINT",
             "BACKUP",
+            "BACKUP_CHECK",
             "SEAL_BEGIN",
             "UNSEAL",
             "REKEY",
@@ -770,6 +774,7 @@ mod tests {
         // Bounded by what one call reads or writes, not by the data.
         const SHORT: &[&str] = &[
             "HELLO",
+            "REPORTS",
             "APPLY",
             "DURABLE",
             "RECLAIM",

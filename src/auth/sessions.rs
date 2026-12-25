@@ -290,6 +290,10 @@ fn deadline(words: &Words, seen: u64) -> u64 {
     }
 }
 
+/// How far the clock may go back between two sweeps before a sweep lowers
+/// every last use (see [`SessionTable::reclaim`]).
+const CLOCK_BACK_MS: u64 = 1_000;
+
 /// What one writer at a time changes.
 #[derive(Debug)]
 struct Writer {
@@ -301,6 +305,9 @@ struct Writer {
     /// this process. A checkpoint keeps no account with a tombstone, so the
     /// ones it restores end by time alone.
     ended: HashMap<AccountId, VecDeque<(u64, [u8; 32])>>,
+    /// The latest time a sweep ran at: a sweep at an earlier time (the
+    /// clock set back) lowers every last use first.
+    swept_ms: u64,
 }
 
 impl Writer {
@@ -400,6 +407,7 @@ impl SessionTable {
                 wheel: Wheel::new(TICK_MS, now_ms),
                 accounts: HashMap::new(),
                 ended: HashMap::new(),
+                swept_ms: 0,
             }),
             bindings: RwLock::new(HashMap::new()),
             links: RwLock::new(Links::default()),
@@ -831,6 +839,25 @@ impl SessionTable {
     /// only the wheel's due slots, so a call with nothing due is cheap.
     pub(crate) fn reclaim(&self, now_ms: u64) -> usize {
         let mut w = self.writer();
+        // The clock was set back by more than a second since the last
+        // sweep. The wheel visits nothing until the time it reached, so a
+        // last use the clock ahead left later than now would stay there,
+        // and stretch its session's idle limit by the jump. One pass over
+        // the table lowers each to now (as `get_seen_at` does for the one
+        // it reads). Cost: one pass over the table per jump back (an
+        // estimated 20 to 50 ms at 1,000,000 sessions), none otherwise.
+        if now_ms.saturating_add(CLOCK_BACK_MS) < w.swept_ms {
+            let mut later = Vec::new();
+            self.table.for_each(|_, found| {
+                if kind(&found.words) == KIND_LIVE && found.aux > now_ms {
+                    later.push(found.at);
+                }
+            });
+            for at in later {
+                self.table.lower_aux(at, now_ms);
+            }
+        }
+        w.swept_ms = now_ms;
         let mut due = Vec::new();
         w.wheel.advance(now_ms, |place| due.push(place));
         let mut reclaimed = 0;
@@ -1028,7 +1055,9 @@ impl SessionTable {
         now_ms: u64,
     ) -> Result<(), Full> {
         match slot {
-            Slot::Live(session) => self.put(digest, session, time, epoch),
+            // A last use after now: the clock was ahead when it was saved,
+            // and is right again. Kept, it would stretch the idle limit.
+            Slot::Live(session) => self.put(digest, session, time.min(now_ms), epoch),
             Slot::Revoked(reason) => {
                 let mut w = self.writer();
                 let time = time.min(now_ms.saturating_add(TOMBSTONE_MS));
@@ -1181,6 +1210,42 @@ mod tests {
         assert_eq!(table.reclaim(6_000), 1);
     }
 
+    /// The clock an hour ahead for a use and a sweep, then right again:
+    /// the sweeps that follow lower the last use, so a session unused past
+    /// its idle limit is over, not stretched by the hour.
+    #[test]
+    fn test_a_sweep_after_the_clock_went_back_lowers_last_uses() {
+        const HOUR: u64 = 3_600_000;
+        let table = table();
+        let idle = Session {
+            id: SessionId::NONE,
+            idle_ms: 30 * 60_000,
+            expires_ms: 1_000 * HOUR,
+            ..session()
+        };
+        table.insert(digest(1), idle, 0).unwrap();
+        let (_, _, place) = table.get_seen(&digest(1)).unwrap();
+        table.touch(place, HOUR + 60_000);
+        assert_eq!(table.reclaim(HOUR + 60_000), 0);
+        for minute in 2..=50 {
+            let _ = table.reclaim(minute * 60_000);
+        }
+        let now = 50 * 60_000;
+        let seen = table.get_seen_at(&digest(1), now).map(|(_, seen, _)| seen);
+        assert!(
+            seen.is_none_or(|seen| now - seen >= idle.idle_ms),
+            "last use {seen:?} at {now}"
+        );
+        // A jump back of a second or less changes nothing.
+        let table = self::table();
+        table.insert(digest(2), idle, 0).unwrap();
+        let (_, _, place) = table.get_seen(&digest(2)).unwrap();
+        table.touch(place, 10_500);
+        let _ = table.reclaim(10_500);
+        let _ = table.reclaim(9_600);
+        assert_eq!(table.get_seen_at(&digest(2), 20_000).unwrap().1, 10_500);
+    }
+
     #[test]
     fn test_payload_and_last_use_round_trip() {
         for len in [0, 11, INLINE, INLINE + 1, MAX_PAYLOAD] {
@@ -1199,13 +1264,31 @@ mod tests {
             assert_eq!(table.get_seen(&digest(5)).map(|(_, seen, _)| seen), Some(7));
             let other = SessionTable::new(10_000, 0);
             for (digest, slot, seen) in table.snapshot() {
-                other.restore(digest, slot, seen, 0, 0).unwrap();
+                other.restore(digest, slot, seen, 0, 10).unwrap();
             }
             assert_eq!(
                 other.get_seen(&digest(5)).map(|(s, seen, _)| (s, seen)),
                 Some((Slot::Live(with), 7))
             );
         }
+    }
+
+    /// A last use after now, saved while the clock was ahead, is loaded as
+    /// now: the idle limit counts from no later than the load.
+    #[test]
+    fn test_a_last_use_after_now_is_lowered_when_loaded() {
+        let table = table();
+        table.insert(digest(5), session(), 0).unwrap();
+        let (_, _, place) = table.get_seen(&digest(5)).unwrap();
+        table.touch(place, 9_000);
+        let other = SessionTable::new(10_000, 0);
+        for (digest, slot, seen) in table.snapshot() {
+            other.restore(digest, slot, seen, 0, 5_000).unwrap();
+        }
+        assert_eq!(
+            other.get_seen(&digest(5)).map(|(_, seen, _)| seen),
+            Some(5_000)
+        );
     }
 
     #[test]

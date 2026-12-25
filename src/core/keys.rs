@@ -238,9 +238,9 @@ impl fmt::Debug for Keys {
 pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Result<Root> {
     #[cfg(feature = "split-auth")]
     let _ = LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    fs::remove_leftovers(auth_dir)?;
-    // Made owner-only since 0.9.56; one made before is narrowed here.
-    fs::narrow(auth_dir, 0o700)?;
+    // `auth` is owner-only: narrowed here when this process's user owns it,
+    // and reported at open while group or others can read it.
+    fs::narrow(auth_dir, 0o700);
     let root = match &keys.0 {
         Source::Directory => {
             let path = auth_dir.join(KEY_FILE);

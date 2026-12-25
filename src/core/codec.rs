@@ -5,7 +5,7 @@
 //! [`Reader`]. No serialization framework is involved, so a frozen format
 //! cannot drift with a dependency. A reader never trusts a length: every read
 //! is checked against the bytes that remain, and a short or malformed input is
-//! [`Error::Corrupt`].
+//! [`Error::Unreadable`].
 
 // Builds with one engine use only part of the codec.
 #![cfg_attr(not(all(feature = "auth", feature = "content")), allow(dead_code))]
@@ -95,9 +95,9 @@ impl<'a> Writer<'a> {
 pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
-    /// Reported in [`Error::Corrupt`] when the input is malformed.
+    /// Reported in [`Error::Unreadable`] when the input is malformed.
     what: &'static str,
-    /// Reported as the location in [`Error::Corrupt`].
+    /// Reported as the location in [`Error::Unreadable`].
     at: u64,
 }
 
@@ -226,7 +226,7 @@ mod tests {
         let mut r = Reader::new(&[1, 2], "short", 9);
         assert!(matches!(
             r.u32(),
-            Err(Error::Corrupt {
+            Err(Error::Unreadable {
                 what: "short",
                 at: 9
             })

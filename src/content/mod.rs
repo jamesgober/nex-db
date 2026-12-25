@@ -2741,7 +2741,7 @@ impl ContentTx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be read.
+    /// [`Error::Storage`] or [`Error::Unreadable`] when the store cannot be read.
     pub fn draft(&self, rid: EntityId) -> Result<Option<Entry>> {
         match self.head(rid) {
             Ok(head) => {
@@ -4620,7 +4620,7 @@ impl ContentTx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be
+    /// [`Error::Storage`] or [`Error::Unreadable`] when the store cannot be
     /// read.
     pub fn delete_release(&mut self, id: ReleaseId) -> Result<bool> {
         if self.release_head(id)?.is_none() {
@@ -4732,7 +4732,7 @@ impl Content<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when the store cannot be read, [`Error::Corrupt`]
+    /// [`Error::Storage`] when the store cannot be read, [`Error::Unreadable`]
     /// when a stored record fails its checks.
     pub fn get(&self, rid: EntityId) -> Result<Option<Entry>> {
         self.engine().published_in(rid, None, self.db.visible())
@@ -4886,7 +4886,7 @@ impl Content<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] or [`Error::Corrupt`] when the route is not cached and
+    /// [`Error::Storage`] or [`Error::Unreadable`] when the route is not cached and
     /// reading it from the store fails.
     pub fn resolve(&self, site: &str, path: &str) -> Result<Option<RouteEntry>> {
         let route = self.engine().route_at(site, path, self.db.visible())?;
@@ -5396,7 +5396,7 @@ impl Content<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] or [`Error::Corrupt`] from the store.
+    /// [`Error::Storage`] or [`Error::Unreadable`] from the store.
     pub fn try_children(&self, rid: EntityId) -> Result<Vec<EntityId>> {
         let engine = self.engine();
         tree::children(&engine.store, engine.collection, rid)
@@ -5483,7 +5483,7 @@ impl Content<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be
+    /// [`Error::Storage`] or [`Error::Unreadable`] when the store cannot be
     /// read.
     pub fn release(&self, id: ReleaseId) -> Result<Option<releases::Release>> {
         self.engine().release(id)
@@ -5495,7 +5495,7 @@ impl Content<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] or [`Error::Corrupt`] when the store cannot be
+    /// [`Error::Storage`] or [`Error::Unreadable`] when the store cannot be
     /// read.
     pub fn releases(&self) -> Result<Vec<releases::Release>> {
         self.engine().all_releases()
@@ -6035,7 +6035,10 @@ mod tests {
         let mut batch = Batch::new();
         batch.put([&route_prefix(9)[..], b"no-separator"].concat(), b"x");
         store.write(batch).unwrap();
-        assert!(matches!(key_routes(&store, 9), Err(Error::Corrupt { .. })));
+        assert!(matches!(
+            key_routes(&store, 9),
+            Err(Error::Unreadable { .. })
+        ));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -273,6 +273,57 @@ fn test_a_database_0_8_1_stopped_opens() {
     upgrade(&STOPPED);
 }
 
+/// A database 0.9.55 left read-only, with the erasure of an account in its
+/// log that no open could apply: an API key row of another account fails
+/// its check (its last byte changed, its store checksum whole), and the
+/// erasure, which reads every API key row, stopped there at each replay.
+/// It opens now: the erasure lands, the row is left out and told to the
+/// observer once, writes go on, and it opens again.
+///
+/// `erasure-0.9.55` was written by 0.9.55, built from its tag: two
+/// accounts with an API key each and `compact`; the row changed through
+/// lsm-db with the database closed; then the erasure of the second account
+/// (the database went read-only) and the check that it no longer opened.
+#[test]
+fn test_an_erasure_a_bad_api_key_row_stopped_lands_at_open() {
+    #[derive(Clone, Default)]
+    struct Rows(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+    impl nex_db::Observer for Rows {
+        fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+            if let nex_db::StorageEvent::UnreadableRecord { what, .. } = event {
+                self.0.lock().unwrap().push(what);
+            }
+        }
+    }
+    const PASSWORD: &str = "correct horse battery staple";
+    let t = TempDir::new("erasure-0.9.55");
+    let dir = fixture(&t, "erasure-0.9.55");
+    let rows = Rows::default();
+    let db = Database::builder(&dir)
+        .observer(rows.clone())
+        .open()
+        .unwrap();
+    assert_eq!(db.health(), Health::Ready);
+    let ann = match db.auth().verify_password("ann@example.com", PASSWORD) {
+        Ok(nex_db::PasswordCheck::Verified(ann)) => ann,
+        other => panic!("{other:?}"),
+    };
+    assert!(!matches!(
+        db.auth().verify_password("bob@example.com", PASSWORD),
+        Ok(nex_db::PasswordCheck::Verified(_))
+    ));
+    assert!(db.auth().api_keys(ann).unwrap().len() <= 1);
+    let _ = db.compaction_failures();
+    assert_eq!(*rows.0.lock().unwrap(), ["an API key record"]);
+    let carol = db.auth().sign_up("carol@example.com", PASSWORD).unwrap();
+    let _ = db.auth().create_api_key(carol, &["read"], None).unwrap();
+    drop(db);
+    let db = Database::open(&dir).unwrap();
+    assert_eq!(db.auth().api_keys(carol).unwrap().len(), 1);
+    db.auth().erase_account(carol).unwrap();
+    assert_eq!(db.health(), Health::Ready);
+}
+
 /// Databases 0.9.48 wrote with every one-way step taken, opened by this
 /// version: `steps-0.9.48` closed, `steps-0.9.48-stopped` stopped without
 /// closing, `steps-0.9.48-backup` the backup `enable_value_files` took, and
@@ -804,7 +855,7 @@ mod steps {
 /// everything in it, also once promoted. Written by
 /// `examples/write_fixture.rs`.
 mod shipment {
-    use super::TempDir;
+    use super::{TempDir, fixture};
     use nex_db::{
         AccountId, DEFAULT_SITE, Database, EntityId, Keys, RestorePoint, SessionSpec, SignIn,
         Validation,
@@ -860,8 +911,9 @@ mod shipment {
         let dir = TempDir::new("shipment");
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let replica_dir = dir.0.join("replica");
+        // From a copy: a restore takes the backup directory's lock.
         let _ = nex_db::restore(
-            fixtures.join(format!("{}-backup", s.name)),
+            fixture(&dir, &format!("{}-backup", s.name)),
             &replica_dir,
             RestorePoint::Latest,
         )

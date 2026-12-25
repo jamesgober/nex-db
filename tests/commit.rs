@@ -2084,7 +2084,7 @@ fn test_passkey_sign_in_challenges_take_no_place_and_work_once() {
             other => panic!("{other:?}"),
         }
     };
-    // Twice as many challenges as the shared pool held before 0.9.56.
+    // Many challenges asked for between one and its answer.
     let first = *db.auth().passkey_sign_in().unwrap().as_bytes();
     for _ in 0..20_000 {
         let _ = db.auth().passkey_sign_in().unwrap();

@@ -141,7 +141,7 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::KeyUnavailable`] when the store records that it is sealed
-    /// or keyed and no keys are given; [`Error::Corrupt`] when its mark
+    /// or keyed and no keys are given; [`Error::Unreadable`] when its mark
     /// does not open.
     pub(crate) fn open(lsm: Lsm, collection: u32, keys: Option<SpaceKeys>) -> Result<Store> {
         let store = Store {
@@ -628,7 +628,7 @@ mod tests {
         store.lsm().write(batch).unwrap();
         assert!(matches!(
             store.get(key(b'v', &[0, 0, 0, 5])),
-            Err(Error::Corrupt { .. })
+            Err(Error::Unreadable { .. })
         ));
         drop(store);
         let lsm = Lsm::open(&dir).unwrap();

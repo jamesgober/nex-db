@@ -633,24 +633,32 @@ fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
 }
 
 /// An identifier row (kept in the clear) that names an account whose sealed
-/// record does not list it is refused as `Corrupt` on every lookup: a
+/// record does not list it is refused as `Unreadable` on every lookup: a
 /// sign-in, a single-use token, and a sign-in through a linked identity.
 #[test]
 fn test_an_identifier_row_pointed_at_another_account_is_refused() {
     let dir = TempDir::new("moved-identifier");
     let db_dir = dir.0.join("db");
     let keys = || Keys::file(dir.0.join("elsewhere.key"));
-    let open = || Database::builder(&db_dir).keys(keys()).open().unwrap();
+    let mismatches = Mismatches::default();
+    let open = || {
+        Database::builder(&db_dir)
+            .keys(keys())
+            .observer(mismatches.clone())
+            .open()
+            .unwrap()
+    };
     let password = "a long enough password";
-    let (admin, mallory) = {
+    let (admin, mallory, carol) = {
         let db = open();
         let admin = db.auth().sign_up("admin@example.com", password).unwrap();
         let mallory = db.auth().sign_up("mallory@example.com", password).unwrap();
+        let carol = db.auth().sign_up("carol@example.com", password).unwrap();
         db.auth()
             .link_external(mallory, "https://idp.example.com", "mallory-1")
             .unwrap();
         db.compact().unwrap();
-        (admin, mallory)
+        (admin, mallory, carol)
     };
     {
         let store = lsm_db::Lsm::open(db_dir.join("auth").join("accounts")).unwrap();
@@ -667,7 +675,7 @@ fn test_an_identifier_row_pointed_at_another_account_is_refused() {
     }
     let db = open();
     let refused = |result: Result<String, Error>| match result {
-        Err(Error::Corrupt { .. }) => {}
+        Err(Error::Unreadable { .. }) => {}
         other => panic!("refused as corrupt, got {other:?}"),
     };
     refused(
@@ -689,9 +697,35 @@ fn test_an_identifier_row_pointed_at_another_account_is_refused() {
             .find_external("https://idp.example.com", "mallory-1")
             .map(|a| format!("{a:?}")),
     );
-    // The administrator's own identifier still works.
-    assert!(matches!(
-        db.auth().verify_password("admin@example.com", password).unwrap(),
-        nex_db::PasswordCheck::Verified(account) if account == admin
-    ));
+    // Each refusal told the owner, not only the caller.
+    assert_eq!(mismatches.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+    // The administrator's own identifier still works, and so does every
+    // other account: one bad row stops no one else's sign-in or listing.
+    for (who, account) in [("admin@example.com", admin), ("carol@example.com", carol)] {
+        assert!(matches!(
+            db.auth().verify_password(who, password).unwrap(),
+            nex_db::PasswordCheck::Verified(found) if found == account
+        ));
+        let _ = db
+            .auth()
+            .sign_in(who, password, SessionSpec::web())
+            .unwrap();
+    }
+    for account in [admin, mallory, carol] {
+        assert!(db.auth().account(account).unwrap().is_some());
+        let _ = db.auth().sessions(account).unwrap();
+    }
+    assert_eq!(mismatches.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+/// Counts [`nex_db::SecurityEvent::IdentifierMismatch`].
+#[derive(Clone, Default)]
+struct Mismatches(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl nex_db::Observer for Mismatches {
+    fn on_security_event(&self, event: &nex_db::SecurityEvent) {
+        if matches!(event, nex_db::SecurityEvent::IdentifierMismatch) {
+            let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }

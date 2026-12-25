@@ -50,6 +50,12 @@ fn fixture(dir: &TempDir, name: &str) -> PathBuf {
             let target = to.join(path.file_name().unwrap());
             if path.is_dir() {
                 copy(&path, &target);
+            } else if path.file_name().is_some_and(|name| name == "LOCK") {
+                // The lock file of the process that made the fixture, which
+                // ended long ago. It names that process's id, which a thread
+                // of a runner can have now, and the open in a build without
+                // file locks takes such a file for one in use. A stopped
+                // database opens the same without it.
             } else {
                 let _ = std::fs::copy(&path, &target).unwrap();
             }

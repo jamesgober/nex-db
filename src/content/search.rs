@@ -602,7 +602,7 @@ impl Porter {
         if i < 2 || !self.cons(i) || self.cons(i - 1) || !self.cons(i - 2) {
             return false;
         }
-        !matches!(self.at(i), b'w' | b'x' | b'y')
+        !matches!(self.at(i), b'w'..=b'y')
     }
 
     fn ends(&mut self, s: &[u8]) -> bool {

@@ -615,7 +615,7 @@ it.
 | `sign_up(identifier, password) -> Result<AccountId>` | 0.8 | P0 | `hash_password` and `create_account` in one call and its own commit; in a transaction, hash first and use `create_account` |
 | `sign_in(identifier, password, spec) -> Result<SignIn>` | 0.1 | P0 | check and issue in one call |
 | `verify_password(identifier, password) -> Result<PasswordCheck>` | 0.3 | P1 | check only; ten failures within fifteen minutes lock sign-in out for fifteen minutes (set per realm from `RealmPolicy`); see below |
-| `account(id) -> Result<Option<Account>>` | 0.4 | P0 | standing, created, roles; never the hash, never identifiers; since 0.9.55 `Corrupt` when the account's data key slot is damaged (before, `None`): a loop over accounts should skip and report such an account |
+| `account(id) -> Result<Option<Account>>` | 0.4 | P0 | standing, created, roles; never the hash, never identifiers; since 0.9.55 an error when the account's data key slot is damaged (`Unreadable` since 0.9.56, `Corrupt` in 0.9.55; before, `None`): a loop over accounts should skip and report such an account |
 | `standing(account) -> Result<Option<Standing>>` | 0.3 | P0 | the read a request makes when a session's `recheck_at` has passed |
 | `set_standing(account, Standing, by: Option<AccountId>) -> Result<()>` | 0.3 | P0 | a ban, suspension, or lock-out set here ends every session at once; `by` names who set it |
 | `set_password(account, &HashedPassword) -> Result<()>` | 0.4 | P1 | ends the account's other sessions |
@@ -653,8 +653,11 @@ they set is kept in the session checkpoint, as a lock-out of the account
 (after a restart it answers as below for a lock-out by wrong passwords).
 Since 0.9.56 wrong recovery codes count toward the same lock-out, and each
 raises `SecurityEvent::RecoveryCodeFailed`; a new password ends a lock-out
-by codes but keeps the day's count, so resets give no more than thirty
-guesses a day.
+by codes, the day's too, but keeps the day's count, so past thirty wrong
+codes in a day each reset gives one more guess: thirty a day, and one more
+for each reset. A form that takes a recovery code must therefore ask for
+the account's password first, so a reset by email alone (someone who holds
+the mailbox) buys no guesses at the codes.
 
 Since 0.9.55 a lock-out by wrong passwords answers `LockedOut` only for the
 identifier whose failures reached it; another identifier of the same account
@@ -874,8 +877,12 @@ The steps, each one safe to crash after:
 1. The new key is read from `keys`. A `Keys::file` that does not exist yet
    is created with a new random key; `Keys::secret` is never written.
    Since 0.9.55 every slot of every realm's data key file is read too: a
-   damaged one fails the re-key with `Corrupt` before anything changes
-   (before, writes stopped after the switch). See `docs/RECOVERY.md`,
+   damaged one fails the re-key with `Unreadable` (`Corrupt` before
+   0.9.56) before anything changes
+   (before, writes stopped after the switch). Since 0.9.56 a damaged slot
+   that belongs to no account (no stored account, and no account being
+   created, names it or lacks its own slot) is cleared instead, and the
+   re-key goes on. See `docs/RECOVERY.md`,
    "A damaged slot in the data key file": never copy an older data key
    file over the live one. Since 0.9.56 `repair_data_key_slot(account,
    backup)` puts back one damaged slot from a backup, and `erase_account`
@@ -907,8 +914,10 @@ one under the new keys.
 
 Refusals: `Error::Invalid` for the current key again, for
 `Keys::in_directory` when that is already the source, while the previous
-re-key is still finishing (retry after a checkpoint), and from inside a
-commit's closure; `Error::Sealed` while sealed; `Error::KeyUnavailable` when
+re-key is still finishing (retry after a checkpoint), from inside a
+commit's closure, and (0.9.56) on a restored database whose removals made
+after the restore point are not applied yet (an unseal applies them);
+`Error::Sealed` while sealed; `Error::KeyUnavailable` when
 the new key cannot be read. With split auth the auth process reads the new
 key, so `Keys::env` is refused as at open. Raises `SecurityEvent::Rekeyed`.
 
@@ -979,7 +988,7 @@ the pass holds a space's write lock for at most 256 values. A crash at any
 point leaves a database that opens and finishes the pass later. Once a
 space holds no plaintext value and the log no plaintext record of it, its
 store records it, and from then on plaintext where a sealed value or record
-belongs is damage (`Error::Corrupt`), so a value or record planted in
+belongs is damage (`Error::Unreadable`), so a value or record planted in
 plaintext is refused. `key_status().content_sealing()` is true until then.
 
 What stays readable:
@@ -1327,6 +1336,7 @@ process is the running program itself, so the two always match.
 | 2 | 0.9.51 | the hello ends with the auth process's part of the memory budget; audit export and its public key (two new messages) |
 | 3 | 0.9.54 | a session issued with its id (one new message) |
 | 4 | 0.9.55 | a password check's reply carries its mark and the identifier's own failure count; a session or challenge issued only while a mark stands (two new messages); an API key check can answer `Blocked` |
+| 5 | 0.9.56 | a later backup's key check before it writes anything (one new message), and each of its key copies says which pass it is and the damaged slots come back with the reply; the reply to a restore's removals names the accounts whose change could not be read, each with the last commit holding one and whether it is there at the restore point (`RestoreRefused`); a short message fetches the auth process's storage events (`UnreadableRecord`, `CompactionFailed`) for the application's observer, at most once a second, after a checkpoint or at `health`; a record found damaged on a running database is reported as `Unreadable` (the same tag as `Corrupt` before, which a protocol 4 side reads as `Corrupt`) |
 
 When the number changes, an auth program deployed apart from the
 application (`AuthMode::separate_process_program`) is upgraded with it, as
@@ -2100,17 +2110,91 @@ checkpoint meanwhile does not make it fail.
 
 A backup of a sealed database restores to a database that opens sealed;
 unseal it as the original (0.9.53; earlier backups taken sealed, after a
-checkpoint, restore to a database that does not open). A first backup
-fails when the database is sealed or unsealed while it runs: take it again.
-A later backup into a directory whose first backup was taken sealed fails
-once auth changes were committed since: back up into a new directory.
+checkpoint, restore to a database that does not open). A backup fails
+when the database is sealed or unsealed while it runs: take it again.
+Since 0.9.56 a seal or unseal never waits for a backup (before, it waited
+for a later backup to end). A later backup into a directory whose first
+backup was taken sealed fails once auth changes were committed since: back
+up into a new directory.
+
+Since 0.9.56 a later backup copies the data key files before each part of
+the log they cover: it takes three steps while writes go on, each reading
+the last commit, copying the key files where they changed, and adding the
+log up to that commit, then one more with writes held. A key file the
+directory's manifest does not name yet (a realm made since its last
+backup) is named before the log that needs it is appended. So whatever
+stops it (a crash, a full disk, a seal), its directory restores to its last
+finished step with the key of every account in it. Keep backup directories
+on a file system with a journal (not exFAT or FAT): after a power cut
+there, an older key file can come back beside the longer log. The first
+step also
+checks every account's data key slot (`DataKeySlotDamaged` below); with
+writes held only the slots changed since are looked at. Measured on
+Windows with 10,000 accounts, release build: the hold of a later backup
+went from a median of 3.4 to 5.3 ms down to 0.43 to 0.75 ms, and the check
+adds 17 ms to the first step (227 ms with 100,000 accounts), while writes
+go on.
 
 Since 0.9.56 a later backup compares each data key file with the
-directory's copy and fails with `Corrupt` ("a slot of the data key file")
-when a slot that changed since does not open: the directory keeps its
-whole copy, the one `repair_data_key_slot` takes the slot from. Back up
-into a new directory until the slot is put back (see `docs/RECOVERY.md`).
-A first backup, and one taken while sealed, copies the file as it is.
+directory's copy. Where a slot that changed since does not open and the
+directory's copy of it names the same account, the backup keeps the
+directory's copy of that slot, the one `repair_data_key_slot` takes the
+slot from, and raises `StorageEvent::DataKeySlotDamaged` (`kept: true`);
+the rest of the file is copied as usual. Where the live slot is now another
+account's whole slot (an account made since the file lost its end took its
+number), the old slot is kept at the end of the copy instead. A first backup copies the file as
+it is (`kept: false`). While the database is sealed a later backup cannot
+check the slots: where a slot in use changed since, it fails with `Invalid`
+("unseal first, or back up into a new directory and keep this one"). It
+checks this before it writes anything, so the refused directory stays byte
+for byte as it was. A backup that began unsealed stops with `Invalid` at
+its next step once the database is sealed, before it copies a key file
+again: it may have added finished steps already, and the directory
+restores whole, to its last finished step. If you take a first backup into
+a new directory instead, keep the refused one until the damage is
+repaired: it may hold the only good copy of the slot. See
+`docs/RECOVERY.md`.
+
+`compact` and `encrypt_content` cut the log, so the next later backup into
+an existing directory fails with `Invalid` ("backup directory", "the log no
+longer holds the commits after this backup") before writes wait, as does
+any later backup once a checkpoint cut the log past it; after `rekey` a
+later backup fails with `Invalid` ("backup directory", "... from before a
+re-key"). An erasure does not cut the log: its records stay in the log
+until a checkpoint cuts past them (`checkpoint_every` of log at most) or
+`compact` runs, unreadable once the erasure has destroyed the account's
+data key.
+A backup job that runs unattended starts a new base in a new directory and
+keeps the old one; it never renames or removes a directory, so a wrong path
+can only lead to a new, empty one, not to someone else's being moved:
+
+```rust,ignore
+use nex_db::Error;
+
+// The job's own record of the directory it backs up into.
+let current = read_current_dir()?; // e.g. /backups/nightly-2026-12-01
+match db.backup(&current) {
+    Ok(info) => log_backup(&info),
+    Err(Error::Invalid { field: "backup directory", reason }) => {
+        // The log moved past it, a re-key came between, or it is not this
+        // database's backup: a new base in a new directory, the old kept.
+        log_refused(&current, reason);
+        let next = current.with_file_name(format!("nightly-{}", today()));
+        log_backup(&db.backup(&next)?);
+        write_current_dir(&next)?;
+    }
+    Err(other) => return Err(other.into()),
+}
+```
+
+Remove an old directory by hand once its restore points are no longer
+needed, and never while a `DataKeySlotDamaged` event is not yet dealt with:
+a new base copies a damaged slot as it is, and the old directory may hold
+the only good copy (`docs/RECOVERY.md`).
+
+The sealed refusal above has another field (`backup`): unseal and take the
+backup again rather than starting a new base, which would copy the
+damaged slot.
 
 `restore` builds a new database in an empty directory, opened with the same
 key source. `At(time)` restores the commits up to the last one before the
@@ -2184,7 +2268,7 @@ assert!(replica.content().get(id)?.is_some());
   authenticated (XChaCha20-Poly1305) under a key both databases derive from
   their root key, so a shipment may travel over any transport. A replica
   refuses a frame that was changed, reordered, or taken from another
-  shipment (`Error::Corrupt`), and a shipment from another database, from
+  shipment (`Error::Unreadable`), and a shipment from another database, from
   another position, or for a different history (`Error::Invalid`).
 - **Same commits, same path.** The replica commits each shipped record
   through the path a local commit takes after it is encoded: durable in its
@@ -2246,10 +2330,12 @@ Who can read it is decided by the operating system.
   in, and nex-db sets none of its own yet (it forbids unsafe code and has no
   Windows bindings; the call is to come through a building block). Keep the
   database directory under a folder only the service account can read, not
-  under a shared root such as `C:\data`, or narrow it once with `icacls`:
+  under a shared root such as `C:\data`, or narrow it once with `icacls`,
+  naming the account the service runs as (not `%USERNAME%`, which is the
+  account running the command):
 
   ```text
-  icacls D:\db /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+  icacls D:\db /inheritance:r /grant:r "<the account the service runs as>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
   ```
 
   Better still, keep the root key out of the directory: `Keys::vault`
@@ -2269,9 +2355,9 @@ ever contains a token, password, hash, or key.
 | `Conflict` | NEX-1002 | 0.1 | retries ran out under contention | retry later |
 | `Busy { what }` | NEX-1003 | 0.1 | a bounded resource is full: hashing slots, the session table; from 0.3 the commit queue; from 0.9.14 a realm's listing budget | back off |
 | `Invalid { field, reason }` | NEX-1004 | 0.1 | a value breaks its rule | fix the input |
-| `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read, or is not the database's; from 0.9.15 also a replica received a commit under keys of a re-key it has not had | restore the key or its source; re-key the replica |
+| `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read, or is not the database's; from 0.9.15 also a replica received a commit under keys of a re-key it has not had | give the database the key it was made with, or put the key file back from where it is kept (a backup brings a key back only when it holds one); re-key the replica |
 | `Locked` | NEX-1006 | 0.1 | another owner holds the directory: a process with the database open, or (since 0.9.36) a backup into the backup directory | stop it, wait for the backup, or use another directory |
-| `Corrupt { what, at }` | NEX-1007 | 0.1 | stored data failed a check | restore from a backup |
+| `Corrupt { what, at }` | NEX-1007 | 0.1 | stored data failed a check while the database, a replica, or a backup being restored or previewed was opened (from 0.9.56; before, also on an open database); the database was not opened and nothing in it was changed, but a `restore` that fails part way leaves its target directory half filled: remove it before you try again. A backup's copy of a store that ends in a damaged or cut-short record is refused, naming the store, before anything is written into the target, and is left as it was (from 0.9.56) | the database stays closed: copy the whole directory first, then follow `docs/RECOVERY.md` on the copy |
 | `Storage { what, source }` | NEX-1008 | 0.1 | the operating system refused, or a write could not be made durable | check the disk; restart |
 | `SnapshotTooOld` | NEX-1009 | 0.3 | a `db.read` outlived its age limit, or was ended early to keep snapshot memory under its cap | read again |
 | `Restricted { what }` | NEX-1010 | 0.4 | a reference rule refuses a delete | remove the references first |
@@ -2282,6 +2368,8 @@ ever contains a token, password, hash, or key.
 | `NewerFormat { what, format }` | NEX-1015 | 0.9.29 | the catalog was written by a newer nex-db, in a format this version does not know; the data is not damaged | open the database with that version or a later one |
 | `SyncFailed` | NEX-1017 | 0.9.40 | a write or sync to disk failed while the database was open; writes stopped, and `core/SYNC_FAILED` keeps every later open out, since a failed sync can pass the next time without the data | copy the whole directory first, then follow `docs/RECOVERY.md`; removing `core/SYNC_FAILED` opens it again |
 | `StoreDamaged { store, reason }` | NEX-1018 | 0.9.41 | a store failed a check when it was opened: a run or its manifest is missing or damaged (from 0.9.42 every such check; in 0.9.41 only when another run file may hold the same data). A power cut can leave this after lsm-db 1.12 to 1.13.0 wiped runs an older manifest named; nothing was removed | copy the whole directory first, then follow `docs/RECOVERY.md` on the copy: move out the damaged runs and rebuild that store's manifest, or restore a backup |
+| `Unreadable { what, at }` | NEX-1019 | 0.9.56 | stored data failed a check on an open database: a record, a data key slot, or a backup directory it read (before 0.9.56, `Corrupt`) | the database keeps running: answer that call as failed, and other calls go on (`health()` says whether writes do); do not restore a backup or copy files over the database because of this; `docs/RECOVERY.md` has the steps for each case |
+| `RestoreRefused { account, position }` | NEX-1020 | 0.9.56 | a restored database, at its first open (or the unseal of one opened sealed), cannot apply a change made to `account` after the restore point: its data key slot in the backup's copy is damaged or missing, and the change may have been a ban, a new password, or a role taken away. `position` is the last commit holding such a change, of any account. Nothing was applied and the backup is not changed; opening again gives the same answer; a database opened sealed is sealed again. An account erased after the point causes it only when the backup's log does not hold the erasure but its key file copy already has the slot cleared: a later backup into the directory stopped after copying the key file and before adding the log. A later backup into it that finishes ends that | restore again into a new directory, to `RestorePoint::Position(position)` or later (`RestorePoint::Latest` is never refused), or from another backup with that slot whole (`docs/RECOVERY.md`) |
 | `LogDamaged { at }` | NEX-1016 | 0.9.40 | the commit log stops at a damaged record with whole records after it: a power cut during a group of commits (nothing acknowledged lost) or damage to the files (saved commits after it) | follow `docs/RECOVERY.md`: preview the cut on a copy, compare positions, then cut or restore a backup |
 
 `error.code()` returns the code. `Display` gives the message; `source()` gives

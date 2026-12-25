@@ -181,10 +181,30 @@ before 0.9.41 opens it again.
 ## A damaged slot in the data key file
 
 The database opens, and every other account works. One account answers
-`Corrupt` ("an account record whose data key is missing") to `account(id)`
-and to a sign-in, and `rekey` answers `Corrupt` ("a slot of the data key
-file", at the slot's number) and changes nothing. The cause is damage to
-`auth/account-keys` (or the realm's own data key file): check the disk.
+`Unreadable` ("an account record whose data key is missing"; `Corrupt`
+before 0.9.56) to `account(id)` and to a sign-in, or ("a second factor
+record whose data key is missing", or "recovery codes ...") to a sign-in,
+a code check, or a recovery code, and `rekey` answers `Unreadable` ("a
+slot of the data key file") and changes nothing. The cause is damage to
+`auth/account-keys` (or the realm's own data key file): a slot whose bytes
+changed, a slot that reads as zeros, or a file that lost its end. Check
+the disk.
+
+Since 0.9.56 the rule is that every stored account whose records need a
+data key (its record, its second factor, or its recovery codes) has one
+slot, under its id, that opens for it, as the file on disk holds it. The
+re-key, the backup, and the repair all check that rule against the file,
+also for damage that came while the database runs; a damaged slot that no
+such account lacks is cleared by the re-key, which then goes on. Before
+0.9.56, a second factor whose key was missing read as no second factor.
+
+Two slots that name one account (a slot copied over another) no longer
+keep the database closed. Where every one of them that opens holds the
+same key, the lowest is the account's slot and the account works. Where
+two open with different keys, which one its records are under cannot be
+told: the account answers `Unreadable` and the re-key refuses, until the
+account is erased by its id. An erasure clears every slot that names the
+account.
 
 ### What to do
 
@@ -199,15 +219,33 @@ file", at the slot's number) and changes nothing. The cause is damage to
   does the same to the accounts made or erased after it, and loses the
   commits made since.
 - Keep the backups from before the damage: they hold the slot as it was.
-  Since 0.9.56 a later backup into one of those directories refuses with
-  `Corrupt` ("a slot of the data key file") rather than replace its whole
-  copy with the damaged one. Take new backups into a new directory until
-  the slot is back; a first backup copies the file as it is.
+  Keep the last of them out of any clean-up that deletes old backups until
+  the slot is put back. Since 0.9.56 a later backup into one of those
+  directories keeps that directory's whole copy of the slot (the copy opens
+  for an account that lacks its slot on disk), also of a slot that reads as
+  zeros or that the live file lost with its end, and raises
+  `StorageEvent::DataKeySlotDamaged` with `kept: true`, so taking backups
+  as usual never loses it. Where an account made since took the number of
+  a slot the file lost with its end, the backup keeps the lost slot at the
+  end of its copy, and the event names that number. Each damaged slot is told once per backup, also
+  by a backup that then fails. While the database is sealed it cannot
+  check the slot, and such a backup refuses with `Invalid` ("unseal first,
+  or back up into a new directory and keep this one") before it writes
+  anything: the directory stays as it was. A backup that began unsealed
+  and finds the database sealed stops with `Invalid` before it copies the
+  file again, so its directory keeps the good copy too. Unseal and take the backup
+  again; if you back up into a new directory instead, keep the refused
+  one until the slot is put back, since it may hold the only good copy.
+- A first backup into a new directory copies the file as it is, damaged
+  slot and all (`kept: false` in the event): it cannot be used to put the
+  slot back.
 
 ### Putting the slot back
 
 Until the slot is put back, the damaged account cannot sign in or be
-changed, and the re-key waits. Since 0.9.56,
+changed, and the re-key waits. The database may keep running meanwhile:
+the repair reads the slot on disk, also for an account whose key is still
+in memory from a sign-in before the damage. Since 0.9.56,
 `db.auth().repair_data_key_slot(account, backup)` puts back that one slot
 from a backup taken before the damage (and after the last re-key):
 
@@ -218,31 +256,126 @@ let slot = db.auth().repair_data_key_slot(account, "/backups/nightly")?;
 For another realm, call it on `db.auth_realm(name)?`. With split auth,
 open the database without it for the repair.
 
-Before it writes anything it checks that the backup's copy of the file is
-under the same key generation, that its slot names the account and opens
-under the current file key, that the live slot of that number is damaged,
-and that no other live slot names the account. Any failed check answers
-`Invalid` ("data key slot", naming the check) and changes nothing. Only the
-one slot is written; it is synced and read back. Nothing else comes from the
-backup, so accounts made or erased since are untouched.
+Before it writes anything it checks that the account is stored, needs a
+data key, and has no whole slot on disk; that the backup's copy of the file is under the same key
+generation, and its slot names the account and opens under the current file
+key; that the live slot it would write is damaged, does not open for any
+account, and does not name another stored account (on a replica the slot
+numbers can differ from the primary's, and the account's own slot is the one
+written); that a slot found only by the backup's slot number does not open
+for another account that lacks its slot; and that no other live slot names
+the account. A slot of zeros, or one past the end of a file that lost its
+end, is written as well: the file grows to hold it. Where an account made
+since took the slot's number (the file lost its end and the database ran
+on), the slot is written at the end of the file instead: a slot's number
+does not matter, as the file is read by account id. A failed check
+answers `Invalid` ("data key slot", naming the check) and changes nothing.
+Only the one slot is written; it is synced and read back. A write that
+fails answers `Storage` and leaves only that slot, already damaged,
+changed: run the repair again. Nothing else comes from the backup, so
+accounts made or erased since are untouched.
 
 If no backup holds the slot whole, the account's records cannot be read
 again, and it can still be erased by its id (`erase_account`): its
 identifiers are free again, its rows are gone, and its slot is cleared,
 also one whose account id was damaged (its sealed key still opens with the
-account). The re-key goes on after that.
+account). The re-key goes on after that. An erasure ends any repair: the
+slot is gone for good. Look through every backup for a whole copy first.
+
+A re-key also clears a damaged slot that belongs to no account (no stored
+account lacks its slot, and no account being created names it), and goes
+on.
+
+### After a restore
+
+A restore to a point applies again, at the first open, the removals made
+after it (sessions ended, codes used, identifiers taken off, erasures).
+For an account whose slot is damaged or missing in the backup's copy of
+the data key file, its records cannot be read while that runs:
+
+- if its recovery codes were used or replaced after the point, they are
+  all taken away, since which ones were used cannot be told; the account
+  makes new ones once its slot is repaired;
+- if it was erased after the point, in the commits the backup holds, it is
+  erased again by its id, whatever its slot, and the open goes on;
+- if it changed after the point (a new password, a standing, its roles or
+  identifiers) and was not erased later, the open is refused (below).
+
+#### The open is refused (NEX-1020)
+
+`RestoreRefused { account, position }` (NEX-1020, since 0.9.56) names
+the first account whose change cannot be applied, and the last commit
+that holds such a change, of that account or another. The change may
+have been a ban, a new password, or a role taken away, so the database
+stays closed rather than give the account back as it was at the restore
+point. 0.9.55 kept such a database closed too, as `Corrupt` without
+naming the account, and dropped the change without a word when the slot
+was missing.
+
+The refused replay writes nothing, and the backup is not changed (each
+open recovers the restored log into the stores as any open does, and a
+restore writes its logs' `synced` marks): opening again gives the same
+answer. A restored database opened sealed gives it at `unseal` and is
+sealed again. The choices, each a new restore into an empty directory:
+
+1. From another backup whose copy of that account's slot is whole. A
+   backup taken before the damage has it; `Auth::repair_data_key_slot`
+   needs an open database, so it cannot help here.
+2. From the same backup, to `RestorePoint::Position(position)` or a
+   later point (`Latest` is one). The account's record is then restored as
+   it stood after its change, with nothing left to apply to it; it has no
+   access until its slot is repaired (above), from a backup taken before
+   the damage. What happened between your first point and `position` is
+   kept, not taken back.
+
+Removals made after the point you choose (sessions ended, accounts
+erased) are applied again as usual. Remove the refused directory once one
+of these opens.
+
+#### The account named was erased
+
+A later backup copies the key file before it adds the log. When an
+account was erased in between and that backup stopped there (a crash, a
+full disk), the directory holds the account's slot cleared but not its
+erasure. A restore to a point before the account's last change is then
+refused, naming an account the database backed up no longer has. Nothing
+is lost: restore to `position` or later (choice 2; `Latest` is never
+refused). A later backup into the directory that finishes adds the
+erasure to the log and ends this. Choice 1 would need a backup taken
+before the erasure; prefer choice 2.
+
+## A record fails a check on an open database (NEX-1019)
+
+`Unreadable` (NEX-1019; `Corrupt` before 0.9.56) means one record, a data
+key slot, or a backup directory the open database read failed a check. The
+database keeps running: only the calls that need that data fail, and the
+application answers those as failed while everything else goes on, and `health()` says whether writes go on (a read
+replica that receives a record that fails its check stops applying). Do not
+restore a backup or copy files over the database because of this: a restore
+takes every account and page back to the backup's time.
+
+- A data key slot: see "A damaged slot in the data key file" above.
+- A later backup into a backup directory that fails its checks: back up into
+  a new directory.
+- Another record: note `what` and `at`, keep the database running, and keep
+  your backups. If the same record fails every time, the file that holds it
+  is damaged. Restoring from a backup taken before the damage is then a
+  choice to make at a time you pick, on a copy first, knowing what it takes
+  back.
 
 ## Other errors that keep the database closed
 
 | Error | What to do |
 |---|---|
-| `Corrupt` (NEX-1007) | a file failed a check: restore from a backup |
+| `Corrupt` (NEX-1007) | a file failed a check while the database or a backup was opened: the database was not opened, and nothing in it was changed (a `restore` that fails part way leaves its target directory half filled: remove it before you try again); copy the whole directory first, then restore from a backup taken before the damage. When it names "the backup's dump of" a store, the backup's copy of that store ends in a damaged or cut-short record (since 0.9.56; 0.9.55 restored without the row): nothing was written into the target, and the backup was left as it was. Restore from another backup, or repair the disk under this one and copy it again |
 | `LogDamaged` (NEX-1016) | see above |
 | `SyncFailed` (NEX-1017) | see above |
 | `StoreDamaged` (NEX-1018) | see above |
 | `NewerFormat` (NEX-1015) | the database was written by a newer nex-db: open it with that version or a later one; the data is not damaged |
 | `Storage` (NEX-1008) | the operating system refused, or a write could not be made durable: check the disk, then open again |
 | `KeyUnavailable` (NEX-1005) | the root keys were not given or do not match: open with the right keys |
+| `Locked` (NEX-1006) | another process has the database open; or, from `restore`, a backup into the backup directory ran for more than 30 seconds. A restore takes the backup directory's lock before it reads anything there (since 0.9.56): it waits for a backup that runs, and a backup into a directory a restore is reading fails with `Locked`, changes nothing, and works the next time. Wait, then try again. A lock left by a process that was killed is let go by the system. A backup on read-only storage is restored from a copy |
+| `RestoreRefused` (NEX-1020) | a restored database cannot apply a change made after its restore point, as the account's data key slot in the backup is damaged, missing, or cleared by an erasure the backup's log does not hold yet: see "After a restore" above. Restoring to the latest point always gets past it |
 
 ### After going back to an older version
 

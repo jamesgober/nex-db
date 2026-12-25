@@ -458,7 +458,7 @@ fn test_toy_section_for_collection_of_other_engine_halts() {
     let wrong = ToyStaged::new(&db.toys.a, b).put(1, 1);
     assert!(matches!(
         db.commit(&[&wrong]),
-        Err(Attempt::Failed(Error::Corrupt { .. }))
+        Err(Attempt::Failed(Error::Unreadable { .. }))
     ));
     assert!(db.core.halted());
     let a = db.collection("a");
@@ -468,7 +468,7 @@ fn test_toy_section_for_collection_of_other_engine_halts() {
     ));
     drop(db);
     // The log holds the bad record, so the database stays closed.
-    assert!(matches!(Db::open(&dir), Err(Error::Corrupt { .. })));
+    assert!(matches!(Db::open(&dir), Err(Error::Unreadable { .. })));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -479,9 +479,9 @@ fn test_a_failed_checkpoint_stops_writes_and_marks_the_database() {
     let a = db.collection("a");
     db.commit(&[&ToyStaged::new(&db.toys.a, a).put(1, 1)])
         .unwrap();
-    // The toy store's next write fails: a directory where its temporary
-    // file goes.
-    let blocker = db.toys.a.file.with_extension("tmp");
+    // The toy store's next write fails: a directory where its whole new
+    // file is renamed to before it replaces the old one.
+    let blocker = fs::next_of(&db.toys.a.file);
     std::fs::create_dir(&blocker).unwrap();
     assert!(matches!(
         db.core.checkpoint(&db.toys, true),
@@ -534,7 +534,7 @@ fn test_toy_engine_ahead_of_log_refuses_open() {
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[..8].copy_from_slice(&99u64.to_le_bytes());
     std::fs::write(&file, bytes).unwrap();
-    assert!(matches!(Db::open(&dir), Err(Error::Corrupt { .. })));
+    assert!(matches!(Db::open(&dir), Err(Error::Unreadable { .. })));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -561,7 +561,7 @@ fn test_toy_unhosted_engine_in_log_keeps_database_closed() {
     let only = OnlyA(ToyEngine::open(&dir.join("toy"), TOY_A).unwrap());
     assert!(matches!(
         core.recover(&only, new_database, &[]),
-        Err(Error::Corrupt { .. })
+        Err(Error::Unreadable { .. })
     ));
     drop(only);
     drop(core);

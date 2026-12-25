@@ -74,6 +74,8 @@ struct Host {
     budget: crate::budget::Budget,
     auth: AuthEngine,
     realms: [OnceLock<AuthEngine>; MAX_REALMS],
+    /// The password-hashing slots every realm here shares.
+    hashing: Arc<crate::auth::Hashing>,
     hosting: Mutex<()>,
     _lock: DirLock,
 }
@@ -126,6 +128,8 @@ impl Host {
             max_sessions,
             budget.store_config(budget.shares(1, 0)),
         )?;
+        let hashing = Arc::new(crate::auth::Hashing::for_auth_process());
+        let auth = auth.with_hashing(&hashing);
         Ok(Host {
             dir,
             root: RwLock::new(root),
@@ -137,6 +141,7 @@ impl Host {
             budget,
             auth,
             realms: [const { OnceLock::new() }; MAX_REALMS],
+            hashing,
             hosting: Mutex::new(()),
             _lock: lock,
         })
@@ -192,7 +197,8 @@ impl Host {
             collection,
             self.max_sessions,
             self.budget.store_config(shares),
-        )?;
+        )?
+        .with_hashing(&self.hashing);
         engine.adopt(definition)?;
         slot.set(engine)
             .map_err(|_| Error::invalid("collections", "hosted twice"))?;
@@ -330,10 +336,15 @@ impl Host {
         let done = self
             .each(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))
             .and_then(|()| crate::auth::clear_sealed(&auth_dir));
-        // A failed unseal keeps no key it fetched; a failed undo keeps the
-        // one it held.
+        // A failed unseal keeps no key it fetched, and seals again the
+        // realms it unsealed; a failed undo keeps the one it held.
         if done.is_ok() || was_held {
             *self.root.write().unwrap_or_else(PoisonError::into_inner) = Some(root);
+        } else {
+            let _ = self.each(&mut |engine| {
+                engine.seal_finish();
+                Ok(())
+            });
         }
         done?;
         self.sealed.store(false, Ordering::Release);
@@ -546,13 +557,20 @@ impl<'h> State<'h> {
                 let base = PathBuf::from(get_str(r)?);
                 let keys_only = get_bool(r)?;
                 let mut sink = crate::backup::Sink::new(&root, base, keys_only);
+                sink.pass = crate::engine::KeysPass::from_byte(r.u8()?)?;
+                sink.began_sealed = match r.u8()? {
+                    0 => None,
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => return Err(Error::corrupt("a backup message", 0)),
+                };
                 engine.backup(&mut sink)?;
                 if collection == DEFAULT_REALM.id {
                     // The root key file, when it lives in the directory:
                     // copied here, so the application never reads it.
                     sink.file(&root.join("auth").join(keys::KEY_FILE))?;
                 }
-                let items = sink.into_items();
+                let (items, damaged) = sink.into_items();
                 w.u32(
                     u32::try_from(items.len())
                         .map_err(|_| Error::invalid("backup", "too many files"))?,
@@ -561,6 +579,33 @@ impl<'h> State<'h> {
                     w.u8(*kind);
                     wire::put_str(w, path)?;
                 }
+                // Protocol 5: the damaged slots it found, for the
+                // application's observer.
+                w.u32(
+                    u32::try_from(damaged.len())
+                        .map_err(|_| Error::invalid("backup", "too many slots"))?,
+                );
+                for (path, slot, kept) in &damaged {
+                    wire::put_str(w, crate::auth::split::remote::utf8(path)?)?;
+                    w.u32(*slot);
+                    wire::put_bool(w, *kept);
+                }
+            }
+            op::REPORTS => {
+                let mut events = Vec::new();
+                engine.compaction_failures(&mut |event| events.push(event));
+                w.u32(
+                    u32::try_from(events.len())
+                        .map_err(|_| Error::invalid("reports", "too many"))?,
+                );
+                for event in &events {
+                    wire::put_event(w, event)?;
+                }
+            }
+            op::BACKUP_CHECK => {
+                let root = PathBuf::from(get_str(r)?);
+                let base = PathBuf::from(get_str(r)?);
+                engine.backup_check(&crate::backup::Sink::new(&root, base, true))?;
             }
             op::VALIDATE => {
                 let (validation, decoy) = engine.validate_checked(get_str(r)?)?;
@@ -721,7 +766,10 @@ impl<'h> State<'h> {
     /// flags, error or not: bit 0 nothing staged, bit 1 priority class.
     fn tx(&self, op: u16, r: &mut Reader<'_>, body: &mut Vec<u8>) -> u8 {
         let mut flags = 1u8;
-        let mut result = Vec::with_capacity(64);
+        // Holds new tokens, API keys, recovery codes and TOTP secrets: wiped
+        // when dropped, and large enough that none of those makes it grow
+        // (growing leaves the old copy behind).
+        let mut result = Zeroizing::new(Vec::with_capacity(1024));
         let outcome = (|| -> Result<()> {
             let id = r.u64()?;
             let collection = r.u32()?;
@@ -849,7 +897,15 @@ impl<'h> State<'h> {
                     collection: r.u32()?,
                     body: r.bytes32()?,
                 };
-                tx.reapply(seq, &section)?;
+                // The accounts whose change could not be read so far: the
+                // parent refuses the open while any is left at the end.
+                let left = tx.reapply(seq, &section)?;
+                w.u16(u16::try_from(left.len()).map_err(|_| Error::invalid("reply", "too long"))?);
+                for (account, last, live) in left {
+                    wire::put_account(w, account);
+                    w.u64(last);
+                    w.u8(u8::from(live));
+                }
             }
             op::SET_PASSWORD => {
                 let account = wire::get_account(r)?;
@@ -1085,7 +1141,9 @@ pub(crate) fn serve() -> Result<()> {
     };
     state.reply(id, OK, &hello_reply());
     let queue = Queue::default();
-    let workers = std::thread::available_parallelism().map_or(1, usize::from) + 4;
+    // One per processor for password hashes, and spare ones that a hash
+    // never takes all of (see `Hashing::for_auth_process`).
+    let workers = crate::auth::processors() + crate::auth::SPARE_WORKERS;
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let _ = scope.spawn(|| {

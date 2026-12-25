@@ -296,7 +296,7 @@ impl Replica {
     ///   replica: it is from another database (or under another key),
     ///   continues from another position, or does not start where this
     ///   replica's history does.
-    /// - [`Error::Corrupt`] when a frame fails its seal or does not decode.
+    /// - [`Error::Unreadable`] when a frame fails its seal or does not decode.
     /// - [`Error::KeyUnavailable`] at the first commit under keys this
     ///   replica does not hold: the primary was re-keyed. The commits
     ///   before it are held; `rekey` the replica and receive

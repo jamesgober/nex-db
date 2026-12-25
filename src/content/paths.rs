@@ -172,7 +172,7 @@ pub(crate) fn drop_unreadable(store: &Store, collection: u32) -> Result<bool> {
             match store.get(&key) {
                 Ok(_) => {}
                 Err(Error::KeyUnavailable) if !held => return Ok(false),
-                Err(Error::Corrupt { .. } | Error::KeyUnavailable) => {
+                Err(Error::Corrupt { .. } | Error::Unreadable { .. } | Error::KeyUnavailable) => {
                     batch.delete(key);
                     dropped += 1;
                 }

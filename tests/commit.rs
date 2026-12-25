@@ -1618,6 +1618,48 @@ fn test_api_keys_check_scope_expire_revoke_and_survive_reopen() {
     let _ = id;
 }
 
+/// Wrong recovery codes count as wrong second-factor codes: the realm's
+/// tenth locks the account's codes out, and then a good code is refused
+/// unchecked; each refusal is reported.
+#[test]
+fn test_wrong_recovery_codes_lock_the_codes_out() {
+    let dir = TempDir::new("recovery-guesses");
+    let events = Events::default();
+    let db = Database::builder(&dir.0)
+        .observer(events.clone())
+        .open()
+        .unwrap();
+    let password = db.auth().hash_password(PASSWORD).unwrap();
+    let ann = db
+        .auth()
+        .create_account("ann@example.com", &password)
+        .unwrap();
+    let codes = db.auth().new_recovery_codes(ann).unwrap();
+    let good: Vec<String> = codes.codes().map(str::to_owned).collect();
+    for guess in 0..9 {
+        let wrong = if guess % 2 == 0 {
+            "not a code"
+        } else {
+            "zzzzz-zzzzz"
+        };
+        assert!(!db.auth().use_recovery_code(ann, wrong).unwrap());
+    }
+    // Nine wrong: a good code still works, and starts the count again.
+    assert!(db.auth().use_recovery_code(ann, &good[0]).unwrap());
+    for _ in 0..10 {
+        assert!(!db.auth().use_recovery_code(ann, "zzzzz-zzzzz").unwrap());
+    }
+    assert!(!db.auth().use_recovery_code(ann, &good[1]).unwrap());
+    let refused = events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| **e == SecurityEvent::RecoveryCodeFailed { account: ann })
+        .count();
+    assert_eq!(refused, 20);
+}
+
 #[test]
 fn test_recovery_codes_work_once_and_replace_each_other() {
     let dir = TempDir::new("recovery");
@@ -1976,6 +2018,97 @@ fn test_passkeys_register_sign_in_and_refuse_replays() {
         SignIn::Failed
     ));
     assert!(db.auth().passkeys(ann).unwrap().is_empty());
+}
+
+/// Base64url without padding, as browsers send a challenge back.
+#[cfg(feature = "passkey")]
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// Sign-in challenges take no place in the session table: many more than
+/// it once held for them leave the first one working. Each works once,
+/// also after a restart, only within the realm that made it, and only as
+/// made. The authenticator here has no counter, so the counter check does
+/// not stop a replay: the challenge's own record does.
+#[cfg(feature = "passkey")]
+#[test]
+fn test_passkey_sign_in_challenges_take_no_place_and_work_once() {
+    use nex_db::{PasskeyAssertion, PasskeyRegistration, RelyingParty};
+    let dir = TempDir::new("passkey-challenges");
+    let other = TempDir::new("passkey-challenges-other");
+    let origin = "https://example.com";
+    let rp = RelyingParty::new("example.com", origin);
+    let device = Authenticator::new("example.com");
+    let db = Database::open(&dir.0).unwrap();
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let challenge = db.auth().passkey_registration(ann).unwrap();
+    let (data, client) = device.register(&challenge, origin);
+    let _ = db
+        .auth()
+        .add_passkey(ann, &rp, &PasskeyRegistration::new(&client, &data))
+        .unwrap();
+    let answer = |challenge: &[u8; 32]| {
+        let mut data = device.rp_hash.to_vec();
+        data.push(0x05);
+        data.extend_from_slice(&0u32.to_be_bytes());
+        let client = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
+            base64url(challenge)
+        )
+        .into_bytes();
+        let mut signed = data.clone();
+        signed.extend_from_slice(&crypt_io::hash::sha256(&client));
+        (data, client, device.key.sign(&signed).to_vec())
+    };
+    let signs_in = |db: &Database, (data, client, sig): &(Vec<u8>, Vec<u8>, Vec<u8>)| {
+        let assertion = PasskeyAssertion::new(&device.id, client, data, sig);
+        match db
+            .auth()
+            .verify_passkey(&rp, &assertion, SessionSpec::web())
+            .unwrap()
+        {
+            SignIn::Success { account, .. } => account == ann,
+            SignIn::Failed => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Many challenges asked for between one and its answer.
+    let first = *db.auth().passkey_sign_in().unwrap().as_bytes();
+    for _ in 0..20_000 {
+        let _ = db.auth().passkey_sign_in().unwrap();
+    }
+    let used = answer(&first);
+    assert!(signs_in(&db, &used));
+    assert!(!signs_in(&db, &used));
+    drop(db);
+    let db = Database::open(&dir.0).unwrap();
+    assert!(!signs_in(&db, &used));
+    // Its time moved, or made by another database: refused.
+    let mut moved = *db.auth().passkey_sign_in().unwrap().as_bytes();
+    moved[12] ^= 1;
+    assert!(!signs_in(&db, &answer(&moved)));
+    let elsewhere = *Database::open(&other.0)
+        .unwrap()
+        .auth()
+        .passkey_sign_in()
+        .unwrap()
+        .as_bytes();
+    assert!(!signs_in(&db, &answer(&elsewhere)));
+    // A new one still signs in.
+    let fresh = *db.auth().passkey_sign_in().unwrap().as_bytes();
+    assert!(signs_in(&db, &answer(&fresh)));
 }
 
 /// `Session::id` is the id `sessions` lists for that session, so an

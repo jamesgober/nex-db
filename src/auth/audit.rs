@@ -267,7 +267,7 @@ impl AuditChain {
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] when the file is shorter than the checkpoint says
+    /// [`Error::Unreadable`] when the file is shorter than the checkpoint says
     /// or its header is wrong; [`Error::Storage`] when it cannot be opened.
     pub(crate) fn open(
         auth_dir: &Path,
@@ -337,7 +337,7 @@ impl AuditChain {
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] at the first record that does not verify;
+    /// [`Error::Unreadable`] at the first record that does not verify;
     /// [`Error::Storage`] when the file cannot be read.
     #[cfg(feature = "audit-export")]
     pub(crate) fn verified(&self) -> Result<Vec<super::export::Verified>> {
@@ -470,7 +470,7 @@ impl AuditChain {
 ///
 /// # Errors
 ///
-/// [`Error::Corrupt`] at the first record that does not verify.
+/// [`Error::Unreadable`] at the first record that does not verify.
 #[cfg(test)]
 pub(crate) fn verify_file(path: &Path, key: &[u8; 32]) -> Result<u64> {
     let bytes = std::fs::read(path).map_err(|e| Error::storage("reading the audit chain", e))?;

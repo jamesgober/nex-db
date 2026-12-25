@@ -134,7 +134,7 @@ fn test_a_changed_chain_file_fails_the_export() {
     let db = Database::open(&t.0).unwrap();
     assert!(matches!(
         db.auth().audit_export(..),
-        Err(Error::Corrupt { .. })
+        Err(Error::Unreadable { .. })
     ));
 }
 

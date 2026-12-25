@@ -281,7 +281,7 @@ fn test_a_protocol_3_peer_is_refused_in_the_hello_both_ways() {
         let db = split(&dir);
         let _ = sign_up(&db, "ann@example.com");
     }
-    let ours = format!("messages 4 (nex-db {})", env!("CARGO_PKG_VERSION"));
+    let ours = format!("messages 5 (nex-db {})", env!("CARGO_PKG_VERSION"));
     let theirs = "messages 3 (nex-db 0.9.54)";
 
     // An auth program of 0.9.54 under this application.
@@ -1027,6 +1027,73 @@ fn test_backup_and_restore_while_split() {
     ));
 }
 
+/// Damage where the slot of `account` was at the point, in the backup's
+/// copy of the data key file: the slot names the account and does not
+/// open.
+fn damage_slot(copy: &Path, slot: usize, account: nex_db::AccountId) {
+    let mut bytes = std::fs::read(copy).unwrap();
+    bytes[16 + slot * 96..32 + slot * 96].copy_from_slice(account.as_bytes());
+    bytes[16 + slot * 96 + 50] ^= 1;
+    std::fs::write(copy, bytes).unwrap();
+}
+
+fn slot_of(copy: &Path, account: nex_db::AccountId) -> usize {
+    let bytes = std::fs::read(copy).unwrap();
+    (0..(bytes.len() - 16) / 96)
+        .find(|n| bytes[16 + n * 96..32 + n * 96] == account.as_bytes()[..])
+        .unwrap()
+}
+
+/// A restore while split, from a backup whose copy of the data key file
+/// has two accounts' slots damaged, both of which changed their
+/// identifiers after the point. Neither change can be applied: the open
+/// is refused with the same error as embedded, naming the first of them,
+/// and nothing is written. The latest point opens.
+fn test_a_restore_with_damaged_slots_while_split() {
+    let t = TempDir::new("restore-damaged");
+    let (live, backup) = (t.at("live"), t.at("backup"));
+    let copy = backup.join("base").join("auth").join("account-keys");
+    let (ann, cy, point, slots) = {
+        let db = split(&live);
+        let ann = sign_up(&db, "ann@example.com");
+        let cy = sign_up(&db, "cy@example.com");
+        let _ = sign_up(&db, "bo@example.com");
+        db.auth().add_identifier(ann, "shared@example.com").unwrap();
+        let point = db.backup(&backup).unwrap().position();
+        let slots = (slot_of(&copy, ann), slot_of(&copy, cy));
+        assert!(
+            db.auth()
+                .remove_identifier(ann, "shared@example.com")
+                .unwrap()
+        );
+        db.auth().add_identifier(cy, "cy2@example.com").unwrap();
+        assert!(db.auth().remove_identifier(cy, "cy@example.com").unwrap());
+        let _ = db.backup(&backup).unwrap();
+        (ann, cy, point, slots)
+    };
+    damage_slot(&copy, slots.0, ann);
+    damage_slot(&copy, slots.1, cy);
+    let restored = t.at("restored");
+    let _ = nex_db::restore(&backup, &restored, RestorePoint::Position(point)).unwrap();
+    // The removals are applied in the auth process.
+    let refused = |open: nex_db::Result<Database>| matches!(open, Err(Error::RestoreRefused { account, .. }) if account == ann);
+    for _ in 0..2 {
+        assert!(refused(
+            Database::builder(&restored)
+                .auth(AuthMode::separate_process())
+                .open()
+        ));
+    }
+    assert!(refused(Database::open(&restored)));
+    let latest = t.at("latest");
+    let _ = nex_db::restore(&backup, &latest, RestorePoint::Latest).unwrap();
+    let db = split(&latest);
+    assert!(matches!(
+        sign_in(&db, "bo@example.com"),
+        SignIn::Success { .. }
+    ));
+}
+
 fn test_the_application_process_loads_no_key() {
     let t = TempDir::new("keys");
     let key = t.at("key");
@@ -1067,19 +1134,163 @@ fn test_the_application_process_loads_no_key() {
     assert_eq!(nex_db::root_keys_loaded(), before + 1);
 }
 
-fn kill(pid: u32) {
-    let status = if cfg!(windows) {
-        std::process::Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-    } else {
-        std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
+/// While split and sealed, a later backup that the key copy would refuse
+/// (a slot in use changed since the directory's last backup) is refused by
+/// the auth process before the backup writes anything: the directory is
+/// byte for byte as it was, though commits were made since, and it still
+/// restores to its last commit.
+fn test_a_sealed_backup_refused_while_split_changes_nothing() {
+    let t = TempDir::new("sealed-backup");
+    let (dir, backup) = (t.at("db"), t.at("backup"));
+    let (ann, last) = {
+        let db = split(&dir);
+        let ann = sign_up(&db, "ann@example.com");
+        let _ = db.backup(&backup).unwrap();
+        db.seal().unwrap();
+        (ann, db.backup(&backup).unwrap())
     };
-    assert!(status.unwrap().success());
+    let path = dir.join("auth").join("account-keys");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let n = (0..(bytes.len() - 16) / 96)
+        .find(|n| bytes[16 + n * 96..32 + n * 96] == ann.as_bytes()[..])
+        .unwrap();
+    bytes[16 + n * 96 + 40] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let db = split(&dir);
+    assert!(db.is_sealed());
+    for n in 0..3 {
+        let _ = db
+            .content()
+            .create(Entity::new("page").path(format!("/p{n}")))
+            .unwrap();
+    }
+    assert!(db.position() > last.position());
+    let before = files_of(&backup);
+    match db.backup(&backup) {
+        Err(Error::Invalid { reason, .. }) => assert!(reason.contains("unseal first"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(files_of(&backup), before);
+    let at = nex_db::restore(&backup, t.at("restored"), RestorePoint::Latest).unwrap();
+    assert_eq!(at, last.position());
+}
+
+/// The damage the auth process finds reaches the application's observer:
+/// a damaged slot that a later backup keeps, with the backup's reply, and
+/// an API key row left out of a listing, once the auth process is asked
+/// for its storage events (after a checkpoint, or at `health`).
+fn test_damage_found_in_the_auth_process_reaches_the_observer() {
+    #[derive(Clone, Default)]
+    struct Seen(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl nex_db::Observer for Seen {
+        fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+            let name = match event {
+                nex_db::StorageEvent::DataKeySlotDamaged { kept, .. } => format!("slot {kept}"),
+                nex_db::StorageEvent::UnreadableRecord { what, .. } => format!("record {what}"),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(name);
+        }
+    }
+    let t = TempDir::new("damage-events");
+    let (dir, backup) = (t.at("db"), t.at("backup"));
+    let (ann, bob) = {
+        let db = split(&dir);
+        let ann = sign_up(&db, "ann@example.com");
+        let bob = sign_up(&db, "bob@example.com");
+        let _ = db.auth().create_api_key(ann, &["read"], None).unwrap();
+        db.compact().unwrap();
+        let _ = db.backup(&backup).unwrap();
+        (ann, bob)
+    };
+    let path = dir.join("auth").join("account-keys");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let n = (0..(bytes.len() - 16) / 96)
+        .find(|n| bytes[16 + n * 96..32 + n * 96] == bob.as_bytes()[..])
+        .unwrap();
+    bytes[16 + n * 96 + 40] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    {
+        let store = lsm_db::Lsm::open(dir.join("auth").join("accounts")).unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = store.scan(vec![0u8]..vec![0xffu8]).unwrap().collect();
+        let (key, mut value) = rows
+            .into_iter()
+            .find(|(k, v)| k.get(4) == Some(&b'k') && v.len() > 40)
+            .unwrap();
+        let last = value.len() - 1;
+        value[last] ^= 1;
+        store.put(key, value).unwrap();
+        store.flush().unwrap();
+    }
+    let seen = Seen::default();
+    let db = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .observer(seen.clone())
+        .open()
+        .unwrap();
+    let _ = db.backup(&backup).unwrap();
+    assert_eq!(*seen.0.lock().unwrap(), ["slot true"]);
+    assert!(db.auth().api_keys(ann).unwrap().is_empty());
+    // Asked at most once a second.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while seen.0.lock().unwrap().len() < 2 && std::time::Instant::now() < until {
+        let _ = db.health();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        ["slot true", "record an API key record"]
+    );
+}
+
+/// Every file under `dir`, by its path, with its bytes.
+fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        for entry in std::fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                let _ = files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+fn kill(pid: u32) {
+    if !cfg!(windows) {
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        assert!(status.unwrap().success());
+        return;
+    }
+    // `taskkill` goes through WMI, which on a loaded machine can refuse a
+    // call ("Quota violation", "Call cancelled") and leave the process
+    // running: try again. "Not found" (128) after a refused try means an
+    // earlier try ended it.
+    let mut last = String::new();
+    for tried in 0..40 {
+        let out = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output()
+            .unwrap();
+        if out.status.success() || (tried > 0 && out.status.code() == Some(128)) {
+            return;
+        }
+        last = format!(
+            "{:?}: {}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    panic!("taskkill {pid}: {last}");
 }
 
 /// Run `f` on a thread; panic if it takes longer than `limit`.
@@ -1250,6 +1461,216 @@ fn test_threads_share_the_channel() {
         // A slow hash in the meantime holds no check up.
         let _ = s.spawn(|| db.auth().hash_password(PASSWORD).unwrap());
     });
+}
+
+/// Many requests at once, long ones (values of the longest lengths
+/// allowed, and commits whose changes go to the auth process whole) and
+/// replies longer than a pipe holds: every thread keeps getting answers.
+/// The pipes fill both ways, so the request that reads must be one whose
+/// request is written whole. `NEX_SPLIT_CROWD_SECS` sets how long it runs,
+/// and `NEX_SPLIT_CROWD_CHECKS`, `_SIGNS`, `_LISTS` and `_COMMITS` how many
+/// threads send each kind.
+fn test_a_crowd_of_long_requests_keeps_getting_answers() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::Instant;
+    let crowd = |name: &str, default: u64| {
+        std::env::var(format!("NEX_SPLIT_CROWD_{name}"))
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let secs = crowd("SECS", 15);
+    let t = TempDir::new("crowd");
+    let db = split(&t.at("db"));
+    // The lists here are the application's own, many a second.
+    db.set_realm_policy("users", RealmPolicy::new().unlimited_listings())
+        .unwrap();
+    let ann = sign_up(&db, "ann@example.com");
+    let token = token_of(sign_in(&db, "ann@example.com"));
+    // 120 keys of 32 scopes: a list of about 250 KiB.
+    let scopes: Vec<String> = (0..32)
+        .map(|i| format!("{i:02}{}", "x".repeat(60)))
+        .collect();
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    for _ in 0..12 {
+        db.commit(|tx| {
+            for _ in 0..10 {
+                let _ = tx.auth().create_api_key(ann, &scopes, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let committers: Vec<nex_db::AccountId> = (0..crowd("COMMITS", 4))
+        .map(|i| sign_up(&db, &format!("bo{i}@example.com")))
+        .collect();
+    // An identifier and a password of the longest lengths allowed.
+    let stranger = format!("{}@example.com", "s".repeat(320 - 12));
+    let long = "p".repeat(1024);
+    let started = Instant::now();
+    let last = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let calls = AtomicU64::new(0);
+    let answered = || {
+        last.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+        let _ = calls.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut longest = 0;
+    std::thread::scope(|s| {
+        for _ in 0..crowd("CHECKS", 48) {
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    assert!(db.auth().validate(&token).unwrap().session().is_some());
+                    answered();
+                }
+            });
+        }
+        for _ in 0..crowd("SIGNS", 64) {
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    // Failed, locked out after ten failures, or Busy once
+                    // every hashing slot is taken.
+                    match db.auth().sign_in(&stranger, &long, SessionSpec::web()) {
+                        Ok(SignIn::Failed | SignIn::LockedOut { .. }) | Err(Error::Busy { .. }) => {
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    answered();
+                }
+            });
+        }
+        for _ in 0..crowd("LISTS", 4) {
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    assert_eq!(db.auth().api_keys(ann).unwrap().len(), 120);
+                    answered();
+                }
+            });
+        }
+        // Commits of 30 keys each, staged at once: requests of 2 KiB, and
+        // about 64 KiB of changes to apply.
+        // Each on an account of its own; a conflict is an answer too.
+        for &bo in &committers {
+            let (db, scopes, stop, answered) = (&db, &scopes, &stop, &answered);
+            let _ = s.spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match db.commit(|tx| {
+                        for _ in 0..30 {
+                            let _ = tx.auth().create_api_key(bo, scopes, None)?;
+                        }
+                        Ok(())
+                    }) {
+                        Ok(()) | Err(Error::Conflict) => {}
+                        Err(err) => panic!("{err:?}"),
+                    }
+                    answered();
+                }
+            });
+        }
+        while started.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(50));
+            let idle =
+                (started.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::SeqCst));
+            longest = longest.max(idle);
+            if idle > 10_000 {
+                break;
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+    eprintln!(
+        "  {} calls in {:.1?}, longest wait for any answer {longest} ms",
+        calls.load(Ordering::Relaxed),
+        started.elapsed()
+    );
+    assert!(longest <= 10_000, "no answer for {longest} ms");
+    assert!(matches!(db.health(), Health::Ready), "{:?}", db.health());
+}
+
+/// Values longer than allowed get the answers an embedded database
+/// gives: refused, not found, or (an identifier padded with spaces, a
+/// recovery code with many dashes) taken as the value they hold. A split
+/// database sends none of them whole: in place of a value too long it
+/// sends one the auth process answers the same way.
+fn test_values_too_long_get_the_answers_embedded_gives() {
+    fn answers(db: &Database) -> Vec<String> {
+        fn say<T: std::fmt::Debug>(result: nex_db::Result<T>) -> String {
+            match result {
+                Ok(value) => format!("ok {value:?}"),
+                Err(err) => format!("err {err}"),
+            }
+        }
+        let auth = db.auth();
+        let ann = sign_up(db, "ann@example.com");
+        let hash = auth.hash_password(PASSWORD).unwrap();
+        let huge = 1 << 20;
+        let long_password = "p".repeat(huge);
+        let long_identifier = format!("{}@example.com", "a".repeat(huge));
+        let padded = format!("{0}ann@example.com{0}", " ".repeat(huge));
+        let long_token = "t".repeat(huge);
+        let long_scope = "s".repeat(huge);
+        let many_scopes = vec!["s"; 100_000];
+        let code = auth
+            .new_recovery_codes(ann)
+            .unwrap()
+            .codes()
+            .next()
+            .unwrap()
+            .to_owned();
+        let dashed: String = code
+            .chars()
+            .flat_map(|c| std::iter::once(c).chain(std::iter::repeat_n('-', 10_000)))
+            .collect();
+        let outcome = |s: SignIn| match s {
+            SignIn::Success { .. } => "signed in".to_owned(),
+            other => format!("{other:?}"),
+        };
+        #[cfg_attr(not(feature = "totp"), allow(unused_mut))]
+        let mut said = vec![
+            say(auth.hash_password(&long_password).map(|_| ())),
+            say(auth
+                .sign_in("ann@example.com", &long_password, SessionSpec::web())
+                .map(outcome)),
+            say(auth
+                .sign_in(&long_identifier, PASSWORD, SessionSpec::web())
+                .map(outcome)),
+            say(auth
+                .sign_in(&padded, PASSWORD, SessionSpec::web())
+                .map(outcome)),
+            say(auth.verify_password(&padded, &long_password).map(|_| ())),
+            say(auth.create_account(&long_identifier, &hash)),
+            say(auth.add_identifier(ann, &long_identifier)),
+            say(auth.remove_identifier(ann, &long_identifier)),
+            say(auth.validate(&long_token).map(|v| format!("{v:?}"))),
+            say(auth.validate_api_key(&long_token).map(|c| format!("{c:?}"))),
+            say(auth.rotate(&long_token).map(|_| ())),
+            say(auth.revoke(&long_token)),
+            say(auth.redeem(&long_token, Purpose::ResetPassword)),
+            say(auth.link_external(ann, &long_scope, "subject")),
+            say(auth.link_external(ann, "provider", &long_scope)),
+            say(auth.find_external(&long_scope, "subject")),
+            say(auth.create_api_key(ann, &[&long_scope], None).map(|_| ())),
+            say(auth.create_api_key(ann, &many_scopes, None).map(|_| ())),
+            say(auth.use_recovery_code(ann, &long_token)),
+            say(auth.use_recovery_code(ann, &dashed)),
+            say(auth.use_recovery_code(ann, &code)),
+        ];
+        #[cfg(feature = "totp")]
+        {
+            let _ = auth.add_totp(ann).unwrap();
+            said.push(say(auth.confirm_totp(ann, &"1".repeat(huge))));
+            said.push(say(auth.check_totp(ann, &"1".repeat(huge))));
+        }
+        said
+    }
+    let t = TempDir::new("too-long");
+    let embedded_says = answers(&embedded(&t.at("embedded")));
+    let split_says = answers(&split(&t.at("split")));
+    assert_eq!(split_says, embedded_says);
+    // The padded identifier signs in, the dashed code works once.
+    assert_eq!(embedded_says[3], "ok \"signed in\"");
+    assert_eq!(embedded_says[19], "ok true");
+    assert_eq!(embedded_says[20], "ok false");
 }
 
 #[cfg(all(feature = "totp", feature = "passkey"))]
@@ -1917,7 +2338,115 @@ fn test_rotations_stay_bounded_while_split() {
     ));
 }
 
+/// With split auth, accounts made and erased while later backups run: no
+/// finished backup's key copy holds a slot of an account erased in the log
+/// it covers, and none tells of a damaged slot (the check runs in the auth
+/// process, and its answer comes back with the backup's reply). Only
+/// accounts made before the backup began are judged: a slot is written
+/// before its account's commit, so the copy taken with writes held may
+/// hold the slot of an account whose commit waits for the hold and is not
+/// in that backup's log, as an account erased after a backup has its key
+/// in it.
+fn test_a_split_backup_holds_no_key_of_an_account_it_has_erased() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+    #[derive(Clone, Default)]
+    struct Damaged(Arc<AtomicUsize>);
+    impl nex_db::Observer for Damaged {
+        fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+            if let nex_db::StorageEvent::DataKeySlotDamaged { .. } = event {
+                let _ = self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+    let t = TempDir::new("split-erased-during");
+    let (dir, backup) = (t.at("db"), t.at("backup"));
+    let damaged = Damaged::default();
+    let db = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .observer(damaged.clone())
+        .open()
+        .unwrap();
+    let hash = db.auth().hash_password(PASSWORD).unwrap();
+    let _ = db
+        .auth()
+        .create_account("first@example.com", &hash)
+        .unwrap();
+    let _ = db.backup(&backup).unwrap();
+    let erased = Mutex::new(Vec::new());
+    let stop = AtomicBool::new(false);
+    let mut copies = Vec::new();
+    std::thread::scope(|scope| {
+        let _ = scope.spawn(|| {
+            let mut i = 0u32;
+            while !stop.load(Ordering::Acquire) {
+                let id = db
+                    .auth()
+                    .create_account(&format!("u{i}@example.com"), &hash)
+                    .unwrap();
+                let made = std::time::Instant::now();
+                if i % 2 == 0 {
+                    db.auth().erase_account(id).unwrap();
+                    erased.lock().unwrap().push((id, made));
+                }
+                i += 1;
+            }
+        });
+        for round in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let began = std::time::Instant::now();
+            let _ = db.backup(&backup).unwrap();
+            let into = t.at(&format!("restored-{round}"));
+            let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Latest).unwrap();
+            copies.push((into, began));
+        }
+        stop.store(true, Ordering::Release);
+    });
+    drop(db);
+    let erased = erased.into_inner().unwrap();
+    assert!(erased.len() > 6, "only {} erased", erased.len());
+    for (into, began) in copies {
+        let keys = std::fs::read(into.join("auth").join("account-keys")).unwrap();
+        let named = |id: nex_db::AccountId| {
+            (0..(keys.len() - 16) / 96).any(|n| keys[16 + n * 96..32 + n * 96] == id.as_bytes()[..])
+        };
+        let back = Database::open(&into).unwrap();
+        for &(id, made) in &erased {
+            if made < began && named(id) {
+                assert!(
+                    back.auth().account(id).unwrap().is_some(),
+                    "{}: a slot of an account its log erased",
+                    into.display()
+                );
+            }
+        }
+    }
+    assert_eq!(damaged.0.load(Ordering::Acquire), 0);
+}
+
 const TESTS: &[Test] = &[
+    (
+        "a_split_backup_holds_no_key_of_an_account_it_has_erased",
+        test_a_split_backup_holds_no_key_of_an_account_it_has_erased,
+    ),
+    (
+        "damage_found_in_the_auth_process_reaches_the_observer",
+        test_damage_found_in_the_auth_process_reaches_the_observer,
+    ),
+    (
+        "a_sealed_backup_refused_while_split_changes_nothing",
+        test_a_sealed_backup_refused_while_split_changes_nothing,
+    ),
+    (
+        "values_too_long_get_the_answers_embedded_gives",
+        test_values_too_long_get_the_answers_embedded_gives,
+    ),
+    (
+        "a_crowd_of_long_requests_keeps_getting_answers",
+        test_a_crowd_of_long_requests_keeps_getting_answers,
+    ),
     (
         "rotations_stay_bounded_while_split",
         test_rotations_stay_bounded_while_split,
@@ -1964,6 +2493,10 @@ const TESTS: &[Test] = &[
     (
         "backup_and_restore_while_split",
         test_backup_and_restore_while_split,
+    ),
+    (
+        "a_restore_with_damaged_slots_while_split",
+        test_a_restore_with_damaged_slots_while_split,
     ),
     (
         "the_application_process_loads_no_key",

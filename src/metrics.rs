@@ -27,13 +27,14 @@ const SECURITY: &str = "nex_db_security_events_total";
 const COMPACTION_FAILURES: &str = "nex_db_compaction_failures_total";
 
 /// Every error code, in the order of [`Error::code`]'s numbers.
-const CODES: [&str; 15] = [
+const CODES: [&str; 20] = [
     "NEX-1001", "NEX-1002", "NEX-1003", "NEX-1004", "NEX-1005", "NEX-1006", "NEX-1007", "NEX-1008",
-    "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012", "NEX-1013", "NEX-1014", "NEX-1015",
+    "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012", "NEX-1013", "NEX-1014", "NEX-1015", "NEX-1016",
+    "NEX-1017", "NEX-1018", "NEX-1019", "NEX-1020",
 ];
 
 /// Security event kinds, as labels.
-const KINDS: [&str; 14] = [
+const KINDS: [&str; 16] = [
     "sign_in_failed",
     "locked_out",
     "sign_in_blocked",
@@ -48,6 +49,8 @@ const KINDS: [&str; 14] = [
     "external_linked",
     "external_unlinked",
     "rotated_token_reused",
+    "recovery_code_failed",
+    "identifier_mismatch",
 ];
 
 /// Reports a database's commits, errors, and security events into a
@@ -141,6 +144,8 @@ impl Observer for Recorder {
             SecurityEvent::ExternalLinked { .. } => 11,
             SecurityEvent::ExternalUnlinked { .. } => 12,
             SecurityEvent::RotatedTokenReused { .. } => 13,
+            SecurityEvent::RecoveryCodeFailed { .. } => 14,
+            SecurityEvent::IdentifierMismatch => 15,
         };
         if let Some(counter) = self.security.get(kind) {
             counter.inc();
@@ -150,6 +155,10 @@ impl Observer for Recorder {
     fn on_storage_event(&self, event: &StorageEvent) {
         match event {
             StorageEvent::CompactionFailed { .. } => self.compaction_failures.inc(),
+            StorageEvent::OpenToOthers { .. }
+            | StorageEvent::DataKeySlotDamaged { .. }
+            | StorageEvent::UnreadableRecord { .. }
+            | StorageEvent::LeftoverKept { .. } => {}
         }
     }
 }
@@ -199,6 +208,17 @@ mod tests {
                 what: "the catalog checkpoint",
                 format: 4,
             },
+            Error::LogDamaged { at: 7 },
+            Error::SyncFailed,
+            Error::StoreDamaged {
+                store: std::path::PathBuf::from("auth/accounts"),
+                reason: "a block failed its check",
+            },
+            Error::corrupt("an account record", 0),
+            Error::RestoreRefused {
+                account: crate::AccountId::from_bytes([1; 16]),
+                position: crate::Position::from_u64(1),
+            },
         ] {
             recorder.on_error(&err);
             let code = LabelSet::from([("code", err.code())]);
@@ -236,6 +256,13 @@ mod tests {
                 },
                 "rotated_token_reused",
             ),
+            (
+                SecurityEvent::RecoveryCodeFailed {
+                    account: crate::AccountId::from_bytes([1; 16]),
+                },
+                "recovery_code_failed",
+            ),
+            (SecurityEvent::IdentifierMismatch, "identifier_mismatch"),
         ] {
             recorder.on_security_event(&event);
             let kind = LabelSet::from([("kind", kind)]);

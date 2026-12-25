@@ -66,17 +66,11 @@ const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Before 0.8 a checkpoint or backup had two minutes like any request, and
 /// past them the auth process was ended and writes stopped.
 fn limit(op: u16) -> (Duration, &'static str) {
-    if matches!(
-        op,
-        super::op::CHECKPOINT
-            | super::op::BACKUP
-            | super::op::SEAL_BEGIN
-            | super::op::UNSEAL
-            | super::op::REKEY
-    ) {
+    if LONG_OPS.contains(&op) {
         (
             LONG_WAIT,
-            "it did not finish a checkpoint, backup, seal, unseal, or re-key in an hour, and was ended",
+            "it did not finish a long operation (opening its stores, a checkpoint, backup, \
+             compaction, seal, unseal, re-key, or audit export) in an hour, and was ended",
         )
     } else {
         (
@@ -85,6 +79,23 @@ fn limit(op: u16) -> (Duration, &'static str) {
         )
     }
 }
+/// The operations whose time grows with the data: they wait up to
+/// [`LONG_WAIT`]. A test checks that every operation is in this list or
+/// named as short on purpose.
+const LONG_OPS: &[u16] = &[
+    super::op::HOST,
+    super::op::CHECKPOINT,
+    super::op::BACKUP,
+    super::op::BACKUP_CHECK,
+    super::op::SEAL_BEGIN,
+    super::op::UNSEAL,
+    super::op::REKEY,
+    super::op::RETIRE,
+    super::op::COMPACT,
+    #[cfg(feature = "audit-export")]
+    super::op::AUDIT_EXPORT,
+];
+
 /// How often the watchdog checks the auth process and the waiting requests.
 /// An auth process that ends while no request is waiting stops writes
 /// within this time; one that ends during a request fails it at once.
@@ -170,6 +181,11 @@ struct Wait {
     reply: Option<std::result::Result<u8, ()>>,
     /// The buffer the reply's frame is copied into.
     frame: Vec<u8>,
+    /// Set once the whole request is in the pipe. Only such a request is
+    /// given the read side's turn: one still writing cannot read, and the
+    /// auth process may be waiting for someone to read before it takes the
+    /// rest of the request.
+    written: bool,
     lead: bool,
 }
 
@@ -197,6 +213,7 @@ impl Slot {
                 kept.deadline = deadline;
                 let wait = kept.wait.get_mut().unwrap_or_else(PoisonError::into_inner);
                 wait.reply = None;
+                wait.written = false;
                 wait.lead = false;
                 if wait.frame.capacity() == 0 {
                     wait.frame = buffer();
@@ -208,6 +225,7 @@ impl Slot {
             wait: Mutex::new(Wait {
                 reply: None,
                 frame: buffer(),
+                written: false,
                 lead: false,
             }),
             ready: Condvar::new(),
@@ -249,11 +267,6 @@ impl Slot {
                 status
             }));
         }
-        self.ready.notify_one();
-    }
-
-    fn lead(&self) {
-        self.lock().lead = true;
         self.ready.notify_one();
     }
 }
@@ -326,11 +339,21 @@ impl Shared {
         false
     }
 
-    /// Give the read side's turn to one waiting request, if any. Called by
-    /// a request after it let go of the read side.
+    /// Give the read side's turn to one waiting request whose request is
+    /// written whole, if any. Called by a request after it let go of the
+    /// read side. A request still writing is passed over: it marks itself
+    /// written before it tries the read side, so it either finds the read
+    /// side free or is seen here by the request that let go of it.
     fn pass_lead(&self) {
-        if let Some(slot) = self.pending().values().next() {
-            slot.lead();
+        let pending = self.pending();
+        for slot in pending.values() {
+            let mut wait = slot.lock();
+            if wait.written {
+                wait.lead = true;
+                drop(wait);
+                slot.ready.notify_one();
+                return;
+            }
         }
     }
 
@@ -498,6 +521,8 @@ impl Channel {
                 let _ = pending.insert(id, Arc::clone(&slot));
             }
             self.write(&frame);
+            // Before the read side is tried: see `pass_lead`.
+            slot.lock().written = true;
             Ok(slot)
         });
         wire::wipe_frame(&mut frame);
@@ -612,7 +637,9 @@ pub(crate) fn read_hello_reply(r: &mut Reader<'_>) -> Result<()> {
 /// does.
 fn hello_refused(err: Error) -> Error {
     match err {
-        Error::Corrupt { what, .. } if what == HELLO => super::older_peer(Peer::Program),
+        Error::Corrupt { what, .. } | Error::Unreadable { what, .. } if what == HELLO => {
+            super::older_peer(Peer::Program)
+        }
         err => err,
     }
 }
@@ -677,13 +704,170 @@ impl Drop for Channel {
 mod tests {
     use super::*;
 
+    /// The read side's turn goes only to a request written whole: never to
+    /// one still writing (or waiting to write), which could not read, and
+    /// to none when no waiting request is written.
+    #[test]
+    fn test_the_read_turn_goes_only_to_a_request_written_whole() {
+        // A pipe to build the channel's state on; nothing is read from it.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let shared = Shared {
+            pending: Mutex::new(HashMap::new()),
+            dead: AtomicBool::new(false),
+            output: Mutex::new(FrameReader::new(child.stdout.take().unwrap())),
+            child: Mutex::new(None),
+            closing: AtomicBool::new(false),
+        };
+        let led = |slot: &Arc<Slot>| std::mem::take(&mut slot.lock().lead);
+        let writing: Vec<Arc<Slot>> = (0..16)
+            .map(|_| Slot::take(Duration::from_secs(60)))
+            .collect();
+        for (id, slot) in writing.iter().enumerate() {
+            let _ = shared.pending().insert(id as u64, Arc::clone(slot));
+        }
+        shared.pass_lead();
+        assert!(writing.iter().all(|slot| !led(slot)));
+        let written = Slot::take(Duration::from_secs(60));
+        written.lock().written = true;
+        let _ = shared.pending().insert(99, Arc::clone(&written));
+        for _ in 0..8 {
+            shared.pass_lead();
+            assert!(led(&written));
+            assert!(writing.iter().all(|slot| !led(slot)));
+        }
+        let _ = child.wait();
+    }
+
     #[test]
     fn test_checkpoints_and_backups_have_their_own_limit() {
         use super::super::op;
         assert_eq!(limit(op::VALIDATE).0, REQUEST_WAIT);
         assert_eq!(limit(op::CHECKPOINT).0, LONG_WAIT);
         assert_eq!(limit(op::BACKUP).0, LONG_WAIT);
+        assert_eq!(limit(op::COMPACT).0, LONG_WAIT);
         assert!(LONG_WAIT > REQUEST_WAIT * 10);
+    }
+
+    /// Every operation is long or short on purpose: read from the module
+    /// that numbers them, so one added later fails here until it is put in
+    /// one list or the other.
+    #[test]
+    fn test_every_operation_has_its_limit_on_purpose() {
+        const LONG: &[&str] = &[
+            "HOST",
+            "CHECKPOINT",
+            "BACKUP",
+            "BACKUP_CHECK",
+            "SEAL_BEGIN",
+            "UNSEAL",
+            "REKEY",
+            "RETIRE",
+            "COMPACT",
+            "AUDIT_EXPORT",
+        ];
+        // Bounded by what one call reads or writes, not by the data.
+        const SHORT: &[&str] = &[
+            "HELLO",
+            "REPORTS",
+            "APPLY",
+            "DURABLE",
+            "RECLAIM",
+            "SEAL_FINISH",
+            "SEALED",
+            "CONTENT_KEYS",
+            "VALIDATE",
+            "HASH",
+            "FORGET_HASH",
+            "CHECK",
+            "CLEAR_FAILURES",
+            "COUNT_FAILURE",
+            "NEEDS_SECOND_FACTOR",
+            "ACCOUNT_VIEW",
+            "ACCOUNT_NAMED",
+            "SESSIONS",
+            "API_KEY_CHECK",
+            "PASSKEYS",
+            "POLICY",
+            "LOCKED_UNTIL",
+            "API_KEYS",
+            "ACCOUNT_EXTERNAL",
+            "SEAL_AUDIT",
+            "AUDIT_KEY",
+            "DEVICES",
+            "DEVICE_CHALLENGE",
+            "PROVE_DEVICE",
+            "TX_VALIDATE_READS",
+            "TX_SEAL",
+            "TX_RELEASE",
+            "CREATE_ACCOUNT",
+            "ISSUE_SESSION",
+            "SINGLE_USE_TOKEN",
+            "STAGE_SINGLE_USE",
+            "REDEEM",
+            "REVOKE_ALL",
+            "ROTATE",
+            "SET_STANDING",
+            "ERASE_ACCOUNT",
+            "REAPPLY",
+            "SET_PASSWORD",
+            "ADD_IDENTIFIER",
+            "REMOVE_IDENTIFIER",
+            "DEFINE_ROLE",
+            "ASSIGN_ROLES",
+            "NEW_RECOVERY_CODES",
+            "USE_RECOVERY_CODE",
+            "CREATE_API_KEY",
+            "REVOKE_API_KEY",
+            "REVOKE_SESSION",
+            "REVOKE",
+            "PLANT_DECOY",
+            "RETIRE_DECOY",
+            "MARK_REKEYED",
+            "ADD_TOTP",
+            "CONFIRM_TOTP",
+            "CHECK_TOTP",
+            "REMOVE_TOTP",
+            "PASSKEY_REGISTRATION",
+            "PASSKEY_SIGN_IN",
+            "ADD_PASSKEY",
+            "REMOVE_PASSKEY",
+            "COMPLETE_PASSKEY",
+            "COMPLETE_SECOND_FACTOR",
+            "BIND_DEVICE",
+            "REMOVE_DEVICE",
+            "LINK_EXTERNAL",
+            "UNLINK_EXTERNAL",
+            "REVOKE_REUSED",
+            "ISSUE_SESSION_WITH_ID",
+            "ISSUE_SESSION_MARKED",
+            "STAGE_CHALLENGE_MARKED",
+        ];
+        let source = include_str!("mod.rs");
+        let start = source.find("pub(crate) mod op {").unwrap();
+        let end = start + source[start..].find("\n}\n").unwrap();
+        let mut seen = 0;
+        for line in source[start..end].lines() {
+            let Some(rest) = line.trim().strip_prefix("pub(crate) const ") else {
+                continue;
+            };
+            let (name, value) = rest.split_once(": u16 = ").unwrap();
+            let value: u16 = value.trim_end_matches(';').parse().unwrap();
+            seen += 1;
+            let long = LONG.contains(&name);
+            assert!(long != SHORT.contains(&name), "{name}: in one list, once");
+            if name == "AUDIT_EXPORT" && !cfg!(feature = "audit-export") {
+                continue;
+            }
+            let wait = if long { LONG_WAIT } else { REQUEST_WAIT };
+            assert_eq!(limit(value).0, wait, "{name}");
+        }
+        assert_eq!(seen, LONG.len() + SHORT.len());
     }
 
     /// The application takes the reply of an auth program that speaks its

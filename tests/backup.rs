@@ -795,3 +795,56 @@ fn test_removals_after_the_restore_point_stay_and_no_role_comes_back() {
     let db = open(&into);
     assert!(db.auth().use_recovery_code(ann, &kept).unwrap());
 }
+
+/// A restored database whose removals are still to apply (as while an
+/// unseal applies them, or after one failed; put back by hand here): a
+/// re-key is refused, since it would retire the keys they are sealed
+/// under, and an unseal of the database, sealed or not, answers once they
+/// are applied.
+#[test]
+fn test_a_rekey_waits_for_the_removals_of_a_restore() {
+    let t = TempDir::new("rekey-before-removals");
+    let (point, token) = {
+        let db = open(&t.at("db"));
+        let ann = sign_up(&db, "ann@example.com");
+        let token = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let point = db.backup(t.at("backup")).unwrap().position();
+        let _ = db.auth().revoke_all(ann).unwrap();
+        let _ = db.backup(t.at("backup")).unwrap();
+        (point, token)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(t.at("backup"), &into, RestorePoint::Position(point)).unwrap();
+    let reapply = into.join("core").join("reapply");
+    let aside = t.at("aside");
+    std::fs::rename(&reapply, &aside).unwrap();
+    let db = open(&into);
+    std::fs::rename(&aside, &reapply).unwrap();
+    assert!(matches!(
+        db.auth().validate(token.as_str()),
+        Ok(Validation::Valid(_))
+    ));
+    let mut key = [9u8; 32];
+    assert!(matches!(
+        db.rekey(nex_db::Keys::secret(&mut key)),
+        Err(Error::Invalid { field: "rekey", .. })
+    ));
+    db.unseal().unwrap();
+    assert!(!reapply.exists());
+    assert!(!matches!(
+        db.auth().validate(token.as_str()),
+        Ok(Validation::Valid(_))
+    ));
+    let mut key = [9u8; 32];
+    db.rekey(nex_db::Keys::secret(&mut key)).unwrap();
+    drop(db);
+    let mut key = [9u8; 32];
+    let db = Database::builder(&into)
+        .keys(nex_db::Keys::secret(&mut key))
+        .open()
+        .unwrap();
+    assert!(!matches!(
+        db.auth().validate(token.as_str()),
+        Ok(Validation::Valid(_))
+    ));
+}

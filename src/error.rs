@@ -45,12 +45,20 @@ pub enum Error {
         /// Why it was refused.
         reason: &'static str,
     },
-    /// A key the database needs cannot be read. The database stays closed.
-    /// Restore the key file, or restore the database from a backup.
+    /// A key the database needs cannot be read: the root key given is not
+    /// the one the database was made with, a key file is missing or
+    /// damaged, or the data is under a key generation a re-key retired. At
+    /// open the database stays closed; on an open database only what needs
+    /// that key fails. Give the database the key it was made with, or put
+    /// the key file back from where it is kept. A backup brings a key back
+    /// only when it holds one ([`BackupInfo::holds_key`]).
+    ///
+    /// [`BackupInfo::holds_key`]: crate::BackupInfo::holds_key
     KeyUnavailable,
     /// Another owner holds the directory: another process has the database
     /// open (stop it, or open a different directory), or another backup
-    /// into the backup directory is running (wait for it to finish).
+    /// into the backup directory, or a restore from it, is running (wait
+    /// for it to finish). A backup refused this way changed nothing.
     Locked,
     /// A write or sync to disk failed while the database was open (0.9.40),
     /// and the database was marked: no open takes it until the mark is
@@ -70,8 +78,11 @@ pub enum Error {
         /// Byte offset of the damaged record in the log.
         at: u64,
     },
-    /// Stored data failed a check. The database stays closed. Restore it from
-    /// a backup.
+    /// Stored data failed a check while the database, or a backup being
+    /// restored, was opened. Nothing was opened or changed, and the
+    /// database stays closed. Copy the whole directory before anything
+    /// else, then follow `docs/RECOVERY.md` on the copy. The same failure
+    /// on an open database is [`Error::Unreadable`].
     Corrupt {
         /// What failed the check.
         what: &'static str,
@@ -145,6 +156,46 @@ pub enum Error {
         /// them.
         reason: &'static str,
     },
+    /// Stored data failed a check on an open database: a record, a key
+    /// slot, or a backup directory it read (0.9.56; before, this was
+    /// [`Error::Corrupt`]). The database keeps running: only the calls that
+    /// need that data fail, and the application answers them as failed
+    /// while everything else goes on. [`Database::health`] says whether
+    /// writes go on. Do not restore a backup or copy files over the
+    /// database because of this; `docs/RECOVERY.md` has the steps for each
+    /// case.
+    ///
+    /// [`Database::health`]: crate::Database::health
+    Unreadable {
+        /// What failed the check.
+        what: &'static str,
+        /// The log sequence number or byte offset where it was found, when
+        /// known.
+        at: u64,
+    },
+    /// A restored database was opened (or unsealed), and a change made to
+    /// `account` after the restore point cannot be applied again: its data
+    /// key slot in the backup's copy of the key file is damaged or missing
+    /// (0.9.56). The change may have been a block, a new password, or a
+    /// lost role, so the database stays closed rather than give the account
+    /// back as it was at the restore point. The replay wrote nothing, and
+    /// the backup is not changed: opening again gives the same answer.
+    /// Restore again, into a new directory, from another backup or to
+    /// `position` or a later point (see `docs/RECOVERY.md`). An account
+    /// erased after the restore point, in the commits the backup holds,
+    /// never causes this.
+    RestoreRefused {
+        /// The first account whose change cannot be applied. It may be an
+        /// account erased in the database backed up, when a later backup
+        /// into the directory stopped after copying the key file and before
+        /// adding the erasure to its log: restore to `position` or later.
+        account: crate::AccountId,
+        /// The last commit holding a change that cannot be applied, of
+        /// this account or another: a restore to it
+        /// ([`RestorePoint::Position`](crate::RestorePoint::Position)) or
+        /// later applies none of them again.
+        position: crate::Position,
+    },
 }
 
 impl Error {
@@ -174,6 +225,8 @@ impl Error {
             Error::LogDamaged { .. } => "NEX-1016",
             Error::SyncFailed => "NEX-1017",
             Error::StoreDamaged { .. } => "NEX-1018",
+            Error::Unreadable { .. } => "NEX-1019",
+            Error::RestoreRefused { .. } => "NEX-1020",
         }
     }
 
@@ -192,7 +245,23 @@ impl Error {
     }
 
     pub(crate) const fn corrupt(what: &'static str, at: u64) -> Self {
-        Error::Corrupt { what, at }
+        Error::Unreadable { what, at }
+    }
+
+    /// Whether stored data failed a check, at open or later.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) const fn is_corrupt(&self) -> bool {
+        matches!(self, Error::Corrupt { .. } | Error::Unreadable { .. })
+    }
+
+    /// This error as returned by an open, a restore, or a preview: stored
+    /// data that failed a check keeps what was being opened closed, so it
+    /// is [`Error::Corrupt`] there.
+    pub(crate) fn at_open(self) -> Self {
+        match self {
+            Error::Unreadable { what, at } => Error::Corrupt { what, at },
+            other => other,
+        }
     }
 }
 
@@ -213,13 +282,17 @@ impl fmt::Display for Error {
             }
             Error::KeyUnavailable => write!(
                 f,
-                "{code}: a database key cannot be read; the database stays closed. Restore the \
-                 key file or restore the database from a backup"
+                "{code}: a key the database needs cannot be read (a root key other than the one \
+                 it was made with, a missing or damaged key file, or data under a key generation \
+                 a re-key retired). Give the database the key it was made with, or put the key \
+                 file back from where it is kept; a backup brings a key back only when it holds \
+                 one"
             ),
             Error::Locked => write!(
                 f,
                 "{code}: another owner holds the directory (another process with the database \
-                 open, or a backup into it running); stop it, wait for it, or use another directory"
+                 open, or a backup into it or a restore from it running); stop it, wait for it, \
+                 or use another directory"
             ),
             Error::SyncFailed => write!(
                 f,
@@ -245,8 +318,26 @@ impl fmt::Display for Error {
             ),
             Error::Corrupt { what, at } => write!(
                 f,
-                "{code}: {what} failed a check at {at}; the database stays closed. Restore it \
-                 from a backup"
+                "{code}: {what} failed a check at {at} while it was opened; nothing was opened, \
+                 nothing it holds was changed, and the database stays closed. Copy the whole \
+                 directory before anything else, then follow docs/RECOVERY.md on the copy"
+            ),
+            Error::Unreadable { what, at } => write!(
+                f,
+                "{code}: {what} failed a check at {at}. The database keeps running: answer this \
+                 call as failed, and other calls go on (health() says whether writes do). Do not \
+                 restore a backup or copy files over the database because of this; see \
+                 docs/RECOVERY.md"
+            ),
+            Error::RestoreRefused { account, position } => write!(
+                f,
+                "{code}: a change made to account {account} after the restore point cannot be \
+                 applied again, as its data key slot in the backup is damaged or missing (or \
+                 cleared by an erasure the backup's log does not hold yet, after a later backup \
+                 into it stopped part way); the database stays closed and nothing was applied. \
+                 Restore again into a new directory, to position {} or later (the latest point \
+                 is never refused), or from another backup; see docs/RECOVERY.md",
+                position.get()
             ),
             Error::Storage { what, source } => write!(
                 f,
@@ -277,7 +368,8 @@ impl fmt::Display for Error {
             ),
             Error::ReplicaBehind { oldest } => write!(
                 f,
-                "{code}: the primary no longer holds the commits this replica needs (it can                  ship after position {oldest}); seed the replica again from a new backup"
+                "{code}: the primary no longer holds the commits this replica needs (it can ship \
+                 after position {oldest}); seed the replica again from a new backup"
             ),
             Error::NewerFormat { what, format } => write!(
                 f,
@@ -332,7 +424,7 @@ mod tests {
             Error::invalid("f", "r"),
             Error::KeyUnavailable,
             Error::Locked,
-            Error::corrupt("x", 0),
+            Error::Corrupt { what: "x", at: 0 },
             Error::storage("x", "y"),
             Error::SnapshotTooOld,
             Error::Restricted { what: "entity" },
@@ -349,6 +441,11 @@ mod tests {
             Error::StoreDamaged {
                 store: "s".into(),
                 reason: "r",
+            },
+            Error::Unreadable { what: "x", at: 0 },
+            Error::RestoreRefused {
+                account: crate::AccountId::from_bytes([1; 16]),
+                position: crate::Position::from_u64(1),
             },
         ];
         let mut codes: Vec<&str> = all.iter().map(Error::code).collect();
@@ -373,6 +470,8 @@ mod tests {
             reason: "x",
         }
         .into();
-        assert!(matches!(err, Error::Corrupt { at: 7, .. }));
+        // A running database reads it as `Unreadable`; an open as `Corrupt`.
+        assert!(matches!(err, Error::Unreadable { at: 7, .. }));
+        assert!(matches!(err.at_open(), Error::Corrupt { at: 7, .. }));
     }
 }

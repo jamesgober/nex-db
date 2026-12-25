@@ -668,6 +668,14 @@ impl<const W: usize, const X: usize> Table<W, X> {
         }
     }
 
+    /// Lower the entry's `aux` word to at most `v`. Takes no lock; as
+    /// [`raise_aux`](Self::raise_aux), for values harmless to a reused cell.
+    pub(crate) fn lower_aux(&self, at: At, v: u64) {
+        if let Some((_, cell)) = self.cell(at) {
+            let _ = cell.aux.fetch_min(v, Ordering::Relaxed);
+        }
+    }
+
     /// Put `key` in the table.
     pub(crate) fn insert(
         &self,

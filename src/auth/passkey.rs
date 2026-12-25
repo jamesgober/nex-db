@@ -18,9 +18,14 @@ use crate::{
 /// Format of a stored passkey record.
 const FORMAT: u8 = 1;
 /// Longest client data accepted, in bytes.
-const MAX_CLIENT_DATA: usize = 4096;
+pub(crate) const MAX_CLIENT_DATA: usize = 4096;
 /// Longest credential id accepted (WebAuthn allows up to 1,023 bytes).
-const MAX_CREDENTIAL_ID: usize = 1023;
+pub(crate) const MAX_CREDENTIAL_ID: usize = 1023;
+/// Longest authenticator data accepted, in bytes: room for a credential id
+/// of the longest length and an RSA key of 8,192 bits.
+pub(crate) const MAX_AUTH_DATA: usize = 16 * 1024;
+/// Longest signature accepted, in bytes: an RSA signature of 8,192 bits.
+pub(crate) const MAX_SIGNATURE: usize = 1024;
 
 /// Authenticator data flags.
 const FLAG_UP: u8 = 0x01;
@@ -307,7 +312,7 @@ pub(crate) struct AuthData<'a> {
 /// data with extensions after it is refused: the key's end cannot be told
 /// without a CBOR reader, and registrations rarely carry extensions.
 pub(crate) fn parse_auth_data(bytes: &[u8]) -> Option<AuthData<'_>> {
-    if bytes.len() < 37 {
+    if bytes.len() < 37 || bytes.len() > MAX_AUTH_DATA {
         return None;
     }
     let flags = bytes[32];

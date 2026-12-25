@@ -44,7 +44,7 @@ pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 /// Raised only when a message changes: its layout, a new message either
 /// side may send, or what one means. Each raise is listed in
 /// `docs/API.md` (Split auth).
-pub(crate) const PROTOCOL: u32 = 4;
+pub(crate) const PROTOCOL: u32 = 5;
 
 /// The nex-db version this program was built with: sent with the protocol
 /// so an error can name both sides' versions. Never compared.
@@ -109,6 +109,12 @@ pub(crate) mod op {
     /// No response.
     pub(crate) const RECLAIM: u16 = 6;
     pub(crate) const BACKUP: u16 = 7;
+    /// A later backup's first step: refuse now what the key copy would
+    /// (protocol 5).
+    pub(crate) const BACKUP_CHECK: u16 = 8;
+    /// The storage events the realm's engine has to tell since the last
+    /// ask: records left out and failed compactions (protocol 5).
+    pub(crate) const REPORTS: u16 = 9;
     /// The seal's first step, in every realm: refuse auth commits, then
     /// wait for those under way.
     pub(crate) const SEAL_BEGIN: u16 = 25;

@@ -17,9 +17,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }} / ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
-    # A hung test fails the job in minutes, not at GitHub's six hours; the
-    # slowest platform takes about 15 minutes.
-    timeout-minutes: 45
+    # A hung test fails the job in about an hour, not at GitHub's six; the
+    # slowest platform (Windows on 1.85) takes about 50 minutes.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:

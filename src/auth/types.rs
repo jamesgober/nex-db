@@ -80,7 +80,9 @@ impl SessionSpec {
     /// End the session when it goes unused for `limit` (a validation counts
     /// as use). `Duration::ZERO` means no idle limit. Use is remembered in
     /// memory and saved by each checkpoint, so after a crash an idle session
-    /// may end up to one checkpoint early or late.
+    /// may end up to one checkpoint early or late. A last use later than
+    /// the clock reads (the clock was set back) counts as now, so the limit
+    /// runs from now. A limit past `u64::MAX - 1` ms is cut to that.
     #[must_use]
     pub const fn idle(mut self, limit: Duration) -> Self {
         self.idle = if limit.is_zero() { None } else { Some(limit) };
@@ -202,9 +204,14 @@ impl SessionSpec {
         })
     }
 
+    /// The idle limit in ms, 0 for none. At most one below the mark of a
+    /// single-use token, so every session is listed, counted, and can be
+    /// ended by its id.
     pub(crate) fn idle_ms(&self) -> u64 {
         self.idle.map_or(0, |d| {
-            u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+            u64::try_from(d.as_millis())
+                .unwrap_or(u64::MAX)
+                .clamp(1, super::sessions::SINGLE_USE_IDLE - 1)
         })
     }
 

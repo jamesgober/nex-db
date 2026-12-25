@@ -80,6 +80,8 @@ enum Ack {
     Backup(u64),
     /// A first backup into a second directory returned, at a position.
     Fresh(u64),
+    /// An account was made, with this identifier.
+    Account(String),
 }
 
 impl Ack {
@@ -93,6 +95,7 @@ impl Ack {
             Ack::Fired(id) => format!("ACK fired {id}"),
             Ack::Backup(at) => format!("ACK backup {at}"),
             Ack::Fresh(at) => format!("ACK fresh {at}"),
+            Ack::Account(who) => format!("ACK account {who}"),
         }
     }
 
@@ -114,6 +117,7 @@ impl Ack {
             "fired" => Ack::Fired(a),
             "backup" => Ack::Backup(a.parse().ok()?),
             "fresh" => Ack::Fresh(a.parse().ok()?),
+            "account" => Ack::Account(a),
             _ => return None,
         })
     }
@@ -334,7 +338,9 @@ fn check(dir: &Path, acks: &[Ack]) -> Result<(), String> {
                 Ok(Some(_))
             ),
             // Checked by the release and backup sweeps.
-            Ack::Release(_) | Ack::Fired(_) | Ack::Backup(_) | Ack::Fresh(_) => true,
+            Ack::Release(_) | Ack::Fired(_) | Ack::Backup(_) | Ack::Fresh(_) | Ack::Account(_) => {
+                true
+            }
         };
         if !found {
             return Err(format!("lost after reopening: {}", ack.line()));
@@ -818,13 +824,70 @@ mod sweep {
         println!("{at} crash points of a conversion checked");
     }
 
+    /// Make an account named `who`, then acknowledge it.
+    fn account_in(db: &Database, who: &str) {
+        let hash = db.auth().hash_password(super::PASSWORD).unwrap();
+        let _ = db.auth().create_account(who, &hash).unwrap();
+        super::say(&Ack::Account(who.to_owned()));
+    }
+
+    /// The newest account acknowledged in `acks` signs in on the database
+    /// at `dir`.
+    fn newest_signs_in(dir: &Path, acks: &[Ack], at: u64) {
+        let Some(who) = acks.iter().rev().find_map(|a| match a {
+            Ack::Account(who) => Some(who),
+            _ => None,
+        }) else {
+            return;
+        };
+        let db = Database::open(dir).unwrap_or_else(|e| panic!("crash point {at}: {e}"));
+        assert!(
+            matches!(
+                db.auth().verify_password(who, super::PASSWORD),
+                Ok(nex_db::PasswordCheck::Verified(_))
+            ),
+            "crash point {at}: {who} does not sign in"
+        );
+    }
+
+    /// The identifier of the account the backup sweep makes in `realm`.
+    fn staff_of(realm: &str) -> String {
+        format!("{realm}@example.com")
+    }
+
+    /// Every realm account acknowledged in `acks` signs in on `db` when
+    /// `all`, and otherwise reads (it signs in, or its realm or the account
+    /// is not there yet): a realm made since the directory's last finished
+    /// backup has its key file named before the log that holds it.
+    fn realm_accounts_read(db: &Database, acks: &[Ack], all: bool, at: u64) {
+        for ack in acks {
+            let Ack::Session(realm, _) = ack else {
+                continue;
+            };
+            let who = staff_of(realm);
+            let check = db
+                .auth_realm(realm)
+                .map(|auth| auth.verify_password(&who, super::PASSWORD));
+            match check {
+                Ok(Ok(nex_db::PasswordCheck::Verified(_))) => {}
+                Ok(Ok(nex_db::PasswordCheck::Failed)) | Err(_) if !all => {}
+                other => panic!("crash point {at}: {who}: {other:?}"),
+            }
+        }
+    }
+
     /// What the backup sweep's child does: a full backup, then two later
-    /// ones, with commits between them.
+    /// ones, with commits, new accounts, and a new realm with an account
+    /// between them.
     fn backup_workload(dir: &Path) {
         let db = Database::open(dir.join("db")).unwrap();
         let backup = dir.join("backup");
         for round in 0..3 {
             page_in(&db, "site", &format!("/b{round}-0"));
+            account_in(&db, &format!("b{round}@example.com"));
+            let name = format!("br{round}");
+            realm(&db, &name);
+            session_in(&db, &name, &staff_of(&name));
             page_in(&db, "site", &format!("/b{round}-1"));
             let info = db.backup(&backup).unwrap();
             super::say(&Ack::Backup(info.position().get()));
@@ -1034,6 +1097,10 @@ mod sweep {
                     .cloned()
                     .collect();
                 check(&into, &pages).unwrap_or_else(|e| panic!("crash point {at}: restored: {e}"));
+                newest_signs_in(&into, &run.acks[..i], at);
+                let back = Database::open(&into).unwrap();
+                realm_accounts_read(&back, &run.acks[..i], true, at);
+                realm_accounts_read(&back, &run.acks, false, at);
             }
             if let Some(i) = run.acks.iter().position(|a| matches!(a, Ack::Fresh(_))) {
                 let Ack::Fresh(position) = run.acks[i] else {
@@ -1055,6 +1122,7 @@ mod sweep {
                     .collect();
                 check(&into, &pages)
                     .unwrap_or_else(|e| panic!("crash point {at}: restored fresh: {e}"));
+                newest_signs_in(&into, &run.acks[..i], at);
             }
             // The database reopens, and the next backup into the same
             // directory works. A first backup the crash cut short leaves a
@@ -1086,6 +1154,9 @@ mod sweep {
             let got = nex_db::restore(&backup, &again, nex_db::RestorePoint::Latest)
                 .unwrap_or_else(|e| panic!("crash point {at}: after the next backup: {e}"));
             assert_eq!(got, info.position(), "crash point {at}");
+            newest_signs_in(&again, &run.acks, at);
+            let back = Database::open(&again).unwrap();
+            realm_accounts_read(&back, &run.acks, true, at);
             if finished {
                 break;
             }

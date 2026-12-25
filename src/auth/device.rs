@@ -28,7 +28,7 @@ const P256_KEY_LEN: usize = 65;
 /// Length of an Ed25519 public key.
 const ED25519_KEY_LEN: usize = 32;
 /// Length of a P-256 signature as `r || s`, and of an Ed25519 signature.
-const SIGNATURE_LEN: usize = 64;
+pub(crate) const SIGNATURE_LEN: usize = 64;
 
 /// A device's public key, for [`Auth::bind_device`](crate::Auth::bind_device).
 ///

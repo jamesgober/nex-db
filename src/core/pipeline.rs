@@ -220,6 +220,10 @@ pub(crate) struct Core {
     checkpointing: Mutex<()>,
     /// Log bytes written since the last checkpoint.
     since_checkpoint: AtomicU64,
+    /// A checkpoint ran (or failed) since the engines' storage events were
+    /// last raised: the caller raises them once it holds no lock (see
+    /// [`take_report_due`](Self::take_report_due)).
+    report_due: AtomicBool,
     /// Log bytes that start a checkpoint.
     checkpoint_every: AtomicU64,
     /// Wakes the database's checkpoint thread, when it has one.
@@ -273,6 +277,7 @@ impl Core {
             freezes: AtomicU64::new(0),
             checkpointing: Mutex::new(()),
             since_checkpoint: AtomicU64::new(0),
+            report_due: AtomicBool::new(false),
             checkpoint_every: AtomicU64::new(CHECKPOINT_EVERY),
             checkpoint_due: CheckpointSignal::default(),
             #[cfg(test)]
@@ -387,7 +392,7 @@ impl Core {
 
     /// Mark the database after `err` stopped writes, when `err` is a
     /// failure of the disk ([`Error::Storage`]): no open takes it until it
-    /// is copied. Damage found in what was written (`Corrupt`) is not.
+    /// is copied. Damage found in what was written (`Unreadable`) is not.
     fn mark_if_disk(&self, err: &Error) {
         if matches!(err, Error::Storage { .. } | Error::SyncFailed) {
             fs::mark_sync_failed(&self.dir);
@@ -583,6 +588,16 @@ impl Core {
         })
     }
 
+    /// Whether a checkpoint ran since this was last asked: the caller then
+    /// raises the engines' storage events
+    /// ([`Registry::after_checkpoint`]), with no lock held. A checkpoint
+    /// never raises them itself, since it holds the checkpoint lock and may
+    /// run inside a commit or a seal, which an observer's seal would wait
+    /// for.
+    pub(crate) fn take_report_due(&self) -> bool {
+        self.report_due.swap(false, Ordering::AcqRel)
+    }
+
     /// Start a checkpoint after `bytes` more log bytes (at least 1).
     pub(crate) fn set_checkpoint_every(&self, bytes: u64) {
         self.checkpoint_every.store(bytes.max(1), Ordering::Release);
@@ -628,6 +643,21 @@ impl Core {
         &self,
         engines: &dyn Registry,
         truncate: bool,
+        one: &MutexGuard<'_, ()>,
+    ) -> Result<()> {
+        let done = self.checkpoint_body(engines, truncate, one);
+        // Raised by the caller once it holds no lock, on the failed path
+        // as well: an observer may seal, which checkpoints. Set when the
+        // checkpoint is over, so another thread cannot take the flag before
+        // the engines have found what this checkpoint reports.
+        self.report_due.store(true, Ordering::Release);
+        done
+    }
+
+    fn checkpoint_body(
+        &self,
+        engines: &dyn Registry,
+        truncate: bool,
         _one: &MutexGuard<'_, ()>,
     ) -> Result<()> {
         if self.halted() {
@@ -669,7 +699,6 @@ impl Core {
             return Err(err);
         }
         self.since_checkpoint.store(0, Ordering::Release);
-        engines.after_checkpoint();
         // A first backup copying the log keeps it from its pin on; the
         // engines are told the floor the log is cut at, so none retires
         // what the records left hold (a re-key's old keys).
@@ -1062,7 +1091,7 @@ impl Core {
     ///
     /// # Errors
     ///
-    /// - [`Error::Corrupt`] when a record does not decode or the records
+    /// - [`Error::Unreadable`] when a record does not decode or the records
     ///   are not consecutive.
     /// - [`Error::Invalid`] when the first new record is not the next one.
     /// - [`Error::KeyUnavailable`] when an engine does not hold the keys of

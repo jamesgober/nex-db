@@ -631,3 +631,101 @@ fn test_a_walk_over_every_account_is_stopped_by_the_listing_budget() {
         SignIn::Success { .. }
     ));
 }
+
+/// An identifier row (kept in the clear) that names an account whose sealed
+/// record does not list it is refused as `Unreadable` on every lookup: a
+/// sign-in, a single-use token, and a sign-in through a linked identity.
+#[test]
+fn test_an_identifier_row_pointed_at_another_account_is_refused() {
+    let dir = TempDir::new("moved-identifier");
+    let db_dir = dir.0.join("db");
+    let keys = || Keys::file(dir.0.join("elsewhere.key"));
+    let mismatches = Mismatches::default();
+    let open = || {
+        Database::builder(&db_dir)
+            .keys(keys())
+            .observer(mismatches.clone())
+            .open()
+            .unwrap()
+    };
+    let password = "a long enough password";
+    let (admin, mallory, carol) = {
+        let db = open();
+        let admin = db.auth().sign_up("admin@example.com", password).unwrap();
+        let mallory = db.auth().sign_up("mallory@example.com", password).unwrap();
+        let carol = db.auth().sign_up("carol@example.com", password).unwrap();
+        db.auth()
+            .link_external(mallory, "https://idp.example.com", "mallory-1")
+            .unwrap();
+        db.compact().unwrap();
+        (admin, mallory, carol)
+    };
+    {
+        let store = lsm_db::Lsm::open(db_dir.join("auth").join("accounts")).unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = store.scan(vec![0u8]..vec![0xffu8]).unwrap().collect();
+        let moved: Vec<_> = rows
+            .iter()
+            .filter(|(k, v)| k.get(4) == Some(&b'i') && v.as_slice() == mallory.as_bytes())
+            .collect();
+        assert_eq!(moved.len(), 2, "the address and the linked identity");
+        for (key, _) in moved {
+            store.put(key.clone(), admin.as_bytes()).unwrap();
+        }
+        store.flush().unwrap();
+    }
+    let db = open();
+    let refused = |result: Result<String, Error>| match result {
+        Err(Error::Unreadable { .. }) => {}
+        other => panic!("refused as corrupt, got {other:?}"),
+    };
+    refused(
+        db.auth()
+            .verify_password("mallory@example.com", password)
+            .map(|c| format!("{c:?}")),
+    );
+    refused(
+        db.auth()
+            .single_use_token_for(
+                "mallory@example.com",
+                nex_db::Purpose::ResetPassword,
+                Duration::from_secs(600),
+            )
+            .map(|t| format!("{:?}", t.is_some())),
+    );
+    refused(
+        db.auth()
+            .find_external("https://idp.example.com", "mallory-1")
+            .map(|a| format!("{a:?}")),
+    );
+    // Each refusal told the owner, not only the caller.
+    assert_eq!(mismatches.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+    // The administrator's own identifier still works, and so does every
+    // other account: one bad row stops no one else's sign-in or listing.
+    for (who, account) in [("admin@example.com", admin), ("carol@example.com", carol)] {
+        assert!(matches!(
+            db.auth().verify_password(who, password).unwrap(),
+            nex_db::PasswordCheck::Verified(found) if found == account
+        ));
+        let _ = db
+            .auth()
+            .sign_in(who, password, SessionSpec::web())
+            .unwrap();
+    }
+    for account in [admin, mallory, carol] {
+        assert!(db.auth().account(account).unwrap().is_some());
+        let _ = db.auth().sessions(account).unwrap();
+    }
+    assert_eq!(mismatches.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+/// Counts [`nex_db::SecurityEvent::IdentifierMismatch`].
+#[derive(Clone, Default)]
+struct Mismatches(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl nex_db::Observer for Mismatches {
+    fn on_security_event(&self, event: &nex_db::SecurityEvent) {
+        if matches!(event, nex_db::SecurityEvent::IdentifierMismatch) {
+            let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}

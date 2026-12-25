@@ -322,9 +322,13 @@ pub enum SecurityEvent {
     /// someone is using a token that was only ever planted for attackers.
     DecoyPresented,
     /// The database was sealed (`Database::seal`):
-    /// its auth keys are out of memory and auth calls are refused.
+    /// its auth keys are out of memory and auth calls are refused. Raised
+    /// once the seal lock is let go, so a seal and an unseal on two threads
+    /// can be told in the other order: `Database::is_sealed` is the answer,
+    /// not the last of these events.
     Sealed,
-    /// The database was unsealed (`Database::unseal`).
+    /// The database was unsealed (`Database::unseal`). See
+    /// [`Sealed`](Self::Sealed) on the order.
     Unsealed,
     /// An admin listing was refused because the realm's listing budget
     /// for the minute is used up (`RealmPolicy::listing_budget`), for the
@@ -361,6 +365,20 @@ pub enum SecurityEvent {
         /// The account.
         account: AccountId,
     },
+    /// A recovery code was refused for `account` (0.9.56): wrong, already
+    /// used, or tried while the account was locked out by wrong codes.
+    /// Raised once the commit that tried it lands.
+    RecoveryCodeFailed {
+        /// The account.
+        account: AccountId,
+    },
+    /// An identifier or linked identity was looked up whose row names an
+    /// account that does not list it (0.9.56): a row written into the
+    /// store without the key, or damage to it. The call was refused with
+    /// [`Error::Unreadable`](crate::Error::Unreadable), and every lookup of that
+    /// identifier is until the row is repaired; other accounts are not
+    /// affected.
+    IdentifierMismatch,
 }
 
 /// A scheduled content release ran, or could not (0.9.30): raised after
@@ -403,6 +421,15 @@ impl ReleaseEvent {
 /// Receives commits, errors, and security events. Every method has an
 /// empty default. Calls happen on the thread that made the database call,
 /// so they should be quick (hand work to another thread).
+///
+/// No call is made with a lock of the database held, so an observer may
+/// call the database back: seal it on an event, back it up, re-key it, or
+/// read and write. Storage events gathered by a checkpoint are raised once
+/// it has let go of its lock, on the thread that ran it (the checkpoint
+/// thread, a commit that ran one, once it returned, or a call such as
+/// [`Database::compact`](crate::Database::compact)), also when it failed.
+/// An event raised by a call made from inside a commit's closure is raised
+/// there, and a seal from there is refused, as any seal is.
 pub trait Observer: Send + Sync + 'static {
     /// A commit landed.
     fn on_commit(&self, _commit: &CommitInfo) {}
@@ -444,6 +471,62 @@ pub enum StorageEvent {
         /// source.
         error: Error,
     },
+    /// On Unix, the database directory, or a key file kept outside it
+    /// ([`Keys::file`](crate::Keys::file)), can be read by other users:
+    /// its mode gives group or others any access (0.9.56). Reported once
+    /// at open; nothing is changed, as the directory or file is the
+    /// application's. The database makes its own directories (and a new
+    /// database directory) owner-only and narrows `auth` to owner-only at
+    /// open. Never reported on Windows, where access comes from the
+    /// directory's ACL (see the API documentation, "File permissions").
+    OpenToOthers {
+        /// The directory or file.
+        path: std::path::PathBuf,
+        /// Its permission bits, as `ls -l` shows them in octal (0o755).
+        mode: u32,
+    },
+    /// A backup found a slot of a data key file that does not open: the
+    /// account it holds a key for cannot be read until it is put back (see
+    /// `docs/RECOVERY.md`, "A damaged slot in the data key file"). The
+    /// backup is taken all the same (0.9.56). With `kept`, the backup
+    /// directory's copy keeps the slot as its earlier backup had it, whole,
+    /// and a repair or a restore can take the key from there; without, the
+    /// copy holds the slot as it is now (a first backup into the
+    /// directory, an account made since its last backup, or a slot that
+    /// belongs to no stored account). Told once per slot per backup, after
+    /// the backup has let go of its locks (an observer may seal or back
+    /// up), also by a backup that then fails, and with split auth too.
+    DataKeySlotDamaged {
+        /// The data key file.
+        file: std::path::PathBuf,
+        /// The slot's number.
+        slot: u32,
+        /// Whether the backup's copy keeps the slot's earlier, whole bytes.
+        kept: bool,
+    },
+    /// A record that fails its check was left out of a listing or an
+    /// erasure that reads every record of its kind (0.9.56), so the rest
+    /// go on; told once per record, after the next checkpoint. The record
+    /// itself cannot be used: an API key whose record does not open is
+    /// refused. See `docs/RECOVERY.md`, "A record fails a check on an open
+    /// database".
+    UnreadableRecord {
+        /// The store that holds it.
+        store: std::path::PathBuf,
+        /// What it is.
+        what: &'static str,
+    },
+    /// A temporary file the database left in one of its own directories
+    /// (a crash part way through replacing a file) could not be removed at
+    /// open (another program may hold it open), or the directory could
+    /// not be listed. The database opened all the same; the file takes
+    /// room until it is removed (0.9.56).
+    LeftoverKept {
+        /// The file, or the directory that could not be listed.
+        path: std::path::PathBuf,
+        /// Why it could not be removed: [`Error::Storage`].
+        error: Error,
+    },
 }
 
 /// The observer, or none.
@@ -473,7 +556,6 @@ impl Observers {
         }
     }
 
-    #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     pub(crate) fn storage(&self, event: &StorageEvent) {
         if let Some(o) = &self.0 {
             o.on_storage_event(event);

@@ -217,11 +217,9 @@ const MAX_COUNTED: usize = 100_000;
 /// past it the account is locked out until that day is over, however the
 /// codes were spread. Bounds slow guessing: at 30 a day, finding one of the
 /// three codes valid at a time takes about 30 years on average.
-#[cfg(feature = "totp")]
 const MAX_WRONG_CODES_PER_DAY: u32 = 30;
 
 /// The period [`MAX_WRONG_CODES_PER_DAY`] counts over.
-#[cfg(feature = "totp")]
 const CODE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const OP_REVOKE_SESSION: u8 = 3;
 
@@ -297,6 +295,10 @@ const PASSKEY_LABEL: &[u8] = b"nex-db 2026 auth passkey credential digest";
 /// so it needs no place of its own in the key ring.
 #[cfg(feature = "device")]
 const DEVICE_CHALLENGE_LABEL: &[u8] = b"nex-db 2026 auth device challenge";
+/// Keys passkey sign-in challenges. Derived from the passkey key, a
+/// lasting key, so it needs no place of its own in the key ring.
+#[cfg(feature = "passkey")]
+const PASSKEY_SIGN_IN_LABEL: &[u8] = b"nex-db 2026 auth passkey sign-in challenge";
 
 /// The longest a single-use token lives: 30 days.
 const MAX_SINGLE_USE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -655,6 +657,22 @@ fn check_password(password: &str) -> Result<()> {
     Ok(())
 }
 
+/// Tests only: called as each save of a session checkpoint starts, before
+/// it waits for another save.
+#[cfg(test)]
+pub(crate) static BEFORE_SAVE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn before_save() {
+    let hook = BEFORE_SAVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// What only the root key opens: the realm's keys, its accounts' data keys,
 /// and its audit chain. Dropped whole when the database is sealed, and every
 /// key is wiped when the last holder lets go.
@@ -676,6 +694,9 @@ struct Unsealed {
     /// Keys device challenges.
     #[cfg(feature = "device")]
     device_key: Zeroizing<[u8; 32]>,
+    /// Keys passkey sign-in challenges.
+    #[cfg(feature = "passkey")]
+    sign_in_key: Zeroizing<[u8; 32]>,
     /// The encryption keys: of the log sections and the account store.
     enc: GenKeys,
     /// The lasting keys, for the next generation.
@@ -784,6 +805,8 @@ impl Unsealed {
             identifier_key: key(6),
             #[cfg(feature = "device")]
             device_key: Zeroizing::new(mac::blake3_keyed(&lasting.0[2], DEVICE_CHALLENGE_LABEL)),
+            #[cfg(feature = "passkey")]
+            sign_in_key: Zeroizing::new(mac::blake3_keyed(&lasting.0[5], PASSKEY_SIGN_IN_LABEL)),
             enc,
             lasting: lasting.clone(),
             keys,
@@ -1041,6 +1064,10 @@ pub(crate) struct AuthEngine {
     accounts_durable: AtomicU64,
     /// Highest seq whose session changes the session checkpoint holds.
     sessions_through: AtomicU64,
+    /// One save of the session checkpoint at a time: an unseal's and a
+    /// checkpoint's, which would otherwise share the replaced file's
+    /// `.next` name, and could put an older save last.
+    saving: Mutex<()>,
     /// The key generation the session checkpoint was last written under.
     saved_generation: AtomicU32,
     /// During a re-key: the highest seq whose changes may hold values
@@ -1074,8 +1101,9 @@ pub(crate) struct AuthEngine {
     /// cannot buy more guesses), and a count per day.
     code_failures: Mutex<HashMap<[u8; 16], CodeThrottle>>,
     conflicts: ConflictTable,
-    /// Password hashes in progress, bounded by `max_hashing`.
-    hashing: AtomicUsize,
+    /// Password hashes in progress, bounded by `max_hashing`, and the
+    /// callers waiting for one to end.
+    hashing: Arc<Hashing>,
     max_hashing: usize,
     /// Most sessions and tombstones held at once.
     max_sessions: usize,
@@ -1093,6 +1121,9 @@ pub(crate) struct AuthEngine {
     /// A hash checked for unknown identifiers, so they cost what a wrong
     /// password costs.
     dummy: OnceLock<String>,
+    /// API key rows that did not open, each told to the owner once, and
+    /// the reports not yet told (with the store's other events).
+    unreadable: Mutex<(HashSet<Vec<u8>>, Vec<crate::observe::StorageEvent>)>,
     /// Random, made at open and never stored: part of every device
     /// challenge, so a challenge works only in the process that made it.
     #[cfg(feature = "device")]
@@ -1133,12 +1164,13 @@ impl AuthEngine {
             }
             None => 0,
         };
-        let max_hashing = std::thread::available_parallelism().map_or(1, usize::from);
+        let max_hashing = processors();
         let policy = match accounts.get(policy_key(collection))? {
             Some(bytes) => Policy::decode(&bytes, 0)?,
             None => Policy::default(),
         };
         let engine = AuthEngine {
+            unreadable: Mutex::default(),
             collection,
             dir: dir.to_path_buf(),
             sessions_file,
@@ -1155,6 +1187,7 @@ impl AuthEngine {
             // nothing changes a session while sealed. Unsealed, the
             // checkpoint sets it.
             sessions_through: AtomicU64::new(if root.is_none() { applied } else { 0 }),
+            saving: Mutex::new(()),
             saved_generation: AtomicU32::new(0),
             last_old: AtomicU64::new(0),
             stored_through: AtomicU64::new(applied),
@@ -1168,7 +1201,7 @@ impl AuthEngine {
             failures: Mutex::new(HashMap::new()),
             code_failures: Mutex::new(HashMap::new()),
             conflicts: ConflictTable::new(),
-            hashing: AtomicUsize::new(0),
+            hashing: Arc::default(),
             max_hashing,
             max_sessions,
             policy: RwLock::new(Arc::new(policy)),
@@ -1419,10 +1452,34 @@ impl AuthEngine {
         Ok(())
     }
 
-    /// Fail with [`Error::Corrupt`] when a slot of the data key file does
-    /// not open: checked before a re-key switches the keys.
+    /// Fail with [`Error::Unreadable`] when a stored account that needs a
+    /// data key has no whole slot on disk (see `lacking_keys`): checked
+    /// before a re-key switches the keys, since after the switch the
+    /// backups' copies of its slot are under the old generation and can no
+    /// longer repair it, and a slot that cannot be sealed again would stop
+    /// every later checkpoint. Every re-key asks it, damaged slots or not:
+    /// a slot of zeros, or one cut off with the file's end, is otherwise
+    /// seen nowhere. When no account lacks its slot, a slot that does not
+    /// open is nobody's (a flipped bit in a slot an erasure freed, or a
+    /// write a crash cut short for an account that never landed) and is
+    /// cleared, unless it names an account being made now. Cost: one scan
+    /// of the realm's account, second-factor, and recovery rows, one read
+    /// of the file, and one AEAD open per slot (an estimated 2 to 4 s at
+    /// 1,000,000 accounts, once per re-key).
     pub(crate) fn check_data_keys(&self) -> Result<()> {
-        self.unsealed()?.keys.check()
+        let keys = &self.unsealed()?.keys;
+        let damaged = keys.damaged()?;
+        let somebody = |n: u32| Error::corrupt(SLOT_DAMAGED, u64::from(n));
+        if !self.lacking_keys(keys, None)?.is_empty() {
+            return Err(somebody(damaged.first().map_or(0, |&(n, ..)| n)));
+        }
+        if let Some(&(n, ..)) = damaged.iter().find(|&&(_, _, making)| making) {
+            return Err(somebody(n));
+        }
+        for (n, ..) in damaged {
+            keys.clear_nobodys(n)?;
+        }
+        Ok(())
     }
 
     /// True when nothing this realm holds or may read again is under the
@@ -1496,6 +1553,14 @@ impl AuthEngine {
     /// tail (after syncing the chain), epochs, sessions not yet expired, and
     /// tombstones, sealed under the file key.
     fn save_sessions(&self, through: Seq) -> Result<()> {
+        #[cfg(test)]
+        before_save();
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        // Never below the mark already saved: a checkpoint may have saved a
+        // higher one (and the log been cut past `through`) while this one
+        // waited. The snapshot below, taken after that save, holds every
+        // session change through it.
+        let through = through.max(self.sessions_through.load(Ordering::Acquire));
         let epochs = self.epochs.snapshot();
         // Slots whose time has passed go first: they are invalid either way.
         let _ = self.sessions.reclaim(now_ms());
@@ -1573,7 +1638,7 @@ impl AuthEngine {
         w.u64(through);
         w.bytes32(&sealed)?;
         fs::write_atomic(&self.sessions_file, &file)?;
-        self.sessions_through.store(through, Ordering::Release);
+        let _ = self.sessions_through.fetch_max(through, Ordering::AcqRel);
         self.saved_generation
             .store(unsealed.enc.generation, Ordering::Release);
         Ok(())
@@ -1630,9 +1695,11 @@ impl AuthEngine {
     fn totp_record(&self, account: AccountId) -> Result<Option<totp::TotpRecord>> {
         let key = totp_key(self.collection, account);
         match self.accounts.get(&key)? {
+            // A row whose key is missing is damage, never "no second
+            // factor": the password alone must not sign such an account in.
             Some(value) => match self.open_private(account, &key, &value)? {
                 Some(plain) => Ok(Some(totp::TotpRecord::decode(&plain)?)),
-                None => Ok(None),
+                None => Err(Error::corrupt(MISSING_KEY_TOTP, 0)),
             },
             None => Ok(None),
         }
@@ -1658,7 +1725,7 @@ impl AuthEngine {
         match self.accounts.get(&key)? {
             Some(value) => match self.open_private(account, &key, &value)? {
                 Some(plain) => recovery::decode(&plain),
-                None => Ok(Vec::new()),
+                None => Err(Error::corrupt(MISSING_KEY_RECOVERY, 0)),
             },
             None => Ok(Vec::new()),
         }
@@ -1701,6 +1768,33 @@ impl AuthEngine {
         }
     }
 
+    /// The tag of a passkey sign-in challenge whose first 16 bytes are
+    /// `head` (its random part and the second it was made in).
+    #[cfg(feature = "passkey")]
+    fn sign_in_tag(&self, head: &[u8; 16]) -> Result<[u8; 16]> {
+        let mac = self.with_keys(|keys| mac::blake3_keyed(&keys.sign_in_key, head))?;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&mac[..16]);
+        Ok(tag)
+    }
+
+    /// True when this realm made the sign-in challenge (its tag holds) at
+    /// most five minutes before `now`, and not after it. `None` when the
+    /// tag does not hold: a challenge made before 0.9.56, or none at all.
+    #[cfg(feature = "passkey")]
+    fn sign_in_challenge_fresh(&self, challenge: &[u8; 32], now: u64) -> Result<Option<bool>> {
+        let mut head = [0u8; 16];
+        head.copy_from_slice(&challenge[..16]);
+        let tag = self.sign_in_tag(&head)?;
+        if !crypt_io::Tag::from(tag).ct_eq(&challenge[16..]) {
+            return Ok(None);
+        }
+        let mut second = [0u8; 4];
+        second.copy_from_slice(&head[12..]);
+        let made_ms = u64::from(u32::from_le_bytes(second)) * 1000;
+        Ok(Some(made_ms <= now && now - made_ms <= CHALLENGE_MS))
+    }
+
     fn single_use_digest(&self, random: &[u8; 32]) -> Result<[u8; 32]> {
         self.with_keys(|keys| mac::blake3_keyed(&keys.single_use_key, random))
     }
@@ -1739,6 +1833,136 @@ impl AuthEngine {
         }
     }
 
+    /// The account identifier `digest` names, when the account's sealed
+    /// record lists the digest too (0.9.56). The identifier row is not
+    /// sealed: one written without the key, naming another account, is
+    /// `Unreadable` rather than a way into that account. A row naming no
+    /// record names nobody, as at sign-in. Cost: one record read and
+    /// decrypt (2 to 5 us, an estimate).
+    fn account_proven(&self, digest: &[u8; 32]) -> Result<Option<AccountId>> {
+        let Some(account) = self.account_for(digest)? else {
+            return Ok(None);
+        };
+        match self.load_account(account)? {
+            None => Ok(None),
+            Some(record) if record.all_identifiers().any(|d| d == digest) => Ok(Some(account)),
+            Some(_) => Err(identifier_mismatch()),
+        }
+    }
+
+    /// Whether `id` is stored and needs a data key: its account record, its
+    /// second factor, or its recovery codes are sealed under it. An account
+    /// from before 0.5 that has not changed since has its record under the
+    /// file key and may still have the other two under its data key.
+    fn needs_key(&self, id: AccountId) -> Result<bool> {
+        for key in [
+            account_key(self.collection, id),
+            totp_key(self.collection, id),
+            recovery_key(self.collection, id),
+        ] {
+            if self.accounts.get(&key)?.is_some_and(|v| needs_data_key(&v)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The one rule for data key slots: every stored account that needs a
+    /// data key (see `needs_key`) has exactly one slot, under its id, that
+    /// opens for it. Answers which accounts break it, among `among`, or
+    /// among all stored accounts when `None`: the store says which need a
+    /// key, the file on disk whether their slot is whole (see
+    /// [`DataKeys::lacking`](datakeys::DataKeys::lacking)). The re-key, the
+    /// backup, the repair, the erasure's clean-up, and the free slots all
+    /// ask this, and nothing else, about damage. Never called with a lock
+    /// of the data key file held. An account erased while this runs is not
+    /// counted: each one found is asked of the store a second time, after
+    /// its slot was read. Cost: for a few accounts, three reads of the
+    /// store and one AEAD open each; for all, one scan of the realm's
+    /// account, second-factor, and recovery rows and one read of the file
+    /// (an estimated 1 to 3 s at 1,000,000 accounts), plus three reads per
+    /// account found.
+    pub(crate) fn lacking_keys(
+        &self,
+        keys: &datakeys::DataKeys,
+        among: Option<&[AccountId]>,
+    ) -> Result<Vec<AccountId>> {
+        let needing: Vec<AccountId> = match among {
+            Some(ids) => {
+                let mut needing = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    if self.needs_key(id)? {
+                        needing.push(id);
+                    }
+                }
+                needing
+            }
+            None => {
+                let mut needing = std::collections::BTreeSet::new();
+                for &kind in b"atr" {
+                    let start = store_key(self.collection, kind, &[]);
+                    for (key, value) in self.accounts.scan_prefix(&start)? {
+                        let Some(id) = key
+                            .get(start.len()..)
+                            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                        else {
+                            continue;
+                        };
+                        if needs_data_key(&value) {
+                            let _ = needing.insert(AccountId::from_bytes(id));
+                        }
+                    }
+                }
+                needing.into_iter().collect()
+            }
+        };
+        // Asked of the store again for those found: an erasure removes the
+        // records before it clears the slot, so one that ran after the
+        // first read no longer needs a key here, and is not damage.
+        let mut lacking = Vec::new();
+        for id in keys.lacking(&needing)? {
+            if self.needs_key(id)? {
+                lacking.push(id);
+            }
+        }
+        Ok(lacking)
+    }
+
+    /// Whether `account` is stored, needs a data key, and has no whole slot
+    /// on disk: its key is lost until a repair.
+    fn key_lost(&self, account: AccountId) -> Result<bool> {
+        let keys = &self.unsealed()?.keys;
+        Ok(!self.lacking_keys(keys, Some(&[account]))?.is_empty())
+    }
+
+    /// Put back `account`'s damaged data key slot from the backup at
+    /// `backup` (its copy of this realm's data key file).
+    pub(crate) fn repair_data_key_slot(
+        &self,
+        account: AccountId,
+        root: &Path,
+        backup: &Path,
+    ) -> Result<u32> {
+        // Asked of the slot on disk, not of the key: one that a sign-in
+        // read before the damage is still in memory.
+        if !self.key_lost(account)? {
+            return Err(Error::invalid(
+                "data key slot",
+                "the account is not stored, or its slot is whole",
+            ));
+        }
+        let keys = &self.unsealed()?.keys;
+        let file = keys.path();
+        // The file's place under the database directory, as the backup's
+        // base holds it: `auth/account-keys`, or a realm's own.
+        let rel = file
+            .strip_prefix(root)
+            .map_err(|_| Error::invalid("data key slot", "the data key file is not under auth"))?;
+        let others = self.lacking_keys(keys, None)?;
+        let stored = |id: AccountId| self.needs_key(id);
+        keys.repair_slot(account, &backup.join("base").join(rel), &others, &stored)
+    }
+
     /// The account's record as a snapshot at `at` sees it.
     fn load_account_at(&self, account: AccountId, at: Seq) -> Result<Option<AccountRecord>> {
         let key = account_key(self.collection, account);
@@ -1774,6 +1998,25 @@ impl AuthEngine {
             )),
             None => Ok(None),
         }
+    }
+
+    /// The digests of every identifier row that names `account`, found by
+    /// reading all of them: for an erasure whose record cannot be read.
+    /// Cost: one pass over the realm's identifier rows (an estimated 0.1 to
+    /// 0.3 s at 1,000,000 accounts), only on that path.
+    fn identifiers_naming(&self, account: AccountId) -> Result<Vec<[u8; 32]>> {
+        let start = store_key(self.collection, b'i', &[]);
+        let mut found = Vec::new();
+        for (key, value) in self.accounts.scan_prefix(&start)? {
+            if value.as_slice() == &account.as_bytes()[..] {
+                let digest = key
+                    .get(start.len()..)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| Error::corrupt("an identifier key", 0))?;
+                found.push(digest);
+            }
+        }
+        Ok(found)
     }
 
     /// The throttle keys of every identifier of `account`, from its stored
@@ -1842,13 +2085,55 @@ impl AuthEngine {
         let start = store_key(self.collection, b'k', b"");
         let unsealed = self.unsealed()?;
         for (key, value) in self.accounts.scan_prefix(&start)? {
-            let record = keys::KeyRecord::decode(&unsealed.open_file(&key, &value)?)?;
+            let Some(record) = self.api_key_row(&unsealed, &key, &value)? else {
+                continue;
+            };
             if record.account == account {
                 batch.delete(api_key_id_key(self.collection, &record.id));
                 batch.delete(key);
             }
         }
         Ok(())
+    }
+
+    /// The API key record in a row read by a scan of all of them, or
+    /// `None` when it fails its check: left out, and told to the owner
+    /// once ([`StorageEvent::UnreadableRecord`]). Such a key cannot be used
+    /// (its check reads the same row), and one bad row no longer stops
+    /// every listing, nor an erasure of any account, which is applied
+    /// again at every open until it lands.
+    ///
+    /// [`StorageEvent::UnreadableRecord`]: crate::StorageEvent::UnreadableRecord
+    fn api_key_row(
+        &self,
+        unsealed: &Unsealed,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<keys::KeyRecord>> {
+        match unsealed
+            .open_file(key, value)
+            .and_then(|plain| keys::KeyRecord::decode(&plain))
+        {
+            Ok(record) => Ok(Some(record)),
+            // A damaged generation in the row reads as a key not held: the
+            // keys in use are all held here, so it is the row's damage too.
+            Err(err) if err.is_corrupt() || matches!(err, Error::KeyUnavailable) => {
+                let mut unreadable = self
+                    .unreadable
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if unreadable.0.insert(key.to_vec()) {
+                    unreadable
+                        .1
+                        .push(crate::observe::StorageEvent::UnreadableRecord {
+                            store: self.dir.clone(),
+                            what: "an API key record",
+                        });
+                }
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Seal `plain`, a private record of `account` stored at `store_key`,
@@ -1866,7 +2151,9 @@ impl AuthEngine {
     }
 
     fn seal_private(&self, account: AccountId, store_key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        let key = self.unsealed()?.keys.get_or_make(account, now_ms())?;
+        let keys = &self.unsealed()?.keys;
+        let slotless = || Ok(!self.lacking_keys(keys, None)?.is_empty());
+        let key = keys.get_or_make_checked(account, now_ms(), &slotless)?;
         seal_with(&key, DATA_KEY_ID, store_key, plain)
     }
 
@@ -2204,7 +2491,6 @@ impl AuthEngine {
     /// (across challenges and sign-ins), lock the account out for the
     /// realm's lock-out time; past [`MAX_WRONG_CODES_PER_DAY`] in a day,
     /// until that day is over. Returns when a lock-out ends.
-    #[cfg(feature = "totp")]
     fn count_code_failure(&self, account: [u8; 16], now: u64) -> Option<u64> {
         let realm = self.realm();
         let mut codes = self
@@ -2253,6 +2539,35 @@ impl AuthEngine {
             .get(&account)
             .map(|t| t.until)
             .filter(|&until| until > now)
+    }
+
+    /// A password was set for `account` (its record at `key` becomes
+    /// `value`): its lock-outs end, by wrong passwords on the account and
+    /// on each identifier of the record before and after, and by wrong
+    /// codes, the day's too. The day's count of wrong codes is kept
+    /// (0.9.56), so past 30 in a day each reset gives one more guess: 30 a
+    /// day, and one more for each reset. A recovery form asks for the
+    /// password first (`docs/API.md`), so a reset alone buys none.
+    fn password_set(&self, account: AccountId, key: &[u8], value: &[u8]) {
+        self.end_code_lockout(*account.as_bytes());
+        self.clear_failures(*account.as_bytes());
+        for by in self.identifier_throttles(account, key, value) {
+            self.clear_failures(by);
+        }
+    }
+
+    /// End `account`'s lock-out by wrong codes and the count toward the
+    /// next one, keeping the day's count.
+    fn end_code_lockout(&self, account: [u8; 16]) {
+        if let Some(entry) = self
+            .code_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&account)
+        {
+            entry.count = 0;
+            entry.until = 0;
+        }
     }
 
     /// An accepted code: the account's count of wrong codes starts again.
@@ -2317,16 +2632,19 @@ impl AuthEngine {
         held.into_iter().collect()
     }
 
-    /// Take a password-hashing slot, or fail with [`Error::Busy`].
+    /// A password-hashing slot. With every slot taken, a caller waits up
+    /// to [`HASH_WAIT`] for one, behind at most two waiting per slot (two
+    /// in all in the auth process); past either, [`Error::Busy`].
     fn hashing_slot(&self) -> Result<HashingSlot<'_>> {
-        let previous = self.hashing.fetch_add(1, Ordering::AcqRel);
-        let slot = HashingSlot(&self.hashing);
-        if previous >= self.max_hashing {
-            return Err(Error::Busy {
-                what: "password hashing",
-            });
-        }
-        Ok(slot)
+        self.hashing.take(self.max_hashing, HASH_WAIT)
+    }
+
+    /// Count this engine's password hashes in `hashing`, shared by every
+    /// realm of the auth process (see [`Hashing::for_auth_process`]).
+    #[cfg(feature = "split-auth")]
+    pub(crate) fn with_hashing(mut self, hashing: &Arc<Hashing>) -> Self {
+        self.hashing = Arc::clone(hashing);
+        self
     }
 
     /// Check a session token: the validation, and whether the token is a
@@ -2339,7 +2657,7 @@ impl AuthEngine {
         let now = now_ms();
         // No epoch lookup: signing an account out everywhere turns its
         // sessions into tombstones when the commit applies.
-        let validation = match self.sessions.get_seen(&digest) {
+        let validation = match self.sessions.get_seen_at(&digest, now) {
             None => Validation::Unknown,
             Some((Slot::Decoy, ..)) => return Ok((Validation::Unknown, true)),
             Some((Slot::Revoked(reason), ..)) => Validation::Revoked { reason },
@@ -2387,7 +2705,7 @@ impl AuthEngine {
         };
         let digest = self.token_digest(&random)?;
         let now = now_ms();
-        match self.sessions.get_seen(&digest) {
+        match self.sessions.get_seen_at(&digest, now) {
             Some((Slot::Decoy, ..)) => Ok((None, true)),
             Some((Slot::Live(session), seen, _))
                 if session.bound.is_some() && in_time(&session, seen, now) =>
@@ -2428,7 +2746,7 @@ impl AuthEngine {
             return Ok((Validation::Malformed, None));
         };
         let digest = self.token_digest(&random)?;
-        let (session, place) = match self.sessions.get_seen(&digest) {
+        let (session, place) = match self.sessions.get_seen_at(&digest, now) {
             None => return Ok((Validation::Unknown, None)),
             Some((Slot::Decoy, ..)) => {
                 return Ok((Validation::Unknown, Some(SecurityEvent::DecoyPresented)));
@@ -2554,8 +2872,14 @@ impl AuthEngine {
             Some(digest) => match self.account_for(digest)? {
                 Some(account) => {
                     let epoch = self.epochs.get(account);
-                    self.load_account(account)?
-                        .map(|record| (account, epoch, record))
+                    match self.load_account(account)? {
+                        // A row naming an account that does not list it:
+                        // see `account_proven`.
+                        Some(record) if !record.all_identifiers().any(|d| d == digest) => {
+                            return Err(identifier_mismatch());
+                        }
+                        record => record.map(|record| (account, epoch, record)),
+                    }
                 }
                 None => None,
             },
@@ -2679,14 +3003,14 @@ impl AuthEngine {
     /// The account `identifier` names, if any.
     fn account_named(&self, identifier: &str) -> Result<Option<AccountId>> {
         match normalize_identifier(identifier) {
-            Ok(normalized) => self.account_for(&self.identifier_digest(&normalized)?),
+            Ok(normalized) => self.account_proven(&self.identifier_digest(&normalized)?),
             Err(_) => Ok(None),
         }
     }
 
     /// The account an external identity is linked to, if any.
     fn account_external(&self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
-        self.account_for(&self.external_digest(provider, subject)?)
+        self.account_proven(&self.external_digest(provider, subject)?)
     }
 
     /// Refuse an admin listing once the minute's listing budget is used up.
@@ -2789,7 +3113,9 @@ impl AuthEngine {
         let mut out = Vec::new();
         let unsealed = self.unsealed()?;
         for (key, value) in self.accounts.scan_prefix(&start)? {
-            let record = keys::KeyRecord::decode(&unsealed.open_file(&key, &value)?)?;
+            let Some(record) = self.api_key_row(&unsealed, &key, &value)? else {
+                continue;
+            };
             if record.account == account {
                 out.push(record.info());
             }
@@ -3072,12 +3398,94 @@ impl AuthRef<'_> {
     }
 }
 
+/// The longest a password hash waits for a slot.
+const HASH_WAIT: Duration = Duration::from_millis(250);
+
+/// The processor count, read once per process: every realm's hashing limit
+/// and the auth process's workers come from the same number, so a count
+/// that changes while the process runs (a container given more processors)
+/// never lets the realms' hashes together hold more workers than there are.
+pub(crate) fn processors() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// The workers the auth process runs beyond one per processor.
+#[cfg(feature = "split-auth")]
+pub(crate) const SPARE_WORKERS: usize = 4;
+
+/// The hashing slots: how many hashes run and how many callers wait.
+#[derive(Debug, Default)]
+pub(crate) struct Hashing {
+    state: Mutex<HashingState>,
+    freed: std::sync::Condvar,
+    /// The most callers that wait, when not two per slot.
+    max_waiting: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+struct HashingState {
+    running: usize,
+    waiting: usize,
+}
+
+impl Hashing {
+    /// The slots of the auth process, one set for all its realms: there a
+    /// caller that waits holds one of a fixed number of workers, which
+    /// every other request needs too (sessions, commits, reads). The
+    /// workers are the processor count and [`SPARE_WORKERS`] more; hashes
+    /// run on at most the processor count, and at most two wait, so two
+    /// workers are always left for everything else, however many sign-ins
+    /// arrive. A sign-in past those is answered `Busy` at once, for the
+    /// application to retry. Cost: under a flood of sign-ins, more of them
+    /// are answered `Busy`, and none waits longer.
+    #[cfg(feature = "split-auth")]
+    pub(crate) fn for_auth_process() -> Self {
+        Hashing {
+            max_waiting: Some(SPARE_WORKERS / 2),
+            ..Hashing::default()
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One of `max` slots, waiting up to `wait` behind at most `2 * max`
+    /// other waiting callers; else `Busy`.
+    fn take(&self, max: usize, wait: Duration) -> Result<HashingSlot<'_>> {
+        let busy = || Error::Busy {
+            what: "password hashing",
+        };
+        let mut state = self.lock();
+        if state.running < max {
+            state.running += 1;
+            return Ok(HashingSlot(self));
+        }
+        if state.waiting >= self.max_waiting.unwrap_or(max.saturating_mul(2)) {
+            return Err(busy());
+        }
+        state.waiting += 1;
+        let (mut state, _) = self
+            .freed
+            .wait_timeout_while(state, wait, |s| s.running >= max)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiting -= 1;
+        if state.running < max {
+            state.running += 1;
+            return Ok(HashingSlot(self));
+        }
+        Err(busy())
+    }
+}
+
 /// A held password-hashing slot.
-struct HashingSlot<'a>(&'a AtomicUsize);
+struct HashingSlot<'a>(&'a Hashing);
 
 impl Drop for HashingSlot<'_> {
     fn drop(&mut self) {
-        let _ = self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.lock().running -= 1;
+        self.0.freed.notify_one();
     }
 }
 
@@ -3500,6 +3908,7 @@ impl AuthEngine {
             let mut batch = Batch::new();
             let mut policy = None;
             let mut erased = Vec::new();
+            let mut lost = Vec::new();
             for op in &ops {
                 if let Op::SetIdentifier {
                     digest, account, ..
@@ -3596,11 +4005,7 @@ impl AuthEngine {
                     // record is replaced, so both its old and its new
                     // identifiers are cleared.
                     if *what == UPDATE_PASSWORD || *what == UPDATE_SEVERAL {
-                        self.clear_code_failures(*account.as_bytes());
-                        self.clear_failures(*account.as_bytes());
-                        for by in self.identifier_throttles(*account, &key, value) {
-                            self.clear_failures(by);
-                        }
+                        self.password_set(*account, &key, value);
                     }
                     self.versions
                         .record(&key, seq, Some(value), || Ok(self.accounts.get(&key)?))?;
@@ -3612,6 +4017,17 @@ impl AuthEngine {
                     ..
                 } = op
                 {
+                    // A slot whose account id was damaged names no account,
+                    // so the erasure does not find it by the id: cleared
+                    // below, by the sealed key that still opens with this
+                    // account. Looked for only when the account has no slot
+                    // under its id and its record needs a data key.
+                    if !self
+                        .lacking_keys(&unsealed.keys, Some(&[*account]))?
+                        .is_empty()
+                    {
+                        lost.push(*account);
+                    }
                     self.stage_erasure(seq, *account, identifiers, &mut batch)?;
                     erased.push(*account);
                 }
@@ -3658,7 +4074,12 @@ impl AuthEngine {
                 self.applied.store(seq, Ordering::Release);
             }
             // The records are gone from the store; now the key every other
-            // copy of them needs. A replay destroys nothing twice.
+            // copy of them needs. A replay destroys nothing twice; one after
+            // a crash that came before a damaged slot was cleared leaves it
+            // to the next re-key, which clears a slot that is nobody's.
+            for account in lost {
+                unsealed.keys.clear_damaged(account)?;
+            }
             for account in erased {
                 unsealed.keys.destroy(account)?;
                 let _ = self
@@ -3763,6 +4184,18 @@ impl AuthEngine {
                 } => {
                     self.epochs.raise(account, epoch);
                     self.sessions.raise(account, epoch, at_ms);
+                }
+                // Again here, for a replay whose store already holds this
+                // commit but whose session checkpoint is older and brought
+                // a lock-out back (a crash between the two saves of a
+                // checkpoint); live, the store part above did it already.
+                Op::UpdateAccount {
+                    account,
+                    what,
+                    value,
+                    ..
+                } if what == UPDATE_PASSWORD || what == UPDATE_SEVERAL => {
+                    self.password_set(account, &account_key(self.collection, account), value);
                 }
                 Op::CreateAccount { .. }
                 | Op::CreateSealedAccount { .. }
@@ -3934,6 +4367,16 @@ impl Engine for AuthEngine {
 
     fn compaction_failures(&self, out: &mut dyn FnMut(crate::observe::StorageEvent)) {
         crate::engine::compaction_failure(&self.accounts, &self.dir, out);
+        let reports = std::mem::take(
+            &mut self
+                .unreadable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1,
+        );
+        for event in reports {
+            out(event);
+        }
     }
 
     fn budget_parts(&self) -> (usize, usize) {
@@ -3948,8 +4391,80 @@ impl Engine for AuthEngine {
         let auth_dir = self.dir.parent().unwrap_or(&self.dir);
         out.file(&self.sessions_file)?;
         out.file(&auth_dir.join(audit::AUDIT_FILE))?;
-        out.keys(&auth_dir.join(KEYS_FILE))?;
+        let path = auth_dir.join(KEYS_FILE);
+        let unsealed = self.unsealed();
+        // Sealed or unsealed since the backup began: refused before the
+        // copy is written (see `BackupSink::began_sealed`).
+        if let Some(began) = out.began_sealed() {
+            if began != matches!(unsealed, Err(Error::Sealed)) {
+                return Err(crate::backup::sealed_changed());
+            }
+        }
+        match unsealed {
+            Ok(unsealed) => {
+                let keys = unsealed.keys.clone();
+                // A later backup's first copy checks every stored account
+                // against its slot (D-270), before the file is read: an
+                // account made after the scan is not in it, so it never
+                // counts as damaged. The other copies ask only of the
+                // owners of changed slots that do not open; the one taken
+                // with writes held asks nothing else.
+                let scanned = match out.keys_pass() {
+                    crate::engine::KeysPass::Scan => Some(
+                        self.lacking_keys(&keys, None)?
+                            .into_iter()
+                            .collect::<HashSet<AccountId>>(),
+                    ),
+                    _ => None,
+                };
+                let lacking = |id: AccountId| match &scanned {
+                    Some(found) => Ok(found.contains(&id)),
+                    None => Ok(!self.lacking_keys(&keys, Some(&[id]))?.is_empty()),
+                };
+                let reported = std::cell::RefCell::new(Vec::new());
+                out.keys(&path, &|old| {
+                    let copy = keys.backup_bytes(old, &lacking)?;
+                    reported
+                        .borrow_mut()
+                        .extend(copy.damaged.iter().map(|&(n, _)| n));
+                    Ok((copy.bytes, copy.damaged))
+                })?;
+                // Damage the copy cannot keep a good slot for (the
+                // directory's copy holds it damaged too), told now: the
+                // copy with writes held sees only slots that changed.
+                let reported = reported.into_inner();
+                for account in scanned.iter().flatten() {
+                    if let Some(n) = keys.slot_number(*account) {
+                        if !reported.contains(&n) {
+                            out.slot_damaged(&path, n, false);
+                        }
+                    }
+                }
+            }
+            // Sealed: no key to check the slots with.
+            Err(Error::Sealed) => {
+                out.keys(&path, &|old| {
+                    datakeys::sealed_copy(&path, old).map(|b| (b, Vec::new()))
+                })?;
+            }
+            Err(e) => return Err(e),
+        }
         crate::engine::dump_store(&self.accounts, &self.dir, out)
+    }
+
+    fn backup_check(&self, out: &dyn crate::engine::BackupSink) -> Result<()> {
+        // Only a sealed copy refuses; unsealed, every slot is checked by key.
+        match self.unsealed() {
+            Err(Error::Sealed) => {}
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let path = self.dir.parent().unwrap_or(&self.dir).join(KEYS_FILE);
+        if !path.exists() {
+            return Ok(());
+        }
+        let old = out.backed_up(&path)?;
+        datakeys::sealed_copy(&path, old.as_deref()).map(drop)
     }
 
     fn dumps_live(&self) -> bool {
@@ -4113,6 +4628,13 @@ pub(crate) struct AuthStaged<'e> {
     /// whose data key a later erasure destroyed reads as gone, as the
     /// erasure will leave it.
     replaying: bool,
+    /// While replaying: the accounts with a change that could not be read,
+    /// not erased later in the commits staged so far, each with the last
+    /// commit that holds such a change.
+    /// The flag: whether the account is there at the restore point. One made
+    /// later refuses nothing, but a restore to a later point would meet its
+    /// change.
+    unapplied: Vec<(AccountId, Seq, bool)>,
     /// Identifiers this work removed.
     removed: HashSet<[u8; 32]>,
     /// The role policy as this work left it.
@@ -4151,6 +4673,7 @@ impl<'e> AuthStaged<'e> {
             raised: HashMap::new(),
             updated: HashMap::new(),
             replaying: false,
+            unapplied: Vec::new(),
             removed: HashSet::new(),
             policy: None,
             serializable: false,
@@ -4514,6 +5037,24 @@ fn seal_with(key: &[u8; 32], id: u32, store_key: &[u8], plain: &[u8]) -> Result<
 }
 
 /// The id of the key a sealed value names.
+/// Whether an account record is sealed under the account's data key (not
+/// plain, and not under the file key as records from before 0.5 are).
+fn needs_data_key(value: &[u8]) -> bool {
+    value.first() == Some(&VALUE_SEALED) && key_id(value).is_ok_and(|id| id == DATA_KEY_ID)
+}
+
+/// What a second factor whose data key is missing answers.
+const MISSING_KEY_TOTP: &str =
+    "a second factor record whose data key is missing (the data key file is damaged)";
+
+/// What recovery codes whose data key is missing answer.
+const MISSING_KEY_RECOVERY: &str =
+    "recovery codes whose data key is missing (the data key file is damaged)";
+
+/// What a damaged slot of the data key file answers.
+const SLOT_DAMAGED: &str = "a slot of the data key file (damaged: keep the database running, do \
+     not re-key, and do not replace the file; see docs/RECOVERY.md)";
+
 fn key_id(value: &[u8]) -> Result<u32> {
     let corrupt = || Error::corrupt("a sealed account record", 0);
     let rest = value.strip_prefix(&[VALUE_SEALED]).ok_or_else(corrupt)?;
@@ -4720,10 +5261,9 @@ impl Throttle {
     }
 }
 
-/// The wrong second-factor codes of one account. Without `totp` no code is
-/// counted, and only lock-outs read back from a checkpoint are held.
+/// The wrong second-factor codes of one account: TOTP codes and (since
+/// 0.9.56) recovery codes.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "totp"), allow(dead_code))]
 struct CodeThrottle {
     /// Wrong codes since the last accepted one (or the last lock-out).
     count: u32,
@@ -4735,7 +5275,6 @@ struct CodeThrottle {
     until: u64,
 }
 
-#[cfg(feature = "totp")]
 impl CodeThrottle {
     /// Still meaningful at `now`: a day still counting or a lock-out in
     /// force. A count since the last accepted code is kept while its day
@@ -4747,9 +5286,20 @@ impl CodeThrottle {
 
 /// Whether `session`, last used at `seen`, is still in time at `now`: before
 /// its absolute expiry and within its idle limit. The one rule `validate` and
-/// `rotate` share.
+/// `rotate` share. A last use after `now` counts as now:
+/// `SessionTable::get_seen_at` moves it back.
 fn in_time(session: &Session, seen: u64, now: u64) -> bool {
-    now < session.expires_ms && (session.idle_ms == 0 || now.saturating_sub(seen) < session.idle_ms)
+    now < session.expires_ms && (session.idle_ms == 0 || now - seen.min(now) < session.idle_ms)
+}
+
+/// An identifier row naming an account whose sealed record does not list
+/// the identifier.
+/// What [`identifier_mismatch`] names.
+const IDENTIFIER_MISMATCH: &str =
+    "an identifier record (it names an account that does not list it)";
+
+fn identifier_mismatch() -> Error {
+    Error::corrupt(IDENTIFIER_MISMATCH, 0)
 }
 
 /// The mark of a stored credential: whether it is still the one a check
@@ -5340,7 +5890,18 @@ impl AuthTx<'_, '_> {
     /// erasures, removed identifiers, revoked API keys, removed devices,
     /// and from a replaced account record its password and a standing that
     /// blocks. Everything else in it is left out.
-    pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
+    ///
+    /// Answers the accounts with a change in these commits so far that
+    /// could not be read (their data key slot in the backup's copy is
+    /// damaged or missing) and that no erasure later in them has removed,
+    /// each with the last commit that holds such a change. The caller
+    /// refuses the open while any is left once every commit is staged
+    /// ([`Error::RestoreRefused`]).
+    pub(crate) fn reapply(
+        &mut self,
+        seq: Seq,
+        section: &Section<'_>,
+    ) -> Result<Vec<(AccountId, Seq, bool)>> {
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.reapply(seq, section),
             #[cfg(feature = "split-auth")]
@@ -5618,11 +6179,13 @@ impl AuthTx<'_, '_> {
 
     /// Make a challenge to sign in with a passkey: give it to
     /// `navigator.credentials.get`, then pass what it returns to
-    /// [`Auth::verify_passkey`].
+    /// [`Auth::verify_passkey`]. It works once, within five minutes, and
+    /// stages nothing: a challenge is not stored, so asking for many fills
+    /// nothing.
     ///
     /// # Errors
     ///
-    /// [`Error::Busy`] when the session table is full.
+    /// [`Error::Sealed`] while the database is sealed.
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn passkey_sign_in(&mut self) -> Result<passkey::PasskeyChallenge> {
@@ -5778,15 +6341,29 @@ impl AuthTx<'_, '_> {
     /// otherwise. Two uses of one code at once give `true` to one. Sign the
     /// account in, or let it set a new password, only on `true`.
     ///
+    /// Since 0.9.56 a refused code counts as a wrong second-factor code (the
+    /// count TOTP codes share): enough of them lock the account's codes out
+    /// for the realm's lock-out time, and then every code is refused
+    /// unchecked. A new password ends that lock-out and keeps the day's
+    /// count: 30 wrong codes a day, and one more for each reset after
+    /// them. Ask for the account's password before taking a code, so a
+    /// reset by email alone buys no guesses. Each refusal raises
+    /// [`SecurityEvent::RecoveryCodeFailed`] once the commit lands.
+    ///
     /// # Errors
     ///
     /// Only storage errors.
     pub fn use_recovery_code(&mut self, account: AccountId, code: &str) -> Result<bool> {
-        match &mut *self.part {
+        let used = match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.use_recovery_code(account, code),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.use_recovery_code(account, code),
+        }?;
+        if !used {
+            self.security
+                .push(SecurityEvent::RecoveryCodeFailed { account });
         }
+        Ok(used)
     }
 
     /// Make an API key for `account`: a credential for a program, with
@@ -5877,6 +6454,21 @@ impl AuthTx<'_, '_> {
 }
 
 impl LocalTx<'_, '_> {
+    /// True when `account` is in the store and this work has not erased
+    /// it: a key, device, or token made after an erasure in the same commit
+    /// is refused as for any missing account.
+    fn live_account(&self, account: AccountId) -> Result<bool> {
+        Ok(!self.erased_here(account) && self.staged.engine.account_exists(account)?)
+    }
+
+    /// True when this work erases `account`.
+    fn erased_here(&self, account: AccountId) -> bool {
+        self.staged
+            .ops
+            .iter()
+            .any(|op| matches!(op, StagedOp::EraseAccount { account: a, .. } if *a == account))
+    }
+
     fn create_account(&mut self, identifier: &str, password: &HashedPassword) -> Result<AccountId> {
         let engine = self.staged.engine;
         let normalized = normalize_identifier(identifier)?;
@@ -6073,7 +6665,7 @@ impl LocalTx<'_, '_> {
         if !self.staged.accounts.contains(&account)
             && !{
                 self.staged.note(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -6187,7 +6779,7 @@ impl LocalTx<'_, '_> {
         if !self.staged.accounts.contains(&account)
             && !{
                 self.staged.note(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -6287,7 +6879,7 @@ impl LocalTx<'_, '_> {
                     && {
                         self.staged
                             .note(account_key(engine.collection, session.account));
-                        engine.account_exists(session.account)
+                        self.live_account(session.account)
                     }? =>
             {
                 session.account
@@ -6487,7 +7079,7 @@ impl LocalTx<'_, '_> {
         if !self.staged.accounts.contains(&account)
             && !{
                 self.staged.note(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -6522,7 +7114,7 @@ impl LocalTx<'_, '_> {
             .transpose()?
             .and_then(|digest| {
                 self.staged.note(session_key(&digest));
-                match engine.sessions.get_seen(&digest) {
+                match engine.sessions.get_seen_at(&digest, now) {
                     Some((Slot::Live(session), seen, _))
                         if in_time(&session, seen, now)
                             && session.epoch == self.epoch(session.account)
@@ -6629,10 +7221,32 @@ impl LocalTx<'_, '_> {
         if self.staged.accounts.contains(&account) {
             return Err(Error::invalid("account", "created in this transaction"));
         }
-        let Some(record) = self.record(account)? else {
-            return Err(Error::invalid("account", "no such account"));
+        // A record whose data key is lost can never be read again, and is
+        // still erased, by id: its identifier rows are found by reading
+        // them all, as the record that lists them cannot be opened.
+        let identifiers: Vec<[u8; 32]> = match self.record(account) {
+            // Only the entries that name this account: a database 0.9.55
+            // restored without the record's data key may hold a record that
+            // still lists an identifier another account has taken since (at
+            // most five reads).
+            Ok(Some(record)) => {
+                let mut naming = Vec::with_capacity(record.identifiers.len() + 1);
+                for digest in record.all_identifiers() {
+                    if self.index_owner(digest)? == Some(account) {
+                        naming.push(*digest);
+                    }
+                }
+                naming
+            }
+            Ok(None) => return Err(Error::invalid("account", "no such account")),
+            Err(err) if err.is_corrupt() => {
+                if !engine.key_lost(account)? {
+                    return Err(err);
+                }
+                engine.identifiers_naming(account)?
+            }
+            Err(err) => return Err(err),
         };
-        let identifiers: Vec<[u8; 32]> = record.all_identifiers().copied().collect();
         // Nothing else this work staged for the account lands.
         self.staged.ops.retain(|op| match op {
             StagedOp::IssueSession { session, .. } => session.account != account,
@@ -6673,7 +7287,8 @@ impl LocalTx<'_, '_> {
         Ok(())
     }
 
-    fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<()> {
+    /// See [`AuthTx::reapply`].
+    fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Vec<(AccountId, Seq, bool)>> {
         let engine = self.staged.engine;
         self.staged.replaying = true;
         let plain;
@@ -6724,11 +7339,33 @@ impl LocalTx<'_, '_> {
                 } => self.unlink_if_present(digest)?,
                 Op::UpdateAccount { account, value, .. } => {
                     let key = account_key(engine.collection, account);
-                    let (Some(later), Some(now)) = (
-                        engine.decode_account(account, &key, value)?,
-                        self.record(account)?,
-                    ) else {
-                        continue;
+                    let read = match engine.decode_account(account, &key, value) {
+                        Ok(later) => self.record(account).map(|now| (later, now)),
+                        Err(err) => Err(err),
+                    };
+                    let (later, now) = match read {
+                        Ok((Some(later), Some(now))) => (later, now),
+                        Err(err) if !err.is_corrupt() => return Err(err),
+                        // Either record cannot be read: its data key is gone
+                        // (erased later in these commits), lost, or damaged.
+                        // What changed cannot be told: it may have been a
+                        // block, a new password, or a lost role, and the
+                        // record would stay as at the restore point. The
+                        // account is noted, and the open is refused once
+                        // every commit is staged, unless an erasure later in
+                        // them removes it (`erase_if_present`). This holds
+                        // whatever key the record at the restore point is
+                        // under: a change since 0.5 is always under the data
+                        // key.
+                        _ => {
+                            let live = self.live_account(account)?;
+                            let unapplied = &mut self.staged.unapplied;
+                            match unapplied.iter_mut().find(|(a, _, _)| *a == account) {
+                                Some((_, last, _)) => *last = seq,
+                                None => unapplied.push((account, seq, live)),
+                            }
+                            continue;
+                        }
                     };
                     let blocks = later.standing.blocked_until(now_ms()).is_some()
                         && later.standing != now.standing;
@@ -6806,11 +7443,27 @@ impl LocalTx<'_, '_> {
                 // later is never given back.
                 Op::PutRecovery { account, value, .. } => {
                     let key = recovery_key(engine.collection, account);
-                    let later = match engine.open_private(account, &key, value)? {
-                        Some(plain) => recovery::decode(&plain)?,
-                        None => Vec::new(),
+                    // Stored but unreadable now: its data key is gone (the
+                    // account is erased later in these commits) or its slot
+                    // is damaged. Which codes were used cannot be told, so
+                    // none is kept: a used code must not work again once
+                    // the slot is repaired. The account makes new ones.
+                    let now = match engine.recovery_digests(account) {
+                        Err(err) if err.is_corrupt() => {
+                            self.staged.note(recovery_conflict(&account));
+                            self.stage_recovery_cleared(account)?;
+                            continue;
+                        }
+                        now => now?,
                     };
-                    let now = engine.recovery_digests(account)?;
+                    let later = match engine.open_private(account, &key, value) {
+                        Ok(Some(plain)) => recovery::decode(&plain)?,
+                        Ok(None) => Vec::new(),
+                        // Its codes open now and the later set does not:
+                        // none of them is kept.
+                        Err(err) if err.is_corrupt() => Vec::new(),
+                        Err(err) => return Err(err),
+                    };
                     let kept: Vec<[u8; 32]> =
                         now.iter().copied().filter(|d| later.contains(d)).collect();
                     if kept.len() != now.len() {
@@ -6821,21 +7474,37 @@ impl LocalTx<'_, '_> {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(self.staged.unapplied.clone())
     }
 
     /// Erase `account` again after a restore, when the restored stores
     /// still hold it. Its record usually cannot be opened then: the erasure
     /// destroyed its data key, and the restored key file (copied after the
-    /// erasure) no longer holds it. So whether it is there is decided by its
-    /// row, not its record, and its identifiers come from the logged
-    /// erasure (those the index still points at it). Staging the same operations as [`erase_account`](Self::erase_account)
-    /// removes everything that gave access: the record, identifiers,
+    /// erasure) no longer holds it, or its slot there is damaged. So whether
+    /// it is there is decided by its row, not its record, and its
+    /// identifiers come from the logged erasure (those the index still
+    /// points at it). Staging the same operations as
+    /// [`erase_account`](Self::erase_account) removes everything that gave
+    /// access: the record, identifiers,
     /// passkeys, remembered devices, second factors, recovery codes, and API
     /// keys, and the erased epoch ends every session.
     fn erase_if_present(&mut self, account: AccountId, identifiers: Vec<[u8; 32]>) -> Result<()> {
-        if self.record(account)?.is_some() {
-            return self.erase_account(account);
+        // A change earlier in these commits that could not be read (its key
+        // is gone because of this erasure) does not refuse the open: the
+        // erasure removes everything the change could have touched.
+        self.staged.unapplied.retain(|(a, _, _)| *a != account);
+        // A sign-out everywhere earlier in these commits is replaced: the
+        // erasure ends every session, and they read as erased.
+        self.staged
+            .ops
+            .retain(|op| !matches!(op, StagedOp::RaiseEpoch { account: a, .. } if *a == account));
+        let _ = self.staged.raised.remove(&account);
+        match self.record(account) {
+            Ok(Some(_)) => return self.erase_account(account),
+            Ok(None) => {}
+            // Its slot damaged: erased by its row, as one whose key is gone.
+            Err(err) if err.is_corrupt() => {}
+            Err(err) => return Err(err),
         }
         let engine = self.staged.engine;
         let key = account_key(engine.collection, account);
@@ -6883,8 +7552,9 @@ impl LocalTx<'_, '_> {
     /// restore: it was removed after the restore point. Kept when it is the
     /// only identifier the account had at the point (it had another by the
     /// time it was removed). When the account's record cannot be opened
-    /// (an erasure later in the log destroyed its data key), only the index
-    /// entry goes, so the identifier is free again.
+    /// (an erasure later in the log destroyed its data key, or its slot is
+    /// damaged), only the index entry goes, so the identifier is free
+    /// again.
     fn unlink_if_present(&mut self, digest: [u8; 32]) -> Result<()> {
         let engine = self.staged.engine;
         if self.staged.removed.contains(&digest) {
@@ -6893,11 +7563,18 @@ impl LocalTx<'_, '_> {
         let Some(owner) = engine.account_for(&digest)? else {
             return Ok(());
         };
-        if self.record(owner)?.is_some() {
-            return match self.remove_digest(owner, digest) {
-                Ok(_) | Err(Error::Invalid { .. }) => Ok(()),
-                Err(err) => Err(err),
-            };
+        match self.record(owner) {
+            Ok(Some(_)) => {
+                return match self.remove_digest(owner, digest) {
+                    Ok(_) | Err(Error::Invalid { .. }) => Ok(()),
+                    Err(err) => Err(err),
+                };
+            }
+            Ok(None) => {}
+            // Its slot damaged: only the index entry goes, as for one whose
+            // key is gone.
+            Err(err) if err.is_corrupt() => {}
+            Err(err) => return Err(err),
         }
         let _ = self.staged.identifiers.remove(&digest);
         let _ = self.staged.removed.insert(digest);
@@ -6913,6 +7590,10 @@ impl LocalTx<'_, '_> {
     }
 
     fn record(&self, account: AccountId) -> Result<Option<AccountRecord>> {
+        // Erased by this work: gone for what it stages after.
+        if self.erased_here(account) {
+            return Ok(None);
+        }
         if let Some(record) = self.staged.updated.get(&account) {
             return Ok(Some(record.clone()));
         }
@@ -7089,6 +7770,29 @@ impl LocalTx<'_, '_> {
         self.remove_digest(account, digest)
     }
 
+    /// The account the index entry of identifier `digest` names, as this
+    /// work leaves it: what it staged for the digest, else the store (read
+    /// as a conflict).
+    fn index_owner(&self, digest: &[u8; 32]) -> Result<Option<AccountId>> {
+        for op in self.staged.ops.iter().rev() {
+            match op {
+                StagedOp::SetIdentifier {
+                    digest: d, account, ..
+                } if d == digest => return Ok(*account),
+                StagedOp::CreateAccount {
+                    digest: d, account, ..
+                } if d == digest => return Ok(Some(*account)),
+                StagedOp::EraseAccount { identifiers, .. } if identifiers.contains(digest) => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        let engine = self.staged.engine;
+        self.staged.note(identifier_key(engine.collection, digest));
+        engine.account_for(digest)
+    }
+
     /// Take the identifier digest `digest` off `account`. `false` when the
     /// account does not have it.
     fn remove_digest(&mut self, account: AccountId, digest: [u8; 32]) -> Result<bool> {
@@ -7110,6 +7814,15 @@ impl LocalTx<'_, '_> {
             }
             Ok(())
         })?;
+        // The index entry goes only while it names this account: a database
+        // 0.9.55 restored without the record's data key may hold a record
+        // that still lists an identifier another account has taken since.
+        if self
+            .index_owner(&digest)?
+            .is_some_and(|owner| owner != account)
+        {
+            return Ok(true);
+        }
         let _ = self.staged.identifiers.remove(&digest);
         let _ = self.staged.removed.insert(digest);
         self.staged
@@ -7161,7 +7874,7 @@ impl LocalTx<'_, '_> {
     #[cfg(feature = "totp")]
     fn add_totp(&mut self, account: AccountId) -> Result<totp::TotpEnrollment> {
         let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        if !self.staged.accounts.contains(&account) && !self.live_account(account)? {
             return Err(Error::invalid("account", "no such account"));
         }
         self.staged.note(totp_conflict(&account));
@@ -7293,16 +8006,73 @@ impl LocalTx<'_, '_> {
 
     #[cfg(feature = "passkey")]
     fn passkey_registration(&mut self, account: AccountId) -> Result<passkey::PasskeyChallenge> {
-        let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        if !self.staged.accounts.contains(&account) && !self.live_account(account)? {
             return Err(Error::invalid("account", "no such account"));
         }
         self.passkey_challenge(PASSKEY_REGISTRATION_PAYLOAD, account)
     }
 
+    /// A sign-in challenge that takes no place in the session table:
+    /// 12 random bytes, the second it was made in (4 bytes), and a tag of
+    /// both under the realm's sign-in key (16 bytes). Anyone may ask for
+    /// one, so none is kept: asking for many takes no room. Its use is
+    /// recorded when it is redeemed.
     #[cfg(feature = "passkey")]
     fn passkey_sign_in(&mut self) -> Result<passkey::PasskeyChallenge> {
-        self.passkey_challenge(PASSKEY_SIGN_IN_PAYLOAD, AccountId::from_bytes([0; 16]))
+        let engine = self.staged.engine;
+        let random =
+            crypt_io::generate_key().map_err(|e| Error::storage("drawing random bytes", e))?;
+        let mut head = [0u8; 16];
+        head[..12].copy_from_slice(&random[..12]);
+        // Seconds since 1970 fit 4 bytes until 2106.
+        head[12..].copy_from_slice(&((now_ms() / 1000) as u32).to_le_bytes());
+        let tag = engine.sign_in_tag(&head)?;
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes[..16].copy_from_slice(&head);
+        bytes[16..].copy_from_slice(&tag);
+        Ok(passkey::PasskeyChallenge { bytes })
+    }
+
+    /// Redeem a sign-in challenge: `false` unless this realm made it within
+    /// its five minutes and it was not redeemed before. The use is recorded
+    /// in the commit, as a revoked entry of its digest in the session
+    /// table: it holds across a restart, two uses at once conflict, and it
+    /// needs no new form on disk. A full table answers `Busy`, as an issue
+    /// does. A challenge made before 0.9.56 is redeemed from the table.
+    #[cfg(feature = "passkey")]
+    fn redeem_sign_in_challenge(&mut self, challenge: &[u8; 32]) -> Result<bool> {
+        let engine = self.staged.engine;
+        let now = now_ms();
+        // Sealed, no challenge redeems; the commit is refused anyway.
+        match engine.sign_in_challenge_fresh(challenge, now) {
+            Ok(Some(true)) => {}
+            Ok(None) => {
+                return Ok(self
+                    .redeem_passkey_challenge(challenge, PASSKEY_SIGN_IN_PAYLOAD)
+                    .is_some());
+            }
+            Ok(Some(false)) | Err(_) => return Ok(false),
+        }
+        let digest = engine.single_use_digest(challenge)?;
+        self.staged.note(session_key(&digest));
+        let staged = self
+            .staged
+            .ops
+            .iter()
+            .any(|op| matches!(op, StagedOp::RevokeSession { digest: d, .. } if *d == digest));
+        if staged || engine.sessions.get(&digest).is_some() {
+            return Ok(false);
+        }
+        if engine.sessions.len() + self.staged.issued.len() >= engine.max_sessions {
+            return Err(table_full());
+        }
+        self.staged.writes.push(session_key(&digest));
+        self.staged.ops.push(StagedOp::RevokeSession {
+            digest,
+            reason: RevokeReason::Revoked,
+            at_ms: now,
+        });
+        Ok(true)
     }
 
     #[cfg(feature = "passkey")]
@@ -7365,7 +8135,7 @@ impl LocalTx<'_, '_> {
                 self.staged
                     .writes
                     .push(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -7459,6 +8229,11 @@ impl LocalTx<'_, '_> {
         {
             return Ok(None);
         }
+        if assertion.credential_id.len() > passkey::MAX_CREDENTIAL_ID
+            || assertion.signature.len() > passkey::MAX_SIGNATURE
+        {
+            return Ok(None);
+        }
         let digest = engine.passkey_digest(assertion.credential_id)?;
         self.staged.note(passkey_conflict(&digest));
         let Some(mut record) = engine.passkey_record(&digest)? else {
@@ -7478,10 +8253,7 @@ impl LocalTx<'_, '_> {
         {
             return Ok(None);
         }
-        if self
-            .redeem_passkey_challenge(&challenge, PASSKEY_SIGN_IN_PAYLOAD)
-            .is_none()
-        {
+        if !self.redeem_sign_in_challenge(&challenge)? {
             return Ok(None);
         }
         let account = record.account;
@@ -7540,7 +8312,7 @@ impl LocalTx<'_, '_> {
 
     fn new_recovery_codes(&mut self, account: AccountId) -> Result<recovery::RecoveryCodes> {
         let engine = self.staged.engine;
-        if !self.staged.accounts.contains(&account) && !engine.account_exists(account)? {
+        if !self.staged.accounts.contains(&account) && !self.live_account(account)? {
             return Err(Error::invalid("account", "no such account"));
         }
         let mut codes = Vec::with_capacity(recovery::COUNT);
@@ -7556,7 +8328,14 @@ impl LocalTx<'_, '_> {
 
     fn use_recovery_code(&mut self, account: AccountId, code: &str) -> Result<bool> {
         let engine = self.staged.engine;
+        let key = *account.as_bytes();
+        let now = now_ms();
+        // Locked out by wrong codes: none is checked.
+        if engine.code_locked_until(key, now).is_some() {
+            return Ok(false);
+        }
         let Some(symbols) = recovery::normalize(code) else {
+            let _ = engine.count_code_failure(key, now);
             return Ok(false);
         };
         let digest = engine.recovery_digest(account, &symbols[..])?;
@@ -7582,9 +8361,12 @@ impl LocalTx<'_, '_> {
         // Keyed digests: comparing them reveals nothing of the code.
         digests.retain(|d| *d != digest);
         if digests.len() == before {
+            let _ = engine.count_code_failure(key, now);
             self.staged.writes.push(recovery_conflict(&account));
             return Ok(false);
         }
+        // An accepted code, as with TOTP: the count starts again.
+        engine.clear_code_failures(key);
         self.stage_recovery(account, &digests, true)?;
         Ok(true)
     }
@@ -7611,6 +8393,27 @@ impl LocalTx<'_, '_> {
         Ok(())
     }
 
+    /// Stage `account`'s recovery codes as none, without its data key: the
+    /// empty set is sealed under the file key, as records from before 0.5
+    /// are, so nothing is made for an account whose key is gone or damaged.
+    /// For a restore's replay, when its stored codes cannot be read.
+    fn stage_recovery_cleared(&mut self, account: AccountId) -> Result<()> {
+        let engine = self.staged.engine;
+        let key = recovery_key(engine.collection, account);
+        let value = self
+            .staged
+            .keys()?
+            .seal_file(&key, &recovery::encode(&[]))?;
+        self.staged.writes.push(recovery_conflict(&account));
+        self.staged.ops.push(StagedOp::PutRecovery {
+            account,
+            used: true,
+            value,
+            at_ms: now_ms(),
+        });
+        Ok(())
+    }
+
     fn create_api_key(
         &mut self,
         account: AccountId,
@@ -7627,7 +8430,7 @@ impl LocalTx<'_, '_> {
                 self.staged
                     .writes
                     .push(account_key(engine.collection, account));
-                engine.account_exists(account)
+                self.live_account(account)
             }?
         {
             return Err(Error::invalid("account", "no such account"));
@@ -7788,6 +8591,20 @@ impl Auth<'_> {
         self.engine
     }
 
+    /// `result`, after raising [`SecurityEvent::IdentifierMismatch`] for
+    /// the owner when it refuses an identifier row that names an account
+    /// not listing it: the caller sees only the error.
+    fn noticed<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(Error::Corrupt { what, .. } | Error::Unreadable { what, .. }) = &result {
+            if *what == IDENTIFIER_MISMATCH {
+                self.db
+                    .observers()
+                    .security(SecurityEvent::IdentifierMismatch);
+            }
+        }
+        result
+    }
+
     /// The realm this handle acts on.
     pub(crate) fn collection(&self) -> u32 {
         self.engine.collection()
@@ -7819,7 +8636,7 @@ impl Auth<'_> {
     ///
     /// # Errors
     ///
-    /// - [`Error::Corrupt`] when the chain does not verify.
+    /// - [`Error::Unreadable`] when the chain does not verify.
     /// - [`Error::Invalid`] with split auth when the export would be over
     ///   16 MiB (about 200,000 events): export the range in parts. With
     ///   split auth the auth process makes and signs the export, and this
@@ -8356,8 +9173,8 @@ impl Auth<'_> {
         })
     }
 
-    /// Make a passkey sign-in challenge in its own commit. See
-    /// [`AuthTx::passkey_sign_in`].
+    /// Make a passkey sign-in challenge. See [`AuthTx::passkey_sign_in`]:
+    /// it stages nothing, so the commit writes nothing.
     ///
     /// # Errors
     ///
@@ -8381,7 +9198,9 @@ impl Auth<'_> {
     ///
     /// # Errors
     ///
-    /// The errors of [`Database::commit`].
+    /// - [`Error::Busy`] when the session table has no room for the
+    ///   challenge's record of its use or for the session.
+    /// - The errors of [`Database::commit`].
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn verify_passkey(
@@ -8681,6 +9500,14 @@ impl Auth<'_> {
         identifier: &str,
         password: &str,
     ) -> Result<(PasswordCheck, Option<PasswordMark>)> {
+        self.noticed(self.verify_password_checked(identifier, password))
+    }
+
+    fn verify_password_checked(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordCheck, Option<PasswordMark>)> {
         let engine = self.engine();
         match engine.check(identifier, password)? {
             Checked::Verified(mark) => {
@@ -8738,7 +9565,7 @@ impl Auth<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] when the record fails its check, and storage
+    /// [`Error::Unreadable`] when the record fails its check, and storage
     /// errors.
     pub fn standing(&self, account: AccountId) -> Result<Option<Standing>> {
         Ok(self
@@ -8816,6 +9643,15 @@ impl Auth<'_> {
         purpose: Purpose,
         ttl: Duration,
     ) -> Result<Option<Token>> {
+        self.noticed(self.single_use_token_checked(identifier, purpose, ttl))
+    }
+
+    fn single_use_token_checked(
+        &self,
+        identifier: &str,
+        purpose: Purpose,
+        ttl: Duration,
+    ) -> Result<Option<Token>> {
         // Checked first, so a bad `ttl` answers alike for every identifier.
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         if ttl_ms == 0 || ttl_ms > MAX_SINGLE_USE_MS {
@@ -8853,13 +9689,48 @@ impl Auth<'_> {
             .commit(|tx| tx.auth_of(self.engine.collection()).redeem(token, purpose))
     }
 
+    /// Put back the data key of `account` from the backup at `backup`,
+    /// when its slot in the data key file is damaged (0.9.56; see
+    /// `docs/RECOVERY.md`, "A damaged slot in the data key file"). Returns
+    /// the slot's number. The backup must be one taken since the last
+    /// re-key, while the slot was whole (any backup taken before the
+    /// damage).
+    ///
+    /// Before anything is written it checks that the backup's slot names
+    /// `account` and opens under the current file key, that the live slot
+    /// of that number is damaged (it does not open), and that no other
+    /// live slot names `account`. Only that slot is written; it is synced
+    /// and read back. Nothing else is taken from the backup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] (`data key slot`) when a check fails, naming
+    /// which; with split auth, open the database without it to repair;
+    /// [`Error::Sealed`] while sealed; storage errors.
+    pub fn repair_data_key_slot(
+        &self,
+        account: AccountId,
+        backup: impl AsRef<std::path::Path>,
+    ) -> Result<u32> {
+        match self.engine {
+            AuthRef::Local(engine) => {
+                engine.repair_data_key_slot(account, self.db.path(), backup.as_ref())
+            }
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(_) => Err(Error::invalid(
+                "data key slot",
+                "repaired with the database opened without split auth",
+            )),
+        }
+    }
+
     /// The account, or `None` when it does not exist: its standing (as
     /// [`standing`](Self::standing) reads it), when it was created, and its
     /// roles. Never a credential or an identifier.
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] when the record fails its check, and storage
+    /// [`Error::Unreadable`] when the record fails its check, and storage
     /// errors.
     pub fn account(&self, account: AccountId) -> Result<Option<Account>> {
         Ok(self
@@ -9038,7 +9909,7 @@ impl Auth<'_> {
     /// [`Error::Invalid`] when a name breaks its rule (see
     /// [`AuthTx::link_external`]); [`Error::KeyUnavailable`] while sealed.
     pub fn find_external(&self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
-        self.engine().account_external(provider, subject)
+        self.noticed(self.engine().account_external(provider, subject))
     }
 }
 
@@ -9142,6 +10013,73 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record that lists an identifier whose index entry is gone, as a
+    /// database 0.9.55 restored without the record's data key holds after
+    /// the account took that identifier off later. Another account signs
+    /// up with it; the first then removing it, or being erased, leaves the
+    /// other its identifier.
+    #[test]
+    fn test_a_stale_identifier_never_takes_another_accounts() {
+        const PASSWORD: &str = "correct horse battery staple";
+        for erase in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("nex-db-stale-{}", id_forge::ulid::Ulid::new()));
+            let db = crate::Database::open(&dir).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+            db.auth().add_identifier(ann, "shared@example.com").unwrap();
+            // Only the index entry goes; the record still lists it.
+            db.commit(|tx| {
+                let auth = tx.auth();
+                #[cfg(not(feature = "split-auth"))]
+                let AuthPart::Local(staged) = &mut *auth.part;
+                #[cfg(feature = "split-auth")]
+                let AuthPart::Local(staged) = &mut *auth.part else {
+                    unreachable!("embedded auth");
+                };
+                let normalized = normalize_identifier("shared@example.com")?;
+                let digest = staged.engine.identifier_digest(&normalized)?;
+                staged
+                    .writes
+                    .push(identifier_key(staged.engine.collection, &digest));
+                staged.ops.push(StagedOp::SetIdentifier {
+                    digest,
+                    account: None,
+                    at_ms: now_ms(),
+                });
+                Ok(())
+            })
+            .unwrap();
+            let zoe = db.auth().sign_up("shared@example.com", PASSWORD).unwrap();
+            if erase {
+                db.auth().erase_account(ann).unwrap();
+            } else {
+                assert!(
+                    db.auth()
+                        .remove_identifier(ann, "shared@example.com")
+                        .unwrap()
+                );
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    db.auth().verify_password("shared@example.com", PASSWORD),
+                    Ok(PasswordCheck::Verified(a)) if a == zoe
+                ));
+                assert!(matches!(
+                    db.auth().sign_up("shared@example.com", PASSWORD),
+                    Err(Error::AlreadyExists { .. })
+                ));
+            }
+            drop(db);
+            let db = crate::Database::open(&dir).unwrap();
+            assert!(matches!(
+                db.auth().verify_password("shared@example.com", PASSWORD),
+                Ok(PasswordCheck::Verified(a)) if a == zoe
+            ));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     thread_local! {
         /// Run by [`KeySlot::switch`] on this thread between the move of
@@ -9422,7 +10360,7 @@ mod tests {
     fn test_decode_ops_unknown_op_is_corrupt() {
         assert!(matches!(
             decode_ops(1, &[0xEE]),
-            Err(Error::Corrupt { at: 1, .. })
+            Err(Error::Unreadable { at: 1, .. })
         ));
     }
 
@@ -9507,7 +10445,7 @@ mod tests {
         let wrong = enc(8, 1, None);
         assert!(matches!(
             open(&wrong, 6, &new_section),
-            Err(Error::Corrupt { .. })
+            Err(Error::Unreadable { .. })
         ));
     }
 
@@ -9524,7 +10462,7 @@ mod tests {
                 &current,
                 None
             ),
-            Err(Error::Corrupt { .. })
+            Err(Error::Unreadable { .. })
         ));
         assert!(matches!(
             key_of(id, FILE_KEY_ID, 4, &current, None),
@@ -10067,6 +11005,338 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A last use after now (the clock went forward, then back) counts as
+    /// now and is moved back by the read, so the idle limit runs from now;
+    /// and the longest idle limit still makes a session that is listed and
+    /// can be ended by its id.
+    #[test]
+    fn test_a_last_use_after_now_is_moved_back_on_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-idle-ahead-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::open(&dir).unwrap();
+            let pw = db.auth().hash_password("pw").unwrap();
+            let ann = db.auth().create_account("ann@example.com", &pw).unwrap();
+            #[allow(irrefutable_let_patterns)]
+            let AuthRef::Local(engine) = db.auth().engine else {
+                unreachable!("an embedded database")
+            };
+            let spec = SessionSpec::web().idle(Duration::from_secs(60));
+            let token = db.auth().issue_session(ann, spec).unwrap();
+            let digest = engine
+                .token_digest(&token::parse(token.as_str()).unwrap())
+                .unwrap();
+            let (_, _, place) = engine.sessions.get_seen(&digest).unwrap();
+            // Used while the clock read an hour ahead.
+            engine.sessions.touch(place, now_ms() + 3_600_000);
+            assert!(matches!(
+                db.auth().validate(&token).unwrap(),
+                Validation::Valid(_)
+            ));
+            let (Slot::Live(session), seen, _) = engine.sessions.get_seen(&digest).unwrap() else {
+                panic!("a live session");
+            };
+            let now = now_ms();
+            assert!(seen <= now);
+            assert!(in_time(&session, seen, now + 59_000));
+            assert!(!in_time(&session, seen, now + 61_000));
+
+            let lasting = SessionSpec::web().idle(Duration::MAX);
+            let _kept = db.auth().issue_session(ann, lasting).unwrap();
+            let listed = db.auth().sessions(ann).unwrap();
+            assert_eq!(listed.len(), 2);
+            for info in listed {
+                assert!(db.auth().revoke_session(ann, info.id()).unwrap());
+            }
+            assert!(db.auth().sessions(ann).unwrap().is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An account from before 0.5 (its record under the file key) with a
+    /// ban or a new password after the restore point: a change since 0.5
+    /// is sealed under the data key, so with the account's slot damaged in
+    /// the backup the open is refused, and with the slot whole the change
+    /// is applied. Never the record as it was at the point.
+    #[test]
+    fn test_a_record_under_the_file_key_takes_its_later_change_or_refuses() {
+        for whole in [false, true] {
+            for ban in [true, false] {
+                let root = std::env::temp_dir().join(format!(
+                    "nex-db-file-key-restore-{}-{}",
+                    std::process::id(),
+                    id_forge::ulid::Ulid::new()
+                ));
+                let (password, later) = ("a long password", "a later password");
+                let (backup, into) = (root.join("backup"), root.join("restored"));
+                let (ann, point) = {
+                    let db = crate::open(root.join("db")).unwrap();
+                    let ann = db.auth().sign_up("ann@example.com", password).unwrap();
+                    {
+                        let auth = db.auth();
+                        let engine = local_engine(&auth);
+                        let key = account_key(engine.collection, ann);
+                        let sealed = engine.accounts.get(&key).unwrap().unwrap();
+                        let plain = engine.open_private(ann, &key, &sealed).unwrap().unwrap();
+                        let old = engine.unsealed().unwrap().seal_file(&key, &plain).unwrap();
+                        let mut batch = Batch::new();
+                        batch.put(key, old);
+                        batch
+                            .write(&engine.accounts, &engine.accounts_priors)
+                            .unwrap();
+                    }
+                    db.compact().unwrap();
+                    let point = db.backup(&backup).unwrap().position();
+                    if ban {
+                        db.auth()
+                            .set_standing(ann, crate::Standing::Banned { reason: 7 }, None)
+                            .unwrap();
+                    } else {
+                        let hash = db.auth().hash_password(later).unwrap();
+                        db.auth().set_password(ann, &hash).unwrap();
+                    }
+                    let _ = db.backup(&backup).unwrap();
+                    (ann, point)
+                };
+                if !whole {
+                    let copy = backup.join("base").join("auth").join(KEYS_FILE);
+                    let mut bytes = std::fs::read(&copy).unwrap();
+                    bytes[16 + 50] ^= 1;
+                    std::fs::write(&copy, &bytes).unwrap();
+                }
+                let _ =
+                    crate::restore(&backup, &into, crate::RestorePoint::Position(point)).unwrap();
+                let case = format!("slot whole: {whole}, ban: {ban}");
+                let opened = crate::open(&into);
+                if whole {
+                    let db = opened.unwrap();
+                    assert!(
+                        !matches!(
+                            db.auth().verify_password("ann@example.com", password),
+                            Ok(PasswordCheck::Verified(_))
+                        ),
+                        "{case}"
+                    );
+                    if ban {
+                        assert_eq!(
+                            db.auth().standing(ann).unwrap(),
+                            Some(crate::Standing::Banned { reason: 7 }),
+                        );
+                    } else {
+                        assert!(matches!(
+                            db.auth().verify_password("ann@example.com", later),
+                            Ok(PasswordCheck::Verified(_))
+                        ));
+                    }
+                } else {
+                    assert!(
+                        matches!(opened, Err(Error::RestoreRefused { account, .. }) if account == ann),
+                        "{case}"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    /// An account from before 0.5, not changed since: its record under the
+    /// file key, its second factor and recovery codes under its data key.
+    /// With its slot zeroed the record still opens, but a row whose key is
+    /// missing is an error, never "off": the password alone does not sign
+    /// it in, a code check and a recovery code fail, and the re-key counts
+    /// those rows as needing the slot and refuses.
+    #[cfg(feature = "totp")]
+    #[test]
+    fn test_a_second_factor_whose_key_is_missing_is_never_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-old-factor-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let password = "a long password";
+        let (ann, code) = {
+            let db = crate::open(&dir).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", password).unwrap();
+            let _ = db.auth().add_totp(ann).unwrap();
+            let codes = db.auth().new_recovery_codes(ann).unwrap();
+            let code = codes.codes().next().unwrap().to_owned();
+            let engine = local_engine(&db.auth());
+            let mut on = engine.totp_record(ann).unwrap().unwrap();
+            on.confirmed = true;
+            let key = totp_key(engine.collection, ann);
+            let mut batch = Batch::new();
+            batch.put(
+                key.clone(),
+                engine.seal_private(ann, &key, &on.encode()).unwrap(),
+            );
+            let key = account_key(engine.collection, ann);
+            let sealed = engine.accounts.get(&key).unwrap().unwrap();
+            let plain = engine.open_private(ann, &key, &sealed).unwrap().unwrap();
+            let old = engine.unsealed().unwrap().seal_file(&key, &plain).unwrap();
+            batch.put(key, old);
+            batch
+                .write(&engine.accounts, &engine.accounts_priors)
+                .unwrap();
+            assert!(matches!(
+                db.auth()
+                    .verify_password("ann@example.com", password)
+                    .unwrap(),
+                PasswordCheck::NeedsSecondFactor { .. }
+            ));
+            (ann, code)
+        };
+        let path = dir.join("auth").join(KEYS_FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[16..16 + 96].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        let db = crate::open(&dir).unwrap();
+        assert!(db.auth().account(ann).unwrap().is_some());
+        assert!(matches!(
+            db.auth().verify_password("ann@example.com", password),
+            Err(Error::Unreadable { .. })
+        ));
+        assert!(matches!(
+            db.auth()
+                .sign_in("ann@example.com", password, crate::SessionSpec::web()),
+            Err(Error::Unreadable { .. })
+        ));
+        assert!(matches!(
+            db.auth().check_totp(ann, "000000"),
+            Err(Error::Unreadable { .. })
+        ));
+        assert!(matches!(
+            db.auth().use_recovery_code(ann, &code),
+            Err(Error::Unreadable { .. })
+        ));
+        let mut new = [9u8; 32];
+        assert!(matches!(
+            db.rekey(crate::Keys::secret(&mut new)),
+            Err(Error::Unreadable { .. })
+        ));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In the auth process at most two callers wait, however many slots
+    /// there are, so waiting hashes never hold every worker: a third
+    /// caller is `Busy` at once.
+    #[cfg(feature = "split-auth")]
+    #[test]
+    fn test_the_auth_process_lets_two_hashes_wait_at_most() {
+        let hashing = Hashing::for_auth_process();
+        let wait = Duration::from_secs(5);
+        let max = 8;
+        let held: Vec<_> = (0..max).map(|_| hashing.take(max, wait).unwrap()).collect();
+        std::thread::scope(|scope| {
+            let waiters: Vec<_> = (0..SPARE_WORKERS / 2)
+                .map(|_| scope.spawn(|| hashing.take(max, wait).map(drop).is_ok()))
+                .collect();
+            while hashing.lock().waiting < SPARE_WORKERS / 2
+                && !waiters.iter().any(|w| w.is_finished())
+            {
+                std::thread::yield_now();
+            }
+            let started = std::time::Instant::now();
+            assert!(matches!(hashing.take(max, wait), Err(Error::Busy { .. })));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            drop(held);
+            for waiter in waiters {
+                assert!(waiter.join().unwrap());
+            }
+        });
+        assert_eq!(hashing.lock().running, 0);
+    }
+
+    /// With every hashing slot taken, a caller waits for one to be freed,
+    /// up to its limit, behind at most two waiting per slot.
+    #[test]
+    fn test_a_hash_waits_briefly_for_a_slot() {
+        let hashing = Hashing::default();
+        let wait = Duration::from_secs(5);
+        let held = hashing.take(1, wait).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| hashing.take(1, wait).map(drop).is_ok());
+            // Until it waits, or has given up (a failure, not a hang).
+            while hashing.lock().waiting == 0 && !waiter.is_finished() {
+                std::thread::yield_now();
+            }
+            drop(held);
+            assert!(waiter.join().unwrap());
+        });
+        // Not freed in time: `Busy` after the wait, not before it.
+        let held = hashing.take(1, wait).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            hashing.take(1, Duration::from_millis(100)),
+            Err(Error::Busy { .. })
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        // Two waiting per slot at most: a third is `Busy` at once.
+        std::thread::scope(|scope| {
+            let waiters: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| hashing.take(1, wait).map(drop).is_ok()))
+                .collect();
+            while hashing.lock().waiting < 2 && !waiters.iter().any(|w| w.is_finished()) {
+                std::thread::yield_now();
+            }
+            let started = std::time::Instant::now();
+            assert!(matches!(hashing.take(1, wait), Err(Error::Busy { .. })));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            drop(held);
+            for waiter in waiters {
+                assert!(waiter.join().unwrap());
+            }
+        });
+        assert_eq!(hashing.lock().running, 0);
+    }
+
+    /// A passkey sign-in challenge holds for five minutes from the second
+    /// it was made in, never before it, and only with its own tag.
+    #[cfg(feature = "passkey")]
+    #[test]
+    fn test_a_sign_in_challenge_holds_for_its_five_minutes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-passkey-stale-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        {
+            let db = crate::open(&dir).unwrap();
+            #[allow(irrefutable_let_patterns)]
+            let AuthRef::Local(engine) = db.auth().engine else {
+                unreachable!("an embedded database")
+            };
+            let made = |second: u32| {
+                let mut challenge = [7u8; 32];
+                challenge[12..16].copy_from_slice(&second.to_le_bytes());
+                let mut head = [0u8; 16];
+                head.copy_from_slice(&challenge[..16]);
+                challenge[16..].copy_from_slice(&engine.sign_in_tag(&head).unwrap());
+                challenge
+            };
+            let second = 1_900_000_000u32;
+            let at = u64::from(second) * 1000;
+            let fresh = |challenge: &[u8; 32], now: u64| {
+                engine.sign_in_challenge_fresh(challenge, now).unwrap()
+            };
+            let challenge = made(second);
+            assert_eq!(fresh(&challenge, at), Some(true));
+            assert_eq!(fresh(&challenge, at + CHALLENGE_MS), Some(true));
+            assert_eq!(fresh(&challenge, at + CHALLENGE_MS + 1), Some(false));
+            assert_eq!(fresh(&challenge, at - 1), Some(false));
+            let mut forged = challenge;
+            forged[31] ^= 1;
+            assert_eq!(fresh(&forged, at), None);
+            // One made by `passkey_sign_in` holds now.
+            let issued = *db.auth().passkey_sign_in().unwrap().as_bytes();
+            assert_eq!(fresh(&issued, now_ms()), Some(true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A challenge works within five minutes of being made, never one made
     /// in the future, and the proof holds for the session's interval.
     #[cfg(feature = "device")]
@@ -10273,6 +11543,63 @@ mod tests {
             age(auth);
             self.check(auth, true, path);
         }
+    }
+
+    /// A password set ends a lock-out also when a crash between the two
+    /// saves of a checkpoint (the account store, then the session
+    /// checkpoint) leaves an older session checkpoint that holds the
+    /// lock-out: the replay skips the store part of the reset, which the
+    /// store holds, and still ends the lock-out the checkpoint brought back.
+    #[test]
+    fn test_a_reset_ends_a_lock_out_an_older_checkpoint_brings_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-reset-replay-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let old = dir.with_extension("ckpt");
+        let file = {
+            let db = crate::open(&dir).unwrap();
+            let ann = db
+                .auth()
+                .sign_up("ann@example.com", "the first password")
+                .unwrap();
+            for _ in 0..10 {
+                let _ = db
+                    .auth()
+                    .verify_password("ann@example.com", "wrong")
+                    .unwrap();
+            }
+            let locked = |db: &Database| {
+                matches!(
+                    db.auth()
+                        .verify_password("ann@example.com", "the second password")
+                        .unwrap(),
+                    PasswordCheck::LockedOut { .. }
+                )
+            };
+            assert!(locked(&db));
+            let engine = local_engine(&db.auth());
+            engine
+                .save_sessions(engine.sessions_through.load(Ordering::Acquire))
+                .unwrap();
+            let _ = std::fs::copy(&engine.sessions_file, &old).unwrap();
+            let hashed = db.auth().hash_password("the second password").unwrap();
+            db.auth().set_password(ann, &hashed).unwrap();
+            assert!(!locked(&db));
+            engine.sessions_file.clone()
+        };
+        let _ = std::fs::copy(&old, &file).unwrap();
+        let db = crate::open(&dir).unwrap();
+        assert!(matches!(
+            db.auth()
+                .verify_password("ann@example.com", "the second password")
+                .unwrap(),
+            PasswordCheck::Verified(_)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&old).unwrap();
     }
 
     /// A database at `dir` with a backup at `before` taken before any

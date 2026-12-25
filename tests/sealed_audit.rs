@@ -150,7 +150,7 @@ fn test_a_changed_sealed_record_fails_the_export() {
     let db = Database::open(&dir).unwrap();
     assert!(matches!(
         db.auth().audit_export(..),
-        Err(nex_db::Error::Corrupt { .. })
+        Err(nex_db::Error::Unreadable { .. })
     ));
 }
 

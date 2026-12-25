@@ -15,7 +15,12 @@
 
 use std::path::Path;
 
-use wal_db::{Lsn, OpenPolicy, SegmentedStore, Wal, WalConfig, WalError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use wal_db::{Lsn, OpenPolicy, SegmentedStore, Wal, WalConfig, WalError, WalStore};
 
 use crate::error::{Error, Result};
 use crate::feed::Position;
@@ -181,6 +186,120 @@ impl CommitLog {
     }
 }
 
+/// A finished store dump in a backup, read without being changed.
+///
+/// A dump is synced before the backup's manifest names it (every release
+/// since backups exist), so a whole one never has an unfinished last
+/// record. Where the open of a [`CommitLog`] would cut one, the dump has
+/// lost a row it held, and the open fails instead: the dump stays as it
+/// was, and nothing is restored without the row. Its bytes are never
+/// written: nothing past a synced mark is written again, and nothing is
+/// cut.
+pub(crate) struct DumpLog {
+    wal: Wal<Unchanged>,
+    what: &'static str,
+}
+
+impl DumpLog {
+    /// Open the dump in `dir`, `what` naming it in an error.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] naming `what` when the directory is missing, when
+    /// a record fails its checksum (last record or not), or when the dump
+    /// cannot be read to its end; [`Error::Storage`] when a file cannot be
+    /// opened.
+    pub(crate) fn open(dir: &Path, what: &'static str) -> Result<Self> {
+        if !dir.is_dir() {
+            return Err(Error::corrupt(what, 0));
+        }
+        let cut_at = Arc::new(AtomicU64::new(u64::MAX));
+        let store = Unchanged {
+            inner: SegmentedStore::open(dir, SEGMENT_SIZE)?,
+            cut_at: Arc::clone(&cut_at),
+        };
+        match Wal::with_store_and_config(store, config(OpenPolicy::Strict)) {
+            Ok(wal) => Ok(DumpLog { wal, what }),
+            Err(WalError::Corruption { offset, .. }) => Err(Error::corrupt(what, offset)),
+            Err(err) => Err(dump_error(err, what, cut_at.load(Ordering::Relaxed))),
+        }
+    }
+
+    /// Call `f` with each record in log order, with its log offset.
+    pub(crate) fn replay(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        for entry in self.wal.iter()? {
+            let record = entry.map_err(|err| match err {
+                WalError::Corruption { offset, .. } => Error::corrupt(self.what, offset),
+                other => Error::from(other),
+            })?;
+            f(record.lsn().get(), record.data())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for DumpLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DumpLog").field("what", &self.what).finish()
+    }
+}
+
+/// The error of a dump's open that is not a checksum failure: the refused
+/// cut when the open asked for one, else the storage error.
+fn dump_error(err: WalError, what: &'static str, cut_at: u64) -> Error {
+    if cut_at == u64::MAX {
+        Error::from(err)
+    } else {
+        Error::corrupt(what, cut_at)
+    }
+}
+
+/// A segmented store that refuses every change. Reads go through; a cut is
+/// refused, and noted, so the open fails at the damaged record; every byte
+/// counts as on the disk already, so the open writes nothing again.
+struct Unchanged {
+    inner: SegmentedStore,
+    cut_at: Arc<AtomicU64>,
+}
+
+fn refused() -> WalError {
+    WalError::from(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "a backup's store dump is read without being changed",
+    ))
+}
+
+impl WalStore for Unchanged {
+    fn write_at(&self, _offset: u64, _bytes: &[u8]) -> wal_db::Result<()> {
+        Err(refused())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        self.cut_at.store(len, Ordering::Relaxed);
+        Err(refused())
+    }
+
+    fn sync(&self) -> wal_db::Result<()> {
+        Ok(())
+    }
+
+    fn len(&self) -> wal_db::Result<u64> {
+        self.inner.len()
+    }
+
+    fn head(&self) -> wal_db::Result<u64> {
+        self.inner.head()
+    }
+
+    fn synced_to(&self) -> wal_db::Result<u64> {
+        self.inner.len()
+    }
+}
+
 /// What cutting a database's commit log at its first damaged record would
 /// drop, from [`preview_log_cut`] (0.9.40).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,8 +359,13 @@ impl LogCut {
 /// [`Error::Invalid`] when `scratch` already exists or `database` has no
 /// commit log; [`Error::Storage`] when a file cannot be read or copied.
 pub fn preview_log_cut(database: impl AsRef<Path>, scratch: impl AsRef<Path>) -> Result<LogCut> {
-    let source = database.as_ref().join("core").join("log");
-    let scratch = scratch.as_ref();
+    preview_checked(database.as_ref(), scratch.as_ref()).map_err(Error::at_open)
+}
+
+/// [`preview_log_cut`], where data that fails a check is still
+/// [`Error::Corrupt`].
+fn preview_checked(database: &Path, scratch: &Path) -> Result<LogCut> {
+    let source = database.join("core").join("log");
     if scratch.exists() {
         return Err(Error::invalid(
             "scratch",

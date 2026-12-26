@@ -595,6 +595,7 @@ mod tests {
                     generation: 0,
                     lasting: None,
                     retiring: None,
+                    id: Default::default(),
                 },
                 crypt_io::Zeroizing::new([4; 32]),
             );

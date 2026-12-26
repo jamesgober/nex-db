@@ -109,7 +109,9 @@ impl SpaceKeys {
             SEAL_KEY_ID,
             self.generation,
             &self.seal,
-            self.retiring.as_ref().map(|r| (r.generation, &*r.seal)),
+            self.retiring
+                .as_ref()
+                .and_then(|r| r.seal_key().map(|key| (r.generation, key))),
         )
     }
 
@@ -165,6 +167,11 @@ impl SpaceKeys {
             )
             .map(|plain| (Zeroizing::new(plain), id >> 8))
             .map_err(|_| corrupt())
+    }
+
+    /// The key generation a sealed section names.
+    pub(crate) fn section_generation(seq: Seq, section: &Section<'_>) -> Result<u32> {
+        section_key_id(seq, section.body).map(|id| id >> 8)
     }
 
     /// Check that these keys hold the key a sealed section names.
@@ -250,6 +257,7 @@ mod tests {
                 generation,
                 lasting: None,
                 retiring: None,
+                id: Default::default(),
             },
             Zeroizing::new([byte; 32]),
         )

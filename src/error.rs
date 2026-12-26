@@ -196,6 +196,76 @@ pub enum Error {
         /// later applies none of them again.
         position: crate::Position,
     },
+    /// The database's files carry no authenticated state this version can
+    /// check (0.9.57): no state record, or a damaged one. A database made
+    /// before 0.9.57 has none; so has one whose record was removed. Run
+    /// [`reauthenticate`](crate::reauthenticate) once, only when the
+    /// directory is known to be intact, or restore from a backup.
+    Unauthenticated {
+        /// What has no authenticated state.
+        what: &'static str,
+    },
+    /// Files changed since the database's last authenticated point (0.9.57)
+    /// in a way only a write without the key explains: by a version before
+    /// 0.9.57, after going back to it, or by someone else. Run
+    /// [`reauthenticate`](crate::reauthenticate) only when the directory is
+    /// known to be intact (it accepts the files as they are); otherwise
+    /// restore from a backup.
+    WrittenByOlderVersion {
+        /// What changed.
+        what: &'static str,
+    },
+    /// A backup without a record (0.9.57): started by a version before
+    /// 0.9.57, or its record removed by someone without the key; the two
+    /// look the same. It carries nothing a restore can authenticate. A
+    /// backup pass refuses to add to
+    /// it: start a new backup in an empty directory. A restore takes it only
+    /// through [`restore_unauthenticated`](crate::restore_unauthenticated),
+    /// and only a copy you trust.
+    BackupBeforeAuthentication,
+    /// [`reauthenticate`](crate::reauthenticate) found a database that
+    /// opens without it (0.9.57). It was opened and closed, as by an open,
+    /// and nothing was accepted.
+    AlreadyAuthenticated,
+    /// A backup's files go past what its record vouches for (0.9.57): a
+    /// version before 0.9.57 added to it after going back, or someone
+    /// changed it without the key. A file changed in a backup whose last
+    /// pass stopped before it rewrote any file gives this error too: the
+    /// files cannot tell the two apart. A backup pass refuses to add to it:
+    /// start a new backup in an empty directory. A restore to a point after
+    /// `position` is refused; one to `position` or earlier, and
+    /// [`RestorePoint::Latest`](crate::RestorePoint::Latest), restore up to
+    /// `position` at most, as the position a restore returns shows. For
+    /// the commits after it, restore with
+    /// [`restore_unauthenticated`](crate::restore_unauthenticated) from a
+    /// copy you trust.
+    BackupExtendedByOlderVersion {
+        /// The last commit the record vouches for.
+        position: crate::Position,
+    },
+    /// A re-key that has not finished, which this open does not take over
+    /// (0.9.57). Given before any store is opened: no data was changed.
+    /// Like any open, it first finished what a stop left in the log (a torn
+    /// tail cut, unsynced bytes written again, its synced mark) and removed
+    /// temporary files and a stale lock file, and it can have completed a
+    /// key check a stop left unfinished.
+    ///
+    /// With `replica` false, the key ring holds the previous keys of a
+    /// re-key a version before 0.9.57 began (or one after going back to
+    /// it), which has not finished: with that version, open the database
+    /// under the new key and call `encrypt_content` once (`compact` without
+    /// the `content` feature), so that `key_status().finishing()` is false,
+    /// then open it with this one.
+    ///
+    /// With `replica` true, the directory is a read replica's whose re-key
+    /// has not finished: open it as a replica, which finishes it once its
+    /// primary's commits under the new key arrive. To make it a primary
+    /// before that (a failover), run [`reauthenticate`](crate::reauthenticate)
+    /// on it, only when its files are known to be intact.
+    RekeyUnfinished {
+        /// The directory is a read replica's.
+        replica: bool,
+    },
 }
 
 impl Error {
@@ -227,6 +297,12 @@ impl Error {
             Error::StoreDamaged { .. } => "NEX-1018",
             Error::Unreadable { .. } => "NEX-1019",
             Error::RestoreRefused { .. } => "NEX-1020",
+            Error::Unauthenticated { .. } => "NEX-1021",
+            Error::WrittenByOlderVersion { .. } => "NEX-1022",
+            Error::BackupBeforeAuthentication => "NEX-1023",
+            Error::AlreadyAuthenticated => "NEX-1024",
+            Error::BackupExtendedByOlderVersion { .. } => "NEX-1025",
+            Error::RekeyUnfinished { .. } => "NEX-1026",
         }
     }
 
@@ -339,6 +415,56 @@ impl fmt::Display for Error {
                  is never refused), or from another backup; see docs/RECOVERY.md",
                 position.get()
             ),
+            Error::Unauthenticated { what } => write!(
+                f,
+                "{code}: {what} has no authenticated state: the database was made before 0.9.57, \
+                 or its state record was removed or damaged. If the directory is known to be \
+                 intact, run nex_db::reauthenticate once; otherwise restore from a backup"
+            ),
+            Error::WrittenByOlderVersion { what } => write!(
+                f,
+                "{code}: {what} changed since the last authenticated point: written by a version \
+                 before 0.9.57, or changed by someone without the key. If the directory is known \
+                 to be intact, run nex_db::reauthenticate once; otherwise restore from a backup"
+            ),
+            Error::BackupBeforeAuthentication => write!(
+                f,
+                "{code}: the backup holds no record a restore can authenticate: written by a \
+                 version before 0.9.57, or its record removed by someone without the key. Start \
+                 new backups in an empty directory; restore this one only from a copy you trust, \
+                 with nex_db::restore_unauthenticated"
+            ),
+            Error::AlreadyAuthenticated => write!(
+                f,
+                "{code}: the database opens as it is; reauthenticate opened and closed it, as \
+                 an open does, and accepted nothing"
+            ),
+            Error::BackupExtendedByOlderVersion { position } => write!(
+                f,
+                "{code}: the backup holds more than its record vouches for (position {}): \
+                 written by a version before 0.9.57, or changed by someone without the key. Start \
+                 new backups in an empty directory",
+                position.get()
+            ),
+            Error::RekeyUnfinished { replica: false } => write!(
+                f,
+                "{code}: the key ring holds the previous keys of a re-key a version before 0.9.57 \
+                 began, which has not finished. With that version, open the database under the \
+                 new key and call encrypt_content() once (compact() without the content \
+                 feature), then open it with this one (docs/RECOVERY.md). No data was changed; \
+                 like any open, this one first finished what a stop left in the log (a torn tail \
+                 cut, unsynced bytes written again, its synced mark), removed temporary files and \
+                 a stale lock file, and can have completed a key check a stop left unfinished"
+            ),
+            Error::RekeyUnfinished { replica: true } => write!(
+                f,
+                "{code}: the directory is a replica's whose re-key has not finished. Open it as a \
+                 replica; to make it a primary before then, run nex_db::reauthenticate on it, \
+                 only if its files are known to be intact. No data was changed; like any open, \
+                 this one first finished what a stop left in the log (a torn tail cut, unsynced \
+                 bytes written again, its synced mark), removed temporary files and a stale lock \
+                 file, and can have completed a key check a stop left unfinished"
+            ),
             Error::Storage { what, source } => write!(
                 f,
                 "{code}: storage failed while {what}: {source}. Check the disk, then restart the \
@@ -447,6 +573,14 @@ mod tests {
                 account: crate::AccountId::from_bytes([1; 16]),
                 position: crate::Position::from_u64(1),
             },
+            Error::Unauthenticated { what: "x" },
+            Error::WrittenByOlderVersion { what: "x" },
+            Error::BackupBeforeAuthentication,
+            Error::AlreadyAuthenticated,
+            Error::BackupExtendedByOlderVersion {
+                position: crate::Position::from_u64(1),
+            },
+            Error::RekeyUnfinished { replica: false },
         ];
         let mut codes: Vec<&str> = all.iter().map(Error::code).collect();
         codes.sort_unstable();

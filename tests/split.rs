@@ -281,7 +281,7 @@ fn test_a_protocol_3_peer_is_refused_in_the_hello_both_ways() {
         let db = split(&dir);
         let _ = sign_up(&db, "ann@example.com");
     }
-    let ours = format!("messages 5 (nex-db {})", env!("CARGO_PKG_VERSION"));
+    let ours = format!("messages 6 (nex-db {})", env!("CARGO_PKG_VERSION"));
     let theirs = "messages 3 (nex-db 0.9.54)";
 
     // An auth program of 0.9.54 under this application.
@@ -1044,6 +1044,28 @@ fn slot_of(copy: &Path, account: nex_db::AccountId) -> usize {
         .unwrap()
 }
 
+/// Restore `backup` into `into` at `point`. A key file a test changed is
+/// refused by the backup's record; the backup is then restored without it
+/// and accepted, as `docs/RECOVERY.md` describes for a copy known intact,
+/// so the replay gives its own answer to the damaged slots.
+fn restore_any(backup: &Path, into: &Path, point: RestorePoint) {
+    match nex_db::restore(backup, into, point) {
+        Ok(_) => return,
+        Err(Error::Corrupt { what, .. }) if what.contains("not the one its record names") => {}
+        // Its record already taken away by an earlier call.
+        Err(Error::BackupBeforeAuthentication) => {}
+        Err(err) => panic!("{err}"),
+    }
+    for file in ["AUTH", "AUTH.pending"] {
+        let _ = std::fs::remove_file(backup.join(file));
+    }
+    let _ = nex_db::restore_unauthenticated(backup, into, point).unwrap();
+    match nex_db::reauthenticate(into, Keys::default()) {
+        Ok(_) | Err(Error::RestoreRefused { .. }) => {}
+        Err(err) => panic!("{err}"),
+    }
+}
+
 /// A restore while split, from a backup whose copy of the data key file
 /// has two accounts' slots damaged, both of which changed their
 /// identifiers after the point. Neither change can be applied: the open
@@ -1074,7 +1096,7 @@ fn test_a_restore_with_damaged_slots_while_split() {
     damage_slot(&copy, slots.0, ann);
     damage_slot(&copy, slots.1, cy);
     let restored = t.at("restored");
-    let _ = nex_db::restore(&backup, &restored, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &restored, RestorePoint::Position(point));
     // The removals are applied in the auth process.
     let refused = |open: nex_db::Result<Database>| matches!(open, Err(Error::RestoreRefused { account, .. }) if account == ann);
     for _ in 0..2 {
@@ -1086,7 +1108,7 @@ fn test_a_restore_with_damaged_slots_while_split() {
     }
     assert!(refused(Database::open(&restored)));
     let latest = t.at("latest");
-    let _ = nex_db::restore(&backup, &latest, RestorePoint::Latest).unwrap();
+    restore_any(&backup, &latest, RestorePoint::Latest);
     let db = split(&latest);
     assert!(matches!(
         sign_in(&db, "bo@example.com"),
@@ -1222,6 +1244,9 @@ fn test_damage_found_in_the_auth_process_reaches_the_observer() {
         store.put(key, value).unwrap();
         store.flush().unwrap();
     }
+    // The store was changed without the key: accepted as it stands, as an
+    // operator would after checking the directory.
+    let _ = nex_db::reauthenticate(&dir, Keys::default()).unwrap();
     let seen = Seen::default();
     let db = Database::builder(&dir)
         .auth(AuthMode::separate_process())
@@ -2025,6 +2050,170 @@ fn test_a_backup_taken_sealed_while_split_restores_sealed() {
     );
 }
 
+/// A copy of the directory tree `from` at `to`, replacing what is there.
+fn put_tree(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            put_tree(&entry.path(), &to);
+        } else {
+            let _ = std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// The application process keeps the mark of the auth process's stores
+/// in its state record: an older account store and log put back together
+/// keep the database closed, as embedded.
+fn test_an_older_account_store_and_log_put_back_keep_a_split_database_closed() {
+    let t = TempDir::new("older-store");
+    let saved = TempDir::new("older-store-saved");
+    let dir = t.at("db");
+    {
+        let db = split(&dir);
+        let _ = sign_up(&db, "ann@example.com");
+    }
+    for part in ["auth/accounts", "core/log"] {
+        put_tree(&dir.join(part), &saved.0.join(part));
+    }
+    {
+        let db = split(&dir);
+        let bob = sign_up(&db, "bob@example.com");
+        db.auth().erase_account(bob).unwrap();
+    }
+    for part in ["auth/accounts", "core/log"] {
+        put_tree(&saved.0.join(part), &dir.join(part));
+    }
+    let opened = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .open();
+    match opened {
+        Err(Error::Corrupt { what, .. }) => assert!(what.contains("behind"), "{what}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("opened with the older account store"),
+    }
+}
+
+/// A fixture directory copied to `to`.
+fn fixture_to(name: &str, to: &Path) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let target = to.join(path.file_name().unwrap());
+            if path.is_dir() {
+                copy(&path, &target);
+            } else {
+                let _ = std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+        to,
+    );
+}
+
+/// The key file (format 1) of the secret `[2; 32]` a fixture was written
+/// under, in `dir/auth/keys`, so split auth opens it with its directory
+/// keys.
+fn put_key_file(dir: &Path) {
+    let mut file = Vec::from(1u16.to_le_bytes());
+    file.extend_from_slice(&[2u8; 32]);
+    let sum = crypt_io::hash::blake3(&file);
+    file.extend_from_slice(&sum[..]);
+    std::fs::create_dir_all(dir.join("auth")).unwrap();
+    std::fs::write(dir.join("auth").join("keys"), file).unwrap();
+}
+
+/// With split auth the auth process refuses a re-key a version before
+/// 0.9.57 began, as the application process does without it: directories
+/// 0.9.56 and 0.9.55 left, and one 0.9.57 restored that 0.9.56 re-keyed.
+/// A re-key 0.9.57 began, restored from its own backup without a check, is
+/// taken by `reauthenticate` and finishes while split.
+fn test_whose_rekey_it_is_is_told_while_split() {
+    for name in [
+        "rekey-0.9.56-switched",
+        "rekey-0.9.55-pass",
+        "restored-0.9.57-then-0.9.56-rekey-switched",
+    ] {
+        let t = TempDir::new("whose-rekey");
+        let dir = t.at("db");
+        fixture_to(name, &dir);
+        put_key_file(&dir);
+        match Database::builder(&dir)
+            .auth(AuthMode::separate_process())
+            .open()
+        {
+            Err(Error::RekeyUnfinished { replica: false }) => {}
+            Err(other) => panic!("{name}: {other}"),
+            Ok(_) => panic!("{name}: opened"),
+        }
+    }
+    let t = TempDir::new("own-rekey");
+    let backup = t.at("backup");
+    fixture_to("backup-0.9.57-rekey-switched", &backup);
+    let dir = t.at("db");
+    let _ = nex_db::restore_unauthenticated(&backup, &dir, RestorePoint::Latest).unwrap();
+    put_key_file(&dir);
+    let _ = nex_db::reauthenticate(&dir, Keys::secret(&mut [2u8; 32])).unwrap();
+    {
+        let db = split(&dir);
+        db.encrypt_content().unwrap();
+        assert!(matches!(
+            db.auth()
+                .verify_password("ann@example.com", "the account's own password"),
+            Ok(PasswordCheck::Verified(_))
+        ));
+    }
+    assert_eq!(generation(&embedded(&dir)).map(|(_, f)| f), Some(false));
+}
+
+/// A read replica's directory in its own re-key still holds the previous
+/// keys that open the log: with split auth, too, it opens as a primary only
+/// once `reauthenticate` made it one.
+fn test_a_replicas_directory_in_its_rekey_is_refused_while_split() {
+    let t = TempDir::new("replica-rekey");
+    std::fs::create_dir_all(t.at("keys")).unwrap();
+    let key = |name: &str| Keys::file(t.at("keys").join(name));
+    let replica = t.at("replica");
+    {
+        let db = Database::builder(t.at("db"))
+            .auth(AuthMode::separate_process())
+            .keys(key("a"))
+            .open()
+            .unwrap();
+        let _ = sign_up(&db, "ann@example.com");
+        let _ = db.backup(t.at("backup")).unwrap();
+    }
+    let _ = nex_db::restore(t.at("backup"), &replica, RestorePoint::Latest).unwrap();
+    {
+        let replica = Database::builder(&replica)
+            .keys(key("a"))
+            .open_replica()
+            .unwrap();
+        replica.rekey(key("b")).unwrap();
+    }
+    let open = || {
+        Database::builder(&replica)
+            .auth(AuthMode::separate_process())
+            .keys(key("b"))
+            .open()
+    };
+    match open() {
+        Err(Error::RekeyUnfinished { replica: true }) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("opened as a primary"),
+    }
+    let _ = nex_db::reauthenticate(&replica, key("b")).unwrap();
+    let _ = token_of(sign_in(&open().unwrap(), "ann@example.com"));
+}
+
 fn test_rekey_while_split() {
     let t = TempDir::new("rekey");
     let dir = t.at("db");
@@ -2547,6 +2736,18 @@ const TESTS: &[Test] = &[
         test_a_backup_taken_sealed_while_split_restores_sealed,
     ),
     ("rekey_while_split", test_rekey_while_split),
+    (
+        "a_replicas_directory_in_its_rekey_is_refused_while_split",
+        test_a_replicas_directory_in_its_rekey_is_refused_while_split,
+    ),
+    (
+        "whose_rekey_it_is_is_told_while_split",
+        test_whose_rekey_it_is_is_told_while_split,
+    ),
+    (
+        "an_older_account_store_and_log_put_back_keep_a_split_database_closed",
+        test_an_older_account_store_and_log_put_back_keep_a_split_database_closed,
+    ),
     (
         "content_is_sealed_while_split",
         test_content_is_sealed_while_split,

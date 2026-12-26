@@ -123,6 +123,41 @@ struct Inner {
     /// were read, sealed again under the lock before the new file replaces
     /// it.
     changed: Option<HashSet<u32>>,
+    /// A re-key's copy of the file under the next generation's file key
+    /// ([`DataKeys::write_rekeyed`]), from before writes are held until
+    /// its switch.
+    rekeyed: Option<Rekeyed>,
+}
+
+/// A re-key's copy of the data key file ([`REKEYED`]) under the next
+/// generation's file key, and the slots written in the file since it was
+/// read, to seal again into it before it takes the file's place.
+struct Rekeyed {
+    file: Option<File>,
+    generation: u32,
+    key: Zeroizing<[u8; 32]>,
+    /// The file key the file's slots are under.
+    old: Zeroizing<[u8; 32]>,
+    changed: HashSet<u32>,
+}
+
+/// The suffix of a re-key's copy of the data key file (0.9.57): written
+/// under the next generation's file key before the switch, and put in the
+/// file's place at it, so no slot is under the previous file key after it.
+/// Not `.next`, which a pass that seals the file again uses.
+pub(crate) const REKEYED: &str = "rekeyed";
+
+impl Inner {
+    /// Slot `n` was written: a pass that seals the file again, or a
+    /// re-key's copy, seals it again before the new file is put in place.
+    fn note_changed(&mut self, n: u32) {
+        if let Some(changed) = self.changed.as_mut() {
+            let _ = changed.insert(n);
+        }
+        if let Some(rekeyed) = self.rekeyed.as_mut() {
+            let _ = rekeyed.changed.insert(n);
+        }
+    }
 }
 
 /// A slot's number and the time its key was made.
@@ -221,12 +256,44 @@ fn header(generation: u32) -> [u8; HEADER] {
     header
 }
 
+/// The key generation the header of the data key file at `path` names;
+/// `None` when there is no file. [`Error::Corrupt`] for a header that does
+/// not decode.
+fn header_generation(path: &Path) -> Result<Option<u32>> {
+    let Some(bytes) = fs::read_optional(path)? else {
+        return Ok(None);
+    };
+    let corrupt = || Error::corrupt("the data key file", 0);
+    let header = bytes.get(..HEADER).ok_or_else(corrupt)?;
+    if &header[..8] != MAGIC {
+        return Err(corrupt());
+    }
+    match u16::from_le_bytes([header[8], header[9]]) {
+        FORMAT => Ok(Some(0)),
+        FORMAT_GENERATION => Ok(Some(u32::from_le_bytes(
+            header[12..16].try_into().map_err(|_| corrupt())?,
+        ))),
+        _ => Err(corrupt()),
+    }
+}
+
 impl DataKeys {
     /// Open the file at `path`, creating it when there is none.
     pub(crate) fn open(path: &Path, keys: SlotKeys) -> Result<DataKeys> {
         // A reseal syncs the new file before it replaces this one, and
         // where a rename over a file is not one step (FAT and exFAT), a
         // crash can leave the new file alone: it is whole, so take it.
+        // A re-key's copy ([`REKEYED`]): put in place when the switch
+        // came (the copy is under the current generation and the file is
+        // not); otherwise the re-key stopped before its switch, and it goes.
+        let rekeyed = path.with_extension(REKEYED);
+        if let Some(copy) = header_generation(&rekeyed)? {
+            if copy == keys.generation && header_generation(path)? != Some(keys.generation) {
+                fs::rename_over(&rekeyed, path)?;
+            } else {
+                fs::remove_durably(&rekeyed)?;
+            }
+        }
         let next = path.with_extension("next");
         if !path.exists() && next.exists() {
             std::fs::rename(&next, path).map_err(io("replacing the data key file"))?;
@@ -353,6 +420,7 @@ impl DataKeys {
                 pending: HashMap::new(),
                 holds: HashMap::new(),
                 changed: None,
+                rekeyed: None,
             }),
             resealing: Mutex::new(()),
         })
@@ -478,6 +546,152 @@ impl DataKeys {
         Ok(())
     }
 
+    /// A re-key, before writes are held: write the file again with every
+    /// slot sealed under the next generation's file key `key` (of
+    /// `generation`) to its copy ([`REKEYED`]), synced. Slots written from
+    /// here on are sealed again into it at [`finish_rekeyed`](Self::finish_rekeyed)
+    /// and [`switch_rekeyed`](Self::switch_rekeyed). Cost: one read of the
+    /// file and one AEAD open and seal per slot, while writes go on.
+    pub(crate) fn write_rekeyed(&self, generation: u32, key: &[u8; 32]) -> Result<()> {
+        let _one = self
+            .resealing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let keys = self.keys().clone();
+        let path = self.path.with_extension(REKEYED);
+        let (bytes, old) = {
+            let mut inner = self.lock();
+            let old = Zeroizing::new(*keys.of(inner.generation)?);
+            let mut bytes = Vec::new();
+            let file = inner.file(&self.path)?;
+            let _ = file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_to_end(&mut bytes))
+                .map_err(io("reading the data key file"))?;
+            inner.rekeyed = Some(Rekeyed {
+                file: None,
+                generation,
+                key: Zeroizing::new(*key),
+                old: old.clone(),
+                changed: HashSet::new(),
+            });
+            (Zeroizing::new(bytes), old)
+        };
+        let written = (|| {
+            let body = bytes
+                .get(HEADER..)
+                .ok_or_else(|| Error::corrupt("the data key file", 0))?;
+            let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
+            out.extend_from_slice(&header(generation));
+            for slot in body.chunks_exact(SLOT) {
+                out.extend_from_slice(&reseal_slot(slot, &old, key)?);
+            }
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::storage("writing the data key file", e));
+                }
+                _ => {}
+            }
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(io("writing the data key file"))?;
+            file.write_all(&out)
+                .and_then(|()| file.sync_all())
+                .map_err(io("writing the data key file"))?;
+            if let Some(dir) = self.path.parent() {
+                fs::sync_names(dir)?;
+            }
+            Ok(file)
+        })();
+        let mut inner = self.lock();
+        match written {
+            Ok(file) => {
+                if let Some(rekeyed) = inner.rekeyed.as_mut() {
+                    rekeyed.file = Some(file);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                inner.rekeyed = None;
+                drop(inner);
+                let _ = std::fs::remove_file(&path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Seal the slots written since the copy was read into it, and sync
+    /// it: under the lock, so the copy holds every slot as the file holds
+    /// it now. With writes held, before the switch.
+    pub(crate) fn finish_rekeyed(&self) -> Result<()> {
+        let mut inner = self.lock();
+        self.catch_up(&mut inner)
+    }
+
+    fn catch_up(&self, inner: &mut Inner) -> Result<()> {
+        let Some(mut rekeyed) = inner.rekeyed.take() else {
+            return Err(Error::invalid("keys", "no data key copy prepared"));
+        };
+        let done = (|| {
+            if rekeyed.changed.is_empty() {
+                return Ok(());
+            }
+            let current = inner.file(&self.path)?;
+            let Some(copy) = rekeyed.file.as_mut() else {
+                return Err(Error::invalid("keys", "no data key copy prepared"));
+            };
+            for n in rekeyed.changed.drain() {
+                let at = (HEADER + n as usize * SLOT) as u64;
+                let mut slot = [0u8; SLOT];
+                current
+                    .seek(SeekFrom::Start(at))
+                    .and_then(|_| current.read_exact(&mut slot))
+                    .map_err(io("reading the data key file"))?;
+                let sealed = reseal_slot(&slot, &rekeyed.old, &rekeyed.key)?;
+                copy.seek(SeekFrom::Start(at))
+                    .and_then(|_| copy.write_all(&sealed))
+                    .map_err(io("writing the data key file"))?;
+            }
+            copy.sync_all().map_err(io("writing the data key file"))
+        })();
+        inner.rekeyed = Some(rekeyed);
+        done
+    }
+
+    /// The switch: the slots written since [`finish_rekeyed`](Self::finish_rekeyed)
+    /// sealed into the copy, then the copy in the file's place, under
+    /// `keys` (the new generation's file key only). A failure leaves the
+    /// copy to the next open, which puts it in place.
+    pub(crate) fn switch_rekeyed(&self, keys: SlotKeys) -> Result<()> {
+        let mut inner = self.lock();
+        self.catch_up(&mut inner)?;
+        let Some(rekeyed) = inner.rekeyed.take() else {
+            return Err(Error::invalid("keys", "no data key copy prepared"));
+        };
+        drop(rekeyed.file);
+        fail_point!("rekey.keys-in-place");
+        // Closed before the rename, which some file systems refuse over an
+        // open file.
+        drop(inner.file.take());
+        fs::rename_over(&self.path.with_extension(REKEYED), &self.path)?;
+        inner.generation = rekeyed.generation;
+        inner.cache.clear();
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
+        inner.file = Some(open_file(&self.path)?);
+        Ok(())
+    }
+
+    /// A re-key that will not switch: its copy goes.
+    pub(crate) fn drop_rekeyed(&self) -> Result<()> {
+        let mut inner = self.lock();
+        drop(inner.rekeyed.take());
+        drop(inner);
+        fs::remove_durably(&self.path.with_extension(REKEYED))
+    }
+
     /// Every slot that does not open under the file key with the account
     /// it names: its number, the account it names, and whether that
     /// account is being made now (its creating work staged or committing,
@@ -534,9 +748,7 @@ impl DataKeys {
             .and_then(|_| file.write_all(&[0u8; SLOT]))
             .and_then(|()| file.sync_data())
             .map_err(io("clearing a data key slot"))?;
-        if let Some(changed) = inner.changed.as_mut() {
-            let _ = changed.insert(n);
-        }
+        inner.note_changed(n);
         if inner.slots.get(&named).is_some_and(|&(m, _)| m == n) {
             let _ = inner.slots.remove(&named);
             let _ = inner.cache.remove(&named);
@@ -773,9 +985,7 @@ impl DataKeys {
         if grows {
             inner.count += 1;
         }
-        if let Some(changed) = inner.changed.as_mut() {
-            let _ = changed.insert(n);
-        }
+        inner.note_changed(n);
         let _ = inner.slots.insert(account, (n, now_ms));
         if inner.cache.len() >= CACHE {
             inner.cache.clear();
@@ -954,9 +1164,7 @@ impl DataKeys {
         // the free list: they may be other accounts' slots that the file
         // lost, which a repair puts back.
         inner.count = inner.count.max(n + 1);
-        if let Some(changed) = inner.changed.as_mut() {
-            let _ = changed.insert(n);
-        }
+        inner.note_changed(n);
         Ok(n)
     }
 
@@ -1145,9 +1353,7 @@ impl DataKeys {
             .and_then(|_| file.write_all(&[0u8; SLOT]))
             .and_then(|()| file.sync_data())
             .map_err(io("destroying a data key"))?;
-        if let Some(changed) = inner.changed.as_mut() {
-            let _ = changed.insert(n);
-        }
+        inner.note_changed(n);
         if inner.slots.get(&named).is_some_and(|&(m, _)| m == n) {
             let _ = inner.slots.remove(&named);
         }
@@ -1186,9 +1392,7 @@ impl DataKeys {
         file.sync_data().map_err(io("destroying a data key"))?;
         let _ = inner.extra.remove(&account);
         for &m in &all {
-            if let Some(changed) = inner.changed.as_mut() {
-                let _ = changed.insert(m);
-            }
+            inner.note_changed(m);
             inner.free_slot(m);
         }
         let _ = inner.slots.remove(&account);
@@ -1762,6 +1966,104 @@ mod tests {
                 None => assert!(destroyed, "{i}"),
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A re-key's copy of the file holds every slot written after it was
+    /// read: keys made and destroyed between the copy and its catch-up,
+    /// and between that and the switch, read back under the new file key
+    /// alone once the copy is in the file's place.
+    #[test]
+    fn test_slots_written_between_a_rekeys_copy_and_its_switch_are_in_the_copy() {
+        let dir = reseal_dir("rekeyed-between");
+        let path = dir.join("account-keys");
+        let account = |i: u32| {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&(i + 1).to_le_bytes());
+            AccountId::from_bytes(bytes)
+        };
+        let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+        let mut made: Vec<_> = (0..10)
+            .map(|i| (account(i), keys.get_or_make(account(i), 5).unwrap()))
+            .collect();
+        keys.write_rekeyed(1, &[7; 32]).unwrap();
+        // Between the copy and the catch-up with writes held.
+        made.extend((10..20).map(|i| (account(i), keys.get_or_make(account(i), 6).unwrap())));
+        keys.destroy(account(0)).unwrap();
+        keys.finish_rekeyed().unwrap();
+        // Between the catch-up and the switch.
+        made.extend((20..25).map(|i| (account(i), keys.get_or_make(account(i), 7).unwrap())));
+        keys.destroy(account(1)).unwrap();
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: None,
+        };
+        keys.switch_rekeyed(next.clone()).unwrap();
+        drop(keys);
+        let keys = DataKeys::open(&path, next).unwrap();
+        for (i, (who, key)) in made.iter().enumerate() {
+            match keys.get(*who).unwrap() {
+                Some(read) => {
+                    assert!(i > 1, "{i} was destroyed");
+                    assert_eq!(*read, **key, "{i}");
+                }
+                None => assert!(i <= 1, "{i} is lost"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A re-key's copy is put in the file's place at the next open only
+    /// when it is under the generation the open's keys name and the file is
+    /// not: a copy left by a stop before the switch, or one of another
+    /// generation, is removed and the file kept.
+    #[test]
+    fn test_a_rekeys_copy_is_taken_only_under_the_generation_of_the_keys() {
+        let dir = reseal_dir("rekeyed-generation");
+        let path = dir.join("account-keys");
+        let ann = AccountId::from_bytes([1; 16]);
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: None,
+        };
+        let made = {
+            let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+            let made = keys.get_or_make(ann, 5).unwrap();
+            keys.write_rekeyed(1, &[7; 32]).unwrap();
+            made
+        };
+        let copy = path.with_extension(REKEYED);
+        let saved = std::fs::read(&copy).unwrap();
+        // Stopped before the switch: the keys still name generation 0.
+        {
+            let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+            assert!(!copy.exists());
+            assert_eq!(keys.generation(), 0);
+            assert_eq!(*keys.get(ann).unwrap().unwrap(), *made);
+        }
+        // A copy of a generation the keys do not name.
+        std::fs::write(&copy, &saved).unwrap();
+        {
+            let keys = DataKeys::open(
+                &path,
+                SlotKeys {
+                    generation: 2,
+                    ..next.clone()
+                },
+            )
+            .unwrap();
+            assert!(!copy.exists());
+            assert_eq!(keys.generation(), 0);
+        }
+        // Stopped after the switch, before the copy took the file's place.
+        std::fs::write(&copy, &saved).unwrap();
+        let keys = DataKeys::open(&path, next).unwrap();
+        assert!(!copy.exists());
+        assert_eq!(keys.generation(), 1);
+        assert_eq!(*keys.get(ann).unwrap().unwrap(), *made);
+        drop(keys);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

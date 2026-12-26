@@ -125,6 +125,9 @@ pub(crate) struct Store {
     /// The sequence number from which every content section is sealed:
     /// `u64::MAX` until the store is sealed.
     sealed_from: AtomicU64,
+    /// Sealed in memory only: the mark is written at the next checkpoint
+    /// ([`note_sealed`](Self::note_sealed)).
+    mark_due: AtomicBool,
     /// The compaction record as last written ([`META_DUE`]).
     due: AtomicU8,
     /// True once a read in this process found a plaintext value where the
@@ -151,6 +154,7 @@ impl Store {
             keys: RwLock::new(keys.map(Arc::new)),
             sealed: AtomicBool::new(false),
             sealed_from: AtomicU64::new(u64::MAX),
+            mark_due: AtomicBool::new(false),
             due: AtomicU8::new(0),
             plain_read: AtomicBool::new(false),
             priors: crate::engine::Priors::default(),
@@ -266,17 +270,66 @@ impl Store {
         batch.write(&self.lsm, &self.priors)?;
         self.sealed_from.store(from, Ordering::Release);
         self.sealed.store(true, Ordering::Release);
+        self.mark_due.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// True when the sealed mark is sealed under the current file key, or
-    /// there is none.
+    /// As [`mark_sealed`](Self::mark_sealed), in memory: the store refuses
+    /// plaintext from `from` on at once, and the mark is written by the
+    /// next checkpoint, so an open that fails leaves the files as they
+    /// were.
+    pub(crate) fn note_sealed(&self, from: Seq) {
+        self.sealed_from.store(from, Ordering::Release);
+        self.sealed.store(true, Ordering::Release);
+        self.mark_due.store(true, Ordering::Release);
+    }
+
+    /// As [`note_sealed`](Self::note_sealed), without writing the mark: a
+    /// re-key's pass has not sealed every value under the current key yet,
+    /// and a mark under it would say it had. The pass writes it once a
+    /// whole round finds nothing left to seal.
+    pub(crate) fn hold_sealed(&self, from: Seq) {
+        self.sealed_from.store(from, Ordering::Release);
+        self.sealed.store(true, Ordering::Release);
+    }
+
+    /// True when a sealed value of the store is under a key other than the
+    /// current file key: a count over every value, read from the store.
+    pub(crate) fn holds_under_previous(&self) -> Result<bool> {
+        let Some(keys) = self.keys() else {
+            return Ok(false);
+        };
+        for (key, value) in self.lsm.scan_prefix(&self.prefix)? {
+            if self.holds_sealed(&key) && seal::is_sealed(&value) && !keys.is_current(&value) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// True while the mark [`note_sealed`](Self::note_sealed) noted is not
+    /// written yet.
+    pub(crate) fn mark_due(&self) -> bool {
+        self.mark_due.load(Ordering::Acquire)
+    }
+
+    /// True when the sealed mark is sealed under the current file key. A
+    /// missing mark never says the pass is done.
     pub(crate) fn mark_is_current(&self) -> bool {
         match (self.lsm.get(META_SEALED), self.keys()) {
-            (Ok(None), _) => true,
             (Ok(Some(mark)), Some(keys)) => keys.is_current(&mark),
             _ => false,
         }
+    }
+
+    /// True when the store holds a value it seals in plaintext.
+    pub(crate) fn holds_plaintext(&self) -> Result<bool> {
+        for (key, value) in self.lsm.scan_prefix(&self.prefix)? {
+            if self.holds_sealed(&key) && !seal::is_sealed(&value) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// True when the value at `key` is one this store seals.
@@ -437,6 +490,10 @@ impl Store {
             }
             let value = if seal::is_sealed(&value) {
                 keys.open_value(&key, &value)?
+            } else if self.is_sealed() {
+                // Plaintext in a sealed store was never written by this
+                // database: sealing it would make it read as genuine.
+                return Err(Error::corrupt("a content value stored in plaintext", 0));
             } else {
                 plain = true;
                 value
@@ -499,6 +556,7 @@ mod tests {
                 generation,
                 lasting: None,
                 retiring: None,
+                id: Default::default(),
             },
             crypt_io::Zeroizing::new([byte; 32]),
         )
@@ -642,6 +700,29 @@ mod tests {
     }
 
     #[test]
+    fn test_a_pass_never_seals_plaintext_found_in_a_sealed_store() {
+        let dir = temp_dir();
+        let store = Store::open(Lsm::open(&dir).unwrap(), 2, Some(keys(0, 7))).unwrap();
+        let mut batch = Batch::new();
+        batch.put(key(b'v', &[0, 0, 0, 5]), b"real revision");
+        store.write(batch).unwrap();
+        store.mark_sealed(9).unwrap();
+        // Written into the files by someone without the key.
+        let mut batch = lsm_db::Batch::new();
+        batch.put(key(b'v', &[0, 0, 0, 6]), b"planted");
+        store.lsm().write(batch).unwrap();
+        assert!(store.get(key(b'v', &[0, 0, 0, 6])).is_err());
+        let lock = std::sync::Mutex::new(());
+        assert!(store.reseal(&[], &lock).is_err_and(|e| e.is_corrupt()));
+        // Left as found, never sealed into a value that reads as genuine.
+        let raw = store.lsm().get(key(b'v', &[0, 0, 0, 6])).unwrap().unwrap();
+        assert_eq!(raw, b"planted");
+        assert!(store.get(key(b'v', &[0, 0, 0, 6])).is_err());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn test_a_pass_seals_values_of_the_previous_generation_again() {
         let dir = temp_dir();
         let old = keys(0, 7);
@@ -684,6 +765,7 @@ mod power_cut {
                 generation: 0,
                 lasting: None,
                 retiring: None,
+                id: Default::default(),
             },
             crypt_io::Zeroizing::new([7; 32]),
         )

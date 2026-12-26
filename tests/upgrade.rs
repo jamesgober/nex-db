@@ -1,5 +1,11 @@
 //! Databases 0.8.1 wrote, opened by this version.
 //!
+//! Content 0.8.1 stored is in plaintext, which this version refuses: such a
+//! database takes 0.9.56's `encrypt_content` first, then `reauthenticate`.
+//! `db-0.8.1-then-0.9.56` and `db-0.8.1-stopped-then-0.9.56` are the two
+//! fixtures below after 0.9.56 opened them, ran `encrypt_content` and
+//! `compact`, and closed.
+//!
 //! The fixtures were written by 0.8.1 with every engine in use: an account
 //! in the default realm and one in a realm of its own, a session, an API
 //! key and a revoked one, pages published, one published twice, one with a
@@ -8,8 +14,8 @@
 //! its own. `db-0.8.1` was closed; `db-0.8.1-stopped` was stopped without
 //! closing, so its log holds commits the stores have not taken yet.
 //!
-//! Each test opens a copy, checks everything 0.8.1 wrote, writes, and opens
-//! it again.
+//! Each test accepts a copy, checks everything 0.8.1 wrote, writes, and
+//! opens it again.
 
 #![cfg(all(feature = "auth", feature = "content"))]
 
@@ -65,6 +71,18 @@ fn fixture(dir: &TempDir, name: &str) -> PathBuf {
     at
 }
 
+/// Accept a folder an older version wrote, as 0.9.57 asks once: the first
+/// open refuses it, `reauthenticate` takes it as it is.
+fn accept(path: &Path, keys: nex_db::Keys) {
+    match Database::builder(path).keys(keys.clone()).open() {
+        Err(
+            nex_db::Error::Unauthenticated { .. } | nex_db::Error::WrittenByOlderVersion { .. },
+        ) => {}
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    let _ = nex_db::reauthenticate(path, keys).unwrap();
+}
+
 /// What 0.8.1 printed when it wrote a fixture.
 struct Written {
     name: &'static str,
@@ -80,7 +98,7 @@ struct Written {
 }
 
 const CLOSED: Written = Written {
-    name: "db-0.8.1",
+    name: "db-0.8.1-then-0.9.56",
     ann: "01M9YB13DC77YR8M621NJD4Z0W",
     bob: "01M9YB13DY9YT2J80HANVB8P56",
     token: "AQAAAH9URo1efBwGNBjsqsVhdR49hOWYSmwFOeAnkeWNDYfp",
@@ -93,7 +111,7 @@ const CLOSED: Written = Written {
 };
 
 const STOPPED: Written = Written {
-    name: "db-0.8.1-stopped",
+    name: "db-0.8.1-stopped-then-0.9.56",
     ann: "01M9YB1PVF5JGBX9XNXSXCMN9K",
     bob: "01M9YB1PW3NP1B6KVRTGGVGJ4K",
     token: "AQAAACF7CoOoJ2r0lPQodvWnvgBbhiUzvvoj_7nkocLSSwC2",
@@ -222,6 +240,7 @@ fn check(db: &Database, w: &Written) {
 fn upgrade(w: &Written) {
     let dir = TempDir::new(w.name);
     let path = fixture(&dir, w.name);
+    accept(&path, nex_db::Keys::default());
     let new = {
         let db = Database::open(&path).unwrap();
         check(&db, w);
@@ -267,10 +286,63 @@ fn test_a_database_0_8_1_closed_opens() {
 }
 
 /// A database 0.8.1 stopped without closing opens: its log, in 0.8.1's
-/// record formats, is replayed, and everything in it reads back.
+/// record formats, was replayed (by 0.9.56), and everything in it reads
+/// back.
 #[test]
 fn test_a_database_0_8_1_stopped_opens() {
     upgrade(&STOPPED);
+}
+
+/// A database as 0.8.1 left it, its content in plaintext, stays closed,
+/// also after `reauthenticate`: it opens once 0.9.56 seals its content.
+/// Closed, its content files are not changed. Stopped, its content is in
+/// its log only, found by the replay; the store is left without its sealed
+/// mark (written only by a checkpoint after an open that succeeds), so
+/// 0.9.56 still takes it, as checked by hand with 0.9.56: refused here,
+/// sealed by 0.9.56's `encrypt_content`, then accepted here.
+#[test]
+fn test_a_database_0_8_1_left_needs_0_9_56_first() {
+    for name in ["db-0.8.1", "db-0.8.1-stopped"] {
+        let dir = TempDir::new(name);
+        let path = fixture(&dir, name);
+        let content = files(&path.join("content"));
+        let refused = |result: Result<(), nex_db::Error>| {
+            assert!(
+                matches!(&result, Err(nex_db::Error::Corrupt { what, .. }) if what.contains("plaintext"))
+                    || matches!(&result, Err(nex_db::Error::Unauthenticated { .. })),
+                "{name}: {result:?}"
+            );
+        };
+        refused(Database::open(&path).map(|_| ()));
+        let accepted = nex_db::reauthenticate(&path, nex_db::Keys::default());
+        assert!(
+            matches!(&accepted, Err(nex_db::Error::Corrupt { what, .. }) if what.contains("plaintext")),
+            "{name}: {accepted:?}"
+        );
+        refused(Database::open(&path).map(|_| ()));
+        if name == "db-0.8.1" {
+            assert!(
+                files(&path.join("content")) == content,
+                "{name}: a content file changed"
+            );
+        }
+    }
+}
+
+/// Every file under `dir` but the lock files, with its bytes.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else if path.file_name().is_some_and(|name| name != "LOCK") {
+            let bytes = std::fs::read(&path).unwrap();
+            found.push((path, bytes));
+        }
+    }
+    found.sort();
+    found
 }
 
 /// A database 0.9.55 left read-only, with the erasure of an account in its
@@ -298,6 +370,12 @@ fn test_an_erasure_a_bad_api_key_row_stopped_lands_at_open() {
     const PASSWORD: &str = "correct horse battery staple";
     let t = TempDir::new("erasure-0.9.55");
     let dir = fixture(&t, "erasure-0.9.55");
+    // The first answer this version gives a database 0.9.55 wrote.
+    match Database::open(&dir) {
+        Err(nex_db::Error::Unauthenticated { what }) => println!("first open: {what}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    accept(&dir, nex_db::Keys::default());
     let rows = Rows::default();
     let db = Database::builder(&dir)
         .observer(rows.clone())
@@ -322,6 +400,355 @@ fn test_an_erasure_a_bad_api_key_row_stopped_lands_at_open() {
     assert_eq!(db.auth().api_keys(carol).unwrap().len(), 1);
     db.auth().erase_account(carol).unwrap();
     assert_eq!(db.health(), Health::Ready);
+}
+
+/// Databases 0.9.56 and 0.9.55 stopped right after a re-key's switch, then
+/// opened and checkpointed under the new key, open with this version once
+/// accepted, and so do a backup of each and its restore. Replay skips an
+/// auth commit the store and the session checkpoint already hold, unread.
+///
+/// `rekey-0.9.56-stopped` was written by 0.9.56, and `rekey-0.9.55-stopped`
+/// by 0.9.55, each built from its tag with `--cfg outage`: a page
+/// published, then Ann signed up (password "the account's own password"),
+/// under secret `[1; 32]`; a re-key to secret `[2; 32]` stopped at the
+/// crash point right after its switch; then, under `[2; 32]`, opened and
+/// closed, opened and checkpointed (with a test build's checkpoint, which
+/// cuts the log without a commit), and opened once more.
+#[test]
+fn test_databases_0_9_56_and_0_9_55_stopped_after_a_rekeys_switch_open() {
+    const PASSWORD: &str = "the account's own password";
+    for name in ["rekey-0.9.56-stopped", "rekey-0.9.55-stopped"] {
+        opens_after_a_stopped_rekey(name, PASSWORD);
+    }
+}
+
+fn opens_after_a_stopped_rekey(name: &str, password: &str) {
+    let t = TempDir::new(name);
+    let dir = fixture(&t, name);
+    let key = || nex_db::Keys::secret(&mut [2u8; 32]);
+    accept(&dir, key());
+    // A backup taken as it stands, with the account's commit still in its
+    // log, restores and opens.
+    {
+        let db = Database::builder(&dir).keys(key()).open().unwrap();
+        let _ = db.backup(t.0.join("backup")).unwrap();
+    }
+    let _ = nex_db::restore(
+        t.0.join("backup"),
+        t.0.join("restored"),
+        nex_db::RestorePoint::Latest,
+    )
+    .unwrap();
+    let restored = Database::builder(t.0.join("restored"))
+        .keys(key())
+        .open()
+        .unwrap();
+    assert!(matches!(
+        restored.auth().verify_password("ann@example.com", password),
+        Ok(nex_db::PasswordCheck::Verified(_))
+    ));
+    drop(restored);
+    for round in 0..3 {
+        let db = Database::builder(&dir)
+            .keys(key())
+            .open()
+            .unwrap_or_else(|e| panic!("{name}, open {round}: {e:?}"));
+        assert!(matches!(
+            db.auth().verify_password("ann@example.com", password),
+            Ok(nex_db::PasswordCheck::Verified(_))
+        ));
+        assert!(!db.key_status().unwrap().finishing());
+        let _ = db
+            .auth()
+            .sign_up(&format!("u{round}@example.com"), password)
+            .unwrap();
+    }
+}
+
+/// Re-keys 0.9.56 and 0.9.55 left unfinished, each written by that version
+/// built from its tag (see `tests/fixtures/rekey-fixtures.md`): Ann and Bob
+/// signed up (password "the account's own password") and two pages under
+/// secret `[1; 32]`, then a re-key to `[2; 32]` stopped right after its
+/// switch (the key ring written, before the next checkpoint), as a power
+/// cut leaves it (`-switched`), and the same opened again under the new key
+/// and stopped in the middle of a checkpoint, once the content pass had
+/// written its first batch (`-pass`). The `-finished` copies are the same
+/// directories after that version finished the re-key.
+///
+/// This version refuses each (`RekeyUnfinished`), under `reauthenticate`
+/// too, and changes no data: taken over here, the
+/// content store's previous keys could go before its values were sealed
+/// again. Once the version that began the re-key has finished it,
+/// `reauthenticate` takes the directory and every page reads back.
+#[test]
+fn test_a_rekey_an_earlier_version_left_unfinished_is_refused_until_it_finishes() {
+    const PASSWORD: &str = "the account's own password";
+    let new_key = || nex_db::Keys::secret(&mut [2u8; 32]);
+    for version in ["0.9.56", "0.9.55"] {
+        for name in ["switched", "pass"] {
+            let pages = 2;
+            let case = format!("rekey-{version}-{name}");
+            let t = TempDir::new(&case);
+            let dir = fixture(&t, &case);
+            // The log's synced mark is the one file a refused open writes
+            // here (wal-db writes it as it reads the log; the `-switched`
+            // copies were taken before their log wrote one). These copies
+            // hold no torn log tail and no temporary files, which any open
+            // finishes or removes first.
+            let synced = dir.join("core").join("log").join("synced");
+            let files = |dir: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+                files(dir)
+                    .into_iter()
+                    .filter(|(path, _)| *path != synced)
+                    .collect()
+            };
+            let before = files(&dir);
+            for _ in 0..2 {
+                assert!(
+                    matches!(
+                        Database::builder(&dir).keys(new_key()).open(),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: open"
+                );
+                assert!(
+                    matches!(
+                        nex_db::reauthenticate(&dir, new_key()),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: reauthenticate"
+                );
+            }
+            let after = files(&dir);
+            let changed: Vec<_> = after
+                .iter()
+                .filter(|f| !before.contains(f))
+                .map(|(path, _)| path.strip_prefix(&dir).unwrap().to_path_buf())
+                .collect();
+            assert!(
+                before.len() == after.len() && changed.is_empty(),
+                "{case}: files changed: {changed:?}, {} before, {} after",
+                before.len(),
+                after.len()
+            );
+
+            let done = format!("{case}-finished");
+            let t = TempDir::new(&done);
+            let dir = fixture(&t, &done);
+            accept(&dir, new_key());
+            let db = Database::builder(&dir).keys(new_key()).open().unwrap();
+            assert!(!db.key_status().unwrap().finishing(), "{done}");
+            for who in ["ann@example.com", "bob@example.com"] {
+                assert!(matches!(
+                    db.auth().verify_password(who, PASSWORD),
+                    Ok(nex_db::PasswordCheck::Verified(_))
+                ));
+            }
+            let content = db.content();
+            let read = (0..pages)
+                .filter(|i| {
+                    content
+                        .resolve_draft(DEFAULT_SITE, &format!("/{}/{}", i / 500, i % 500))
+                        .unwrap()
+                        .and_then(|route| content.draft(route.entity()).unwrap())
+                        .is_some_and(|entry| format!("{entry:?}").contains("ok words"))
+                })
+                .count();
+            assert_eq!(read, pages, "{done}");
+        }
+    }
+}
+
+/// Backups 0.9.56 and 0.9.55 took during a re-key, each version built from
+/// its tag: as for the re-keys above, then a backup right after the switch
+/// (`backup-..-switched`), or of the `-pass` directory above opened again
+/// (`backup-..-pass`). Beside each: the directory that version restored
+/// from it, and that directory after that version finished the re-key. The
+/// directory restored from `-pass` holds 2,100 pages, more than one
+/// checkpoint seals again (see `tests/fixtures/rekey-fixtures.md`); the
+/// others hold two.
+///
+/// No path through this version takes such a backup before the re-key has
+/// finished, and none changes a byte of the backup: `restore` refuses it
+/// (no record), `restore_unauthenticated` restores it, and the restored
+/// directory is refused by `open` (`BackupBeforeAuthentication`) and by
+/// `reauthenticate` (`RekeyUnfinished`); the directory the earlier version
+/// restored is refused by both (`RekeyUnfinished`). Refusals change no
+/// data. The way out: the version that took the
+/// backup restores it and finishes the re-key, then `reauthenticate`, and
+/// every page and account reads back.
+#[test]
+fn test_a_backup_taken_during_an_earlier_versions_rekey_is_taken_once_that_version_finished_it() {
+    const PASSWORD: &str = "the account's own password";
+    let new_key = || nex_db::Keys::secret(&mut [2u8; 32]);
+    let without_synced = |dir: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+        files(dir)
+            .into_iter()
+            .filter(|(path, _)| {
+                !(path.file_name().is_some_and(|n| n == "synced")
+                    && path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|n| n == "log"))
+            })
+            .collect()
+    };
+    let unchanged = |dir: &Path, before: &[(PathBuf, Vec<u8>)], what: &str| {
+        let after = without_synced(dir);
+        assert!(before == after.as_slice(), "{what}: files changed");
+    };
+    for version in ["0.9.56", "0.9.55"] {
+        for name in ["switched", "pass"] {
+            let pages = 2;
+            let case = format!("{version}-rekey-{name}");
+            let t = TempDir::new(&format!("backup-{case}"));
+            let backup = fixture(&t, &format!("backup-{case}"));
+            let kept = files(&backup);
+            let into = t.0.join("restored");
+            assert!(
+                matches!(
+                    nex_db::restore(&backup, &into, nex_db::RestorePoint::Latest),
+                    Err(nex_db::Error::BackupBeforeAuthentication)
+                ),
+                "{case}: restore"
+            );
+            let _ = nex_db::restore_unauthenticated(&backup, &into, nex_db::RestorePoint::Latest)
+                .unwrap();
+            assert!(kept == files(&backup), "{case}: the backup changed");
+            let before = without_synced(&into);
+            for _ in 0..2 {
+                assert!(
+                    matches!(
+                        Database::builder(&into).keys(new_key()).open(),
+                        Err(nex_db::Error::BackupBeforeAuthentication)
+                    ),
+                    "{case}: open after restore_unauthenticated"
+                );
+                assert!(
+                    matches!(
+                        nex_db::reauthenticate(&into, new_key()),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: reauthenticate after restore_unauthenticated"
+                );
+            }
+            unchanged(&into, &before, &case);
+
+            let t = TempDir::new(&format!("restored-{case}"));
+            let dir = fixture(&t, &format!("restored-{case}"));
+            let before = without_synced(&dir);
+            for _ in 0..2 {
+                assert!(
+                    matches!(
+                        Database::builder(&dir).keys(new_key()).open(),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: open of the earlier version's restore"
+                );
+                assert!(
+                    matches!(
+                        nex_db::reauthenticate(&dir, new_key()),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: reauthenticate of the earlier version's restore"
+                );
+            }
+            unchanged(&dir, &before, &case);
+
+            let done = format!("restored-{case}-finished");
+            let t = TempDir::new(&done);
+            let dir = fixture(&t, &done);
+            accept(&dir, new_key());
+            let db = Database::builder(&dir).keys(new_key()).open().unwrap();
+            assert!(!db.key_status().unwrap().finishing(), "{done}");
+            for who in ["ann@example.com", "bob@example.com"] {
+                assert!(matches!(
+                    db.auth().verify_password(who, PASSWORD),
+                    Ok(nex_db::PasswordCheck::Verified(_))
+                ));
+            }
+            let content = db.content();
+            let read = (0..pages)
+                .filter(|i| {
+                    content
+                        .resolve_draft(DEFAULT_SITE, &format!("/{}/{}", i / 500, i % 500))
+                        .unwrap()
+                        .and_then(|route| content.draft(route.entity()).unwrap())
+                        .is_some_and(|entry| format!("{entry:?}").contains("ok words"))
+                })
+                .count();
+            assert_eq!(read, pages, "{done}");
+        }
+    }
+}
+
+/// A backup 0.9.57 took and restored, then opened first by 0.9.56 or
+/// 0.9.55 (its restore marker still in place), re-keyed there to `[2; 32]`
+/// and stopped right after the switch (`-switched`), or opened again and
+/// stopped in the middle of a checkpoint (`-pass`); `-pass-finished` is the
+/// latter after that version finished the re-key. Ann and Bob, two pages.
+///
+/// The key ring shows that version began the re-key, so this version
+/// refuses both (`RekeyUnfinished`), under `reauthenticate` too, whatever
+/// the restore marker says, and changes no data.
+/// Once that version has finished it, `reauthenticate` takes it.
+#[test]
+fn test_a_rekey_an_earlier_version_began_after_this_versions_restore_is_refused() {
+    const PASSWORD: &str = "the account's own password";
+    let new_key = || nex_db::Keys::secret(&mut [2u8; 32]);
+    for version in ["0.9.56", "0.9.55"] {
+        for name in ["switched", "pass"] {
+            let case = format!("restored-0.9.57-then-{version}-rekey-{name}");
+            let t = TempDir::new(&case);
+            let dir = fixture(&t, &case);
+            assert!(dir.join("auth").join("restored").exists(), "{case}: marker");
+            let synced = dir.join("core").join("log").join("synced");
+            let files = |dir: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+                files(dir)
+                    .into_iter()
+                    .filter(|(path, _)| *path != synced)
+                    .collect()
+            };
+            let before = files(&dir);
+            for _ in 0..2 {
+                assert!(
+                    matches!(
+                        Database::builder(&dir).keys(new_key()).open(),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: open"
+                );
+                assert!(
+                    matches!(
+                        nex_db::reauthenticate(&dir, new_key()),
+                        Err(nex_db::Error::RekeyUnfinished { replica: false })
+                    ),
+                    "{case}: reauthenticate"
+                );
+            }
+            assert!(before == files(&dir), "{case}: files changed");
+        }
+        let done = format!("restored-0.9.57-then-{version}-rekey-pass-finished");
+        let t = TempDir::new(&done);
+        let dir = fixture(&t, &done);
+        accept(&dir, new_key());
+        let db = Database::builder(&dir).keys(new_key()).open().unwrap();
+        assert!(!db.key_status().unwrap().finishing(), "{done}");
+        for who in ["ann@example.com", "bob@example.com"] {
+            assert!(matches!(
+                db.auth().verify_password(who, PASSWORD),
+                Ok(nex_db::PasswordCheck::Verified(_))
+            ));
+        }
+        let content = db.content();
+        for i in 0..2 {
+            let route = content
+                .resolve_draft(DEFAULT_SITE, &format!("/0/{i}"))
+                .unwrap()
+                .unwrap();
+            assert!(content.draft(route.entity()).unwrap().is_some(), "{done}");
+        }
+    }
 }
 
 /// Databases 0.9.48 wrote with every one-way step taken, opened by this
@@ -705,6 +1132,8 @@ mod steps {
     fn upgrade(w: &Written) {
         let dir = TempDir::new(w.name);
         let path = fixture(&dir, w.name);
+        let mut key = ROOT_KEY;
+        super::accept(&path, Keys::secret(&mut key));
         let ann: AccountId = w.ann.parse().unwrap();
         {
             let db = open(&path);
@@ -815,7 +1244,14 @@ mod steps {
         let dir = TempDir::new("steps-backup");
         let backup = fixture(&dir, "steps-0.9.48-backup");
         let into = dir.0.join("restored");
-        let _ = nex_db::restore(&backup, &into, RestorePoint::Latest).unwrap();
+        // A backup an older version made holds no record to check it by.
+        assert!(matches!(
+            nex_db::restore(&backup, &into, RestorePoint::Latest),
+            Err(nex_db::Error::BackupBeforeAuthentication)
+        ));
+        let _ = nex_db::restore_unauthenticated(&backup, &into, RestorePoint::Latest).unwrap();
+        let mut key = ROOT_KEY;
+        let _ = nex_db::reauthenticate(&into, Keys::secret(&mut key)).unwrap();
         let db = open(&into);
         assert_eq!(db.health(), Health::Ready);
         assert_eq!(
@@ -912,12 +1348,14 @@ mod shipment {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let replica_dir = dir.0.join("replica");
         // From a copy: a restore takes the backup directory's lock.
-        let _ = nex_db::restore(
+        let _ = nex_db::restore_unauthenticated(
             fixture(&dir, &format!("{}-backup", s.name)),
             &replica_dir,
             RestorePoint::Latest,
         )
         .unwrap();
+        let mut key = ROOT_KEY;
+        let _ = nex_db::reauthenticate(&replica_dir, Keys::secret(&mut key)).unwrap();
         let bytes = std::fs::read(fixtures.join(format!("{}.bin", s.name))).unwrap();
         assert_eq!(&bytes[..10], b"NXDBSHIP\x02\x00");
 

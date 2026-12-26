@@ -108,7 +108,14 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
             .ok_or(Error::ReplicaBehind { oldest: after.0 })?
             .1,
     );
-    let keys = keys_frame(db, &mut records, noted)?;
+    // A section read from the log under seal keys a re-key dropped (the
+    // log still holds records from before its switch, past the one the
+    // replica holds): the replica is behind the re-key and restores from
+    // a backup.
+    let keys = match keys_frame(db, &mut records, noted) {
+        Err(Error::KeyUnavailable) if !noted => Err(Error::ReplicaBehind { oldest: after.0 }),
+        other => other,
+    }?;
     let mut preamble = [0u8; PREAMBLE];
     preamble[..8].copy_from_slice(MAGIC);
     preamble[8..10].copy_from_slice(&VERSION.to_le_bytes());
@@ -273,6 +280,12 @@ impl std::fmt::Debug for Replica {
 }
 
 impl Replica {
+    /// Tests only: the database the replica applies to.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
+    }
+
     pub(crate) fn new(db: Database) -> Result<Replica> {
         let _ = key_of(&db)?;
         let (seq, record) = db.core().last_record()?.ok_or(Error::invalid(

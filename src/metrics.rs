@@ -27,14 +27,15 @@ const SECURITY: &str = "nex_db_security_events_total";
 const COMPACTION_FAILURES: &str = "nex_db_compaction_failures_total";
 
 /// Every error code, in the order of [`Error::code`]'s numbers.
-const CODES: [&str; 20] = [
+const CODES: [&str; 26] = [
     "NEX-1001", "NEX-1002", "NEX-1003", "NEX-1004", "NEX-1005", "NEX-1006", "NEX-1007", "NEX-1008",
     "NEX-1009", "NEX-1010", "NEX-1011", "NEX-1012", "NEX-1013", "NEX-1014", "NEX-1015", "NEX-1016",
-    "NEX-1017", "NEX-1018", "NEX-1019", "NEX-1020",
+    "NEX-1017", "NEX-1018", "NEX-1019", "NEX-1020", "NEX-1021", "NEX-1022", "NEX-1023", "NEX-1024",
+    "NEX-1025", "NEX-1026",
 ];
 
 /// Security event kinds, as labels.
-const KINDS: [&str; 16] = [
+const KINDS: [&str; 17] = [
     "sign_in_failed",
     "locked_out",
     "sign_in_blocked",
@@ -51,6 +52,7 @@ const KINDS: [&str; 16] = [
     "rotated_token_reused",
     "recovery_code_failed",
     "identifier_mismatch",
+    "reauthenticated",
 ];
 
 /// Reports a database's commits, errors, and security events into a
@@ -146,6 +148,7 @@ impl Observer for Recorder {
             SecurityEvent::RotatedTokenReused { .. } => 13,
             SecurityEvent::RecoveryCodeFailed { .. } => 14,
             SecurityEvent::IdentifierMismatch => 15,
+            SecurityEvent::Reauthenticated => 16,
         };
         if let Some(counter) = self.security.get(kind) {
             counter.inc();
@@ -263,6 +266,7 @@ mod tests {
                 "recovery_code_failed",
             ),
             (SecurityEvent::IdentifierMismatch, "identifier_mismatch"),
+            (SecurityEvent::Reauthenticated, "reauthenticated"),
         ] {
             recorder.on_security_event(&event);
             let kind = LabelSet::from([("kind", kind)]);

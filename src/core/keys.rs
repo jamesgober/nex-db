@@ -57,6 +57,13 @@ const RING_MAGIC: &[u8; 8] = b"NXDBRING";
 const RING_FORMAT: u16 = 2;
 /// The format before the content index key.
 const RING_FORMAT_1: u16 = 1;
+/// Format 2 with one more byte, of flags (0.9.57): written only while a
+/// flag is set, so every other ring stays format 2, which earlier versions
+/// read.
+const RING_FORMAT_3: u16 = 3;
+/// Flag of format 3: the ring is a read replica's, whose re-key has not
+/// finished (see [`KeyRing::replica`]).
+const RING_REPLICA: u8 = 1;
 /// Magic, format, generation: the key ring's associated data.
 const RING_HEADER: usize = 8 + 2 + 4;
 /// Label of the key the key ring is sealed under.
@@ -116,6 +123,16 @@ impl Eq for Source {}
 impl Keys {
     /// A key file inside the database directory, `auth/keys`, created with
     /// the database. The default.
+    ///
+    /// Anyone who can read the directory holds the key, and anyone who can
+    /// write it can change the files and make the database's checks agree:
+    /// the records, the state record, and each backup's record are all
+    /// authenticated under this key. So is a copy of the directory, a
+    /// backup of it, or a disk image. Keep the key elsewhere (a file
+    /// outside the directory, the environment, the credential store, or a
+    /// secret derived and passed in with [`Keys::secret`]) wherever the
+    /// directory, its copies, or its backups can be read or written by
+    /// anyone the key must be kept from.
     #[must_use]
     pub fn in_directory() -> Keys {
         Keys(Source::Directory)
@@ -261,7 +278,83 @@ pub(crate) fn root_key(keys: &Keys, auth_dir: &Path, new_database: bool) -> Resu
         Source::Secret(key) => from_secret(key)?,
     };
     let ring = check(&root, auth_dir)?;
-    Ok(Root { key: root, ring })
+    Ok(Root {
+        key: root,
+        ring,
+        id: read_id(auth_dir)?,
+    })
+}
+
+/// The database id file, inside `auth/` (0.9.57).
+pub(crate) const ID_FILE: &str = "id";
+
+/// A database's id: 16 random bytes drawn when it is made, kept in
+/// `auth/id` in plain form and read without the key. Every MAC that
+/// authenticates the database's state binds it, so two databases under one
+/// root key cannot swap records or stores; the file itself needs no MAC, as
+/// changing it fails every one of those checks.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DbId(pub(crate) [u8; 16]);
+
+impl std::fmt::Debug for DbId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DbId(..)")
+    }
+}
+
+/// The id in `auth_dir`. A missing or malformed file gives an id of zeros,
+/// which no database made by 0.9.57 or later has: every check bound to it
+/// then fails, and the database stays closed until
+/// [`reauthenticate`](crate::reauthenticate).
+pub(crate) fn read_id(auth_dir: &Path) -> Result<DbId> {
+    Ok(fs::read_optional(&auth_dir.join(ID_FILE))?
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok())
+        .map_or(DbId([0; 16]), DbId))
+}
+
+/// Write `id` to `auth_dir`.
+pub(crate) fn write_id(auth_dir: &Path, id: DbId) -> Result<()> {
+    fs::create_dir(auth_dir)?;
+    fs::write_atomic(&auth_dir.join(ID_FILE), &id.0)
+}
+
+/// Draw a new id and write it to `auth_dir`, unless a whole one is there:
+/// a first open that a crash stopped keeps the id it drew.
+pub(crate) fn create_id(auth_dir: &Path) -> Result<DbId> {
+    let found = read_id(auth_dir)?;
+    if found.0 != [0; 16] {
+        return Ok(found);
+    }
+    let id = draw_id()?;
+    write_id(auth_dir, id)?;
+    Ok(id)
+}
+
+/// A new database id, not written anywhere yet.
+pub(crate) fn draw_id() -> Result<DbId> {
+    let drawn = crypt_io::generate_key().map_err(|e| Error::storage("drawing random bytes", e))?;
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&drawn[..16]);
+    Ok(DbId(id))
+}
+
+/// A key for one purpose, derived from `base` and bound to the database
+/// `id` and to `scope` (a realm and store, say): each part goes in with
+/// its length in front, so no two inputs read alike.
+pub(crate) fn bound_key(
+    base: &[u8; 32],
+    purpose: &[u8],
+    id: &DbId,
+    scope: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let mut input = Zeroizing::new(Vec::with_capacity(8 + purpose.len() + 16 + scope.len()));
+    input.extend_from_slice(&(purpose.len() as u32).to_le_bytes());
+    input.extend_from_slice(purpose);
+    input.extend_from_slice(&(id.0.len() as u32).to_le_bytes());
+    input.extend_from_slice(&id.0);
+    input.extend_from_slice(&(scope.len() as u32).to_le_bytes());
+    input.extend_from_slice(scope);
+    Zeroizing::new(crypt_io::mac::blake3_keyed(base, &input))
 }
 
 /// Get a new root key for a re-key from `keys`, creating a key file that
@@ -406,6 +499,25 @@ pub(crate) struct Retiring {
     pub(crate) file: Zeroizing<[u8; 32]>,
 }
 
+impl Retiring {
+    /// The same keys without the log seal key (zeros in the ring): a
+    /// re-key of a database that is not a replica flushes every store to
+    /// its switch with writes held, so no log section under the previous
+    /// seal key is ever read again, and the key leaves the ring at the
+    /// switch. Only the file key stays, for values at rest.
+    pub(crate) fn without_seal(&self) -> Retiring {
+        Retiring {
+            seal: Zeroizing::new([0u8; 32]),
+            ..self.clone()
+        }
+    }
+
+    /// The log seal key, unless it left the ring ([`without_seal`](Self::without_seal)).
+    pub(crate) fn seal_key(&self) -> Option<&[u8; 32]> {
+        (*self.seal != [0u8; 32]).then_some(&*self.seal)
+    }
+}
+
 /// The id of a key of kind `kind` (the low byte) in key generation
 /// `generation`: generation 0 keeps the ids from before re-keying.
 pub(crate) fn generation_id(kind: u32, generation: u32) -> u32 {
@@ -452,9 +564,39 @@ pub(crate) struct KeyRing {
     /// The previous generation's encryption keys, by collection, while
     /// values sealed under them may remain.
     pub(crate) retiring: Vec<(u32, Retiring)>,
+    /// A read replica's ring whose re-key has not finished (0.9.57): it
+    /// still holds the previous seal keys, for what its primary wrote
+    /// before its own re-key. A normal open of the directory refuses it;
+    /// `reauthenticate` makes it a primary's. Cleared with `retiring`.
+    pub(crate) replica: bool,
 }
 
 impl KeyRing {
+    /// True when the ring holds a re-key that a version before 0.9.57
+    /// began, or that such a version re-keyed again after a later one, and
+    /// that has not finished. That version finishes it: 0.9.57 refuses to
+    /// take it over (`Error::RekeyUnfinished`).
+    ///
+    /// What each version writes at a re-key's switch, in a ring sealed
+    /// under the new root key, so that no one without that key can write
+    /// one:
+    /// - 0.9.55 and 0.9.56: format 2; every retiring entry keeps its log
+    ///   seal key.
+    /// - 0.9.57 on a primary: format 2; every retiring entry's log seal key
+    ///   is zero ([`Retiring::without_seal`]).
+    /// - 0.9.57 on a read replica: format 3 with the replica flag; the seal
+    ///   keys stay until the re-key finishes. `reauthenticate` writes a
+    ///   primary's ring without them.
+    ///
+    /// Without retiring keys there is no re-key under way.
+    pub(crate) fn begun_by_an_earlier_version(&self) -> bool {
+        !self.replica
+            && self
+                .retiring
+                .iter()
+                .any(|(_, keys)| keys.seal_key().is_some())
+    }
+
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         let too_many = || Error::invalid("key ring", "too many realms");
         if self.lasting.len() > RING_REALMS || self.retiring.len() > RING_REALMS {
@@ -483,7 +625,19 @@ impl KeyRing {
             .as_ref()
             .ok_or(Error::invalid("key ring", "no content index key"))?;
         plain.extend_from_slice(&index[..]);
+        if self.replica {
+            plain.push(RING_REPLICA);
+        }
         Ok(plain)
+    }
+
+    /// The format this ring is written in.
+    fn format(&self) -> u16 {
+        if self.replica {
+            RING_FORMAT_3
+        } else {
+            RING_FORMAT
+        }
     }
 
     fn decode(generation: u32, format: u16, plain: &[u8]) -> Result<KeyRing> {
@@ -541,6 +695,13 @@ impl KeyRing {
             RING_FORMAT_1 => None,
             _ => Some(key(take(32)?)),
         };
+        let replica = match format {
+            RING_FORMAT_3 => match take(1)?[0] {
+                RING_REPLICA => true,
+                _ => return Err(corrupt()),
+            },
+            _ => false,
+        };
         if at != plain.len() {
             return Err(corrupt());
         }
@@ -550,12 +711,9 @@ impl KeyRing {
             index,
             lasting,
             retiring,
+            replica,
         })
     }
-}
-
-fn ring_header(generation: u32) -> [u8; RING_HEADER] {
-    ring_header_of(RING_FORMAT, generation)
 }
 
 fn ring_header_of(format: u16, generation: u32) -> [u8; RING_HEADER] {
@@ -579,7 +737,9 @@ pub(crate) fn read_ring(auth_dir: &Path, root: &RootKey) -> Result<Option<KeyRin
     };
     let header = bytes.get(..RING_HEADER).ok_or(Error::KeyUnavailable)?;
     let format = u16::from_le_bytes([header[8], header[9]]);
-    if &header[..8] != RING_MAGIC || !(format == RING_FORMAT || format == RING_FORMAT_1) {
+    if &header[..8] != RING_MAGIC
+        || !(format == RING_FORMAT || format == RING_FORMAT_1 || format == RING_FORMAT_3)
+    {
         return Err(Error::corrupt("the key ring", 0));
     }
     let generation =
@@ -594,7 +754,7 @@ pub(crate) fn read_ring(auth_dir: &Path, root: &RootKey) -> Result<Option<KeyRin
 
 /// Write `ring` to `auth_dir` sealed under `root`, then `root`'s key check.
 pub(crate) fn write_ring(auth_dir: &Path, root: &RootKey, ring: &KeyRing) -> Result<()> {
-    let header = ring_header(ring.generation);
+    let header = ring_header_of(ring.format(), ring.generation);
     let sealed = crypt_io::Crypt::xchacha20_poly1305()
         .encrypt_with_aad(&root.derive(RING_LABEL)[..], &ring.encode()?, &header)
         .map_err(|e| Error::storage("sealing the key ring", e))?;
@@ -610,6 +770,52 @@ pub(crate) fn write_ring(auth_dir: &Path, root: &RootKey, ring: &KeyRing) -> Res
 pub(crate) struct Root {
     pub(crate) key: RootKey,
     pub(crate) ring: Option<KeyRing>,
+    /// The database id, read from `auth/id` with the key.
+    pub(crate) id: DbId,
+}
+
+/// Label of the content root key, derived from the database's root key.
+pub(crate) const CONTENT_ROOT_LABEL: &[u8] = b"nex-db 2026 content root";
+/// Label of a generation's state base, derived from its content root key.
+const STATE_BASE_LABEL: &[u8] = b"nex-db 2026 authenticated state";
+/// Purpose of the state record's key, derived from the state base.
+const STATE_PURPOSE: &[u8] = b"state record";
+
+/// The key the state record and a backup's record are checked under
+/// (0.9.57): the current generation's only. A key of another generation
+/// never counts, so whoever holds an older root key cannot write them; a
+/// re-key writes the next generation's record before its switch.
+pub(crate) struct StateKeys {
+    pub(crate) current: Zeroizing<[u8; 32]>,
+}
+
+impl StateKeys {
+    /// The state key of database `id` under the content root key
+    /// `content_root` of key generation `generation`. The generation is
+    /// bound too: after a re-key back to an earlier root key, files of the
+    /// generation that used it before do not count.
+    pub(crate) fn of(content_root: &RootKey, id: &DbId, generation: u32) -> StateKeys {
+        StateKeys {
+            current: bound_key(
+                &content_root.derive(STATE_BASE_LABEL),
+                STATE_PURPOSE,
+                id,
+                &generation.to_le_bytes(),
+            ),
+        }
+    }
+}
+
+impl Root {
+    /// The content root key of this generation.
+    pub(crate) fn content_root_key(&self) -> RootKey {
+        self.key.sub(CONTENT_ROOT_LABEL)
+    }
+
+    /// The state keys of database `id` ([`StateKeys::of`]).
+    pub(crate) fn state_keys(&self, id: &DbId) -> StateKeys {
+        StateKeys::of(&self.content_root_key(), id, self.generation())
+    }
 }
 
 impl std::fmt::Debug for Root {
@@ -625,6 +831,9 @@ pub(crate) struct RealmKeys {
     pub(crate) generation: u32,
     pub(crate) lasting: Option<Lasting>,
     pub(crate) retiring: Option<Retiring>,
+    /// The database id, which a realm's store state binds. A space's keys
+    /// carry zeros: a content store keeps no such state.
+    pub(crate) id: DbId,
 }
 
 impl Root {
@@ -643,6 +852,7 @@ impl Root {
         let ring = self.ring.as_ref();
         RealmKeys {
             root,
+            id: self.id,
             generation: self.generation(),
             lasting: ring.and_then(|r| {
                 r.lasting
@@ -862,6 +1072,7 @@ mod tests {
                     file: key(91),
                 },
             )],
+            replica: false,
         }
     }
 
@@ -915,6 +1126,59 @@ mod tests {
         assert!(KeyRing::decode(3, RING_FORMAT, &plain[..plain.len() - 1]).is_err());
     }
 
+    /// The ring tells whose re-key it holds: an earlier version's keeps the
+    /// previous seal keys, a primary's of 0.9.57 zeroes them, and a
+    /// replica's keeps them under its flag.
+    #[test]
+    fn test_the_ring_tells_a_rekey_an_earlier_version_began() {
+        let earlier = ring();
+        assert!(earlier.retiring.iter().all(|(_, r)| r.seal_key().is_some()));
+        assert!(earlier.begun_by_an_earlier_version());
+        let mut primary = ring();
+        for (_, keys) in &mut primary.retiring {
+            *keys = keys.without_seal();
+        }
+        assert!(!primary.begun_by_an_earlier_version());
+        let mut replica = ring();
+        replica.replica = true;
+        assert!(!replica.begun_by_an_earlier_version());
+        let mut finished = ring();
+        finished.retiring.clear();
+        assert!(!finished.begun_by_an_earlier_version());
+        // One entry with its seal key is enough.
+        let mut mixed = ring();
+        let first = mixed.retiring[0].1.without_seal();
+        mixed.retiring.push((9, first));
+        assert!(mixed.begun_by_an_earlier_version());
+    }
+
+    /// A replica's ring whose re-key has not finished is written in format
+    /// 3 with its flag; without the flag the ring stays format 2, which
+    /// earlier versions read.
+    #[test]
+    fn test_a_replicas_unfinished_key_ring_says_so_in_format_3() {
+        let dir = temp_dir();
+        let root = RootKey(Zeroizing::new([5; 32]));
+        let mut written = ring();
+        written.replica = true;
+        write_ring(&dir, &root, &written).unwrap();
+        let bytes = std::fs::read(dir.join(RING_FILE)).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), RING_FORMAT_3);
+        assert!(read_ring(&dir, &root).unwrap().unwrap().replica);
+        written.replica = false;
+        write_ring(&dir, &root, &written).unwrap();
+        let bytes = std::fs::read(dir.join(RING_FILE)).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), RING_FORMAT);
+        assert!(!read_ring(&dir, &root).unwrap().unwrap().replica);
+        // Format 3 with no flag byte, or an unknown one, is refused.
+        let plain = ring().encode().unwrap();
+        assert!(KeyRing::decode(3, RING_FORMAT_3, &plain).is_err());
+        let mut flagged = plain.to_vec();
+        flagged.push(2);
+        assert!(KeyRing::decode(3, RING_FORMAT_3, &flagged).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A ring of format 1 (written before the content index key) still
     /// opens, without one, and the root key gives the index key until a
     /// re-key writes a ring of format 2 that keeps it.
@@ -940,6 +1204,7 @@ mod tests {
         let opened = Root {
             key: root.clone(),
             ring: Some(read),
+            id: DbId::default(),
         };
         assert_eq!(*opened.index_key(b"label"), *root.derive(b"label"));
         // Written again, the ring is of format 2 and must carry the key.

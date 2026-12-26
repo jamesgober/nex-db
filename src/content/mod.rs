@@ -463,6 +463,10 @@ impl CompactDue {
     }
 }
 
+/// Why a store holding plaintext keeps the database closed (0.9.57).
+const PLAINTEXT_STORE: &str = "a content store holding plaintext (values from before 0.9.18, to be \
+     sealed by 0.9.56's encrypt_content, or values written without the key)";
+
 /// The content engine.
 pub(crate) struct ContentEngine {
     collection: u32,
@@ -516,6 +520,11 @@ pub(crate) struct ContentEngine {
     /// sealed under the previous keys before the switch may still be on
     /// its way to apply.
     switched: AtomicBool,
+    /// The log position of the last re-key's switch: no section under the
+    /// previous keys is accepted above it. From the state record at the
+    /// open and from the re-key; a replica learns it from the first section
+    /// under the new keys it applies, and the state record keeps it.
+    switched_at: AtomicU64,
     /// Where the pass that seals values again stands.
     sweep: Mutex<Sweep>,
     /// Values the pass sealed again in this process.
@@ -562,6 +571,28 @@ impl ContentEngine {
         shares: crate::budget::Shares,
     ) -> Result<Self> {
         let store = Store::open(crate::core::fs::open_store(dir, store)?, collection, keys)?;
+        // Every store holds its sealed mark (0.9.57), and a marked store
+        // refuses a value in plaintext. A store without it gets it here: a
+        // new one, one a version before 0.9.57 made, or one whose mark was
+        // removed. Only if it holds no plaintext: plaintext from before
+        // 0.9.18 cannot be told from values written without the key. The
+        // mark is written by the first checkpoint, once the open is done:
+        // plaintext sections the log still holds (a database 0.8.1 stopped)
+        // keep it closed with its files as they were, so 0.9.56 can still
+        // seal them.
+        // While a re-key's previous keys are held, the mark is not written
+        // here: under the current key it would say the re-key's pass is
+        // done, and let the previous keys go. The pass writes it.
+        if let Some(keys) = store.keys().filter(|_| store.sealed_from().is_none()) {
+            if store.holds_plaintext()? {
+                return Err(Error::corrupt(PLAINTEXT_STORE, 0));
+            }
+            if keys.retiring.is_some() {
+                store.hold_sealed(0);
+            } else {
+                store.note_sealed(0);
+            }
+        }
         // A store under keyed digests needs the index key.
         if store.index().is_none() && applied_is_keyed(&store)? {
             return Err(Error::KeyUnavailable);
@@ -598,9 +629,11 @@ impl ContentEngine {
             key_routes(&store, collection)?;
             paths::key_rows(&store, collection)?;
         }
+        // While a re-key's previous keys are held, no mark is believed: the
+        // pass reads every value again, and counts what is left under them.
         let clean = store
             .keys()
-            .filter(|_| store.is_sealed() && store.mark_is_current())
+            .filter(|keys| keys.retiring.is_none() && store.is_sealed() && store.mark_is_current())
             .map(|keys| keys.generation);
         let applied = read_mark(&store, META_APPLIED)?.unwrap_or(0);
         let search = SearchIndex::new();
@@ -840,6 +873,7 @@ impl ContentEngine {
             flushes: AtomicU64::new(1),
             clean_at: AtomicU64::new(if clean.is_some() { 0 } else { u64::MAX }),
             switched: AtomicBool::new(false),
+            switched_at: AtomicU64::new(crate::core::state::NOT_SWITCHED),
             sweep: Mutex::new(Sweep {
                 clean,
                 ..Sweep::default()
@@ -953,11 +987,19 @@ impl ContentEngine {
     }
 
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
-    /// Take the keys of a new generation; the previous ones are kept until
-    /// [`retire`](Self::retire).
-    pub(crate) fn rekey_switch(&self, keys: seal::SpaceKeys) {
+    /// Take the keys of a new generation, switched at log position
+    /// `switched_at` (see [`set_switched_at`](Self::set_switched_at)); the
+    /// previous ones are kept until [`retire`](Self::retire).
+    pub(crate) fn rekey_switch(&self, keys: seal::SpaceKeys, switched_at: Seq) {
         self.switched.store(true, Ordering::Release);
+        self.switched_at.store(switched_at, Ordering::Release);
         self.store.set_keys(keys);
+    }
+
+    /// The log position of the last re-key's switch, from the state record:
+    /// a section under the previous keys above it is refused.
+    pub(crate) fn set_switched_at(&self, switched_at: Seq) {
+        self.switched_at.store(switched_at, Ordering::Release);
     }
 
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
@@ -994,6 +1036,53 @@ impl ContentEngine {
         let new = sections.get(&keys.generation).copied().unwrap_or(0);
         let followed = new > old || !(replica || self.switched.load(Ordering::Acquire));
         followed && floor >= old
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// Before the previous keys go, after
+    /// [`ready_to_retire`](Self::ready_to_retire): true when a value of the
+    /// store is still under them, counted from the store itself rather than
+    /// from the pass's marks. The pass then runs again from the start.
+    pub(crate) fn holds_under_previous(&self) -> Result<bool> {
+        if !self.store.holds_under_previous()? {
+            return Ok(false);
+        }
+        let mut sweep = self.sweep.lock().unwrap_or_else(PoisonError::into_inner);
+        sweep.clean = None;
+        sweep.round = None;
+        Ok(true)
+    }
+
+    /// Tests only: the pass says it is done, after a flush, and the
+    /// sealed mark is written under the current key, whatever the store
+    /// holds.
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) fn pretend_pass_done(&self) {
+        let keys = self.store.keys().expect("the space's keys");
+        self.sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clean = Some(keys.generation);
+        let _ = self.flushes.fetch_max(1, Ordering::AcqRel);
+        self.clean_at.store(0, Ordering::Release);
+        self.store
+            .mark_sealed(self.store.sealed_from().unwrap_or(0))
+            .unwrap();
+    }
+
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// True unless a re-key's previous keys are held and no section under
+    /// the current keys was applied since the open.
+    pub(crate) fn marked_since_open(&self) -> bool {
+        let Some(keys) = self.store.keys() else {
+            return true;
+        };
+        keys.retiring.is_none()
+            || self
+                .sections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&keys.generation)
     }
 
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
@@ -1865,6 +1954,17 @@ fn decode_ops(seq: Seq, format: u16, body: &[u8]) -> Result<Vec<Op<'_>>> {
 }
 
 impl Engine for ContentEngine {
+    fn state_fact(&self) -> Option<(u32, crate::core::state::Fact)> {
+        Some((
+            self.collection,
+            crate::core::state::Fact {
+                floor: self.durable.load(Ordering::Acquire),
+                sealed: self.store.sealed_from().is_some(),
+                switched: self.switched_at.load(Ordering::Acquire),
+            },
+        ))
+    }
+
     fn id(&self) -> EngineId {
         EngineId::CONTENT
     }
@@ -1900,7 +2000,27 @@ impl Engine for ContentEngine {
         let opened;
         let body: &[u8] = if sealed {
             let keys = self.store.keys().ok_or(Error::KeyUnavailable)?;
+            // Above the switch, a section under the previous keys is
+            // refused before anything is opened.
+            if keys.retiring.is_some()
+                && seal::SpaceKeys::section_generation(seq, section)? != keys.generation
+                && seq > self.switched_at.load(Ordering::Acquire)
+            {
+                return Err(Error::corrupt(crate::core::state::OLD_KEY_SECTION, seq));
+            }
             let (plain, generation) = keys.open_section(seq, section)?;
+            if generation == keys.generation {
+                if keys.retiring.is_some() {
+                    // A replica learns where its primary switched: no
+                    // section under the previous keys follows this one.
+                    let _ = self.switched_at.fetch_min(seq, Ordering::AcqRel);
+                }
+            } else if seq > self.switched_at.load(Ordering::Acquire) {
+                // Above the switch every section is under the new keys (the
+                // stores were flushed to it with writes held): one under
+                // the previous keys was not written by this database.
+                return Err(Error::corrupt(crate::core::state::OLD_KEY_SECTION, seq));
+            }
             let mut sections = self.sections.lock().unwrap_or_else(PoisonError::into_inner);
             let last = sections.entry(generation).or_insert(0);
             *last = (*last).max(seq);
@@ -2246,6 +2366,27 @@ impl Engine for ContentEngine {
         Ok(())
     }
 
+    fn under_new_keys(&self, seq: Seq, section: &Section<'_>) -> bool {
+        if section.flags != crate::core::record::SEALED || section.format != FORMAT {
+            return false;
+        }
+        self.store.keys().is_some_and(|keys| {
+            keys.retiring.is_some()
+                && seal::SpaceKeys::section_generation(seq, section)
+                    .is_ok_and(|generation| generation == keys.generation)
+        })
+    }
+
+    fn learn_switch(&self, seq: Seq) {
+        if self
+            .store
+            .keys()
+            .is_some_and(|keys| keys.retiring.is_some())
+        {
+            let _ = self.switched_at.fetch_min(seq, Ordering::AcqRel);
+        }
+    }
+
     fn readable(&self, seq: Seq, section: &Section<'_>) -> Result<()> {
         if section.flags != crate::core::record::SEALED {
             return Ok(());
@@ -2335,6 +2476,12 @@ impl Engine for ContentEngine {
             self.applied.store(mark, Ordering::Release);
             mark
         };
+        // The mark the open noted, with this flush.
+        if self.store.mark_due() {
+            if let Some(from) = self.store.sealed_from() {
+                self.store.mark_sealed(from)?;
+            }
+        }
         // Go on sealing values a conversion or a re-key left, a few
         // thousand at a time; once none is left, record it with this flush.
         if self.sweep(CHECKPOINT_BATCHES)? && self.store.keys().is_some() {
@@ -5999,6 +6146,7 @@ mod tests {
                 generation: 0,
                 lasting: None,
                 retiring: None,
+                id: Default::default(),
             },
             crypt_io::Zeroizing::new([6; 32]),
         );
@@ -6764,11 +6912,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A compaction while plaintext is still to be sealed clears the keyed
-    /// reason and keeps the sealed one; once the pass has sealed it all and
-    /// a checkpoint has written that, a compaction clears both.
+    /// A store still holding plaintext from before 0.9.18 keeps the
+    /// database closed (0.9.57), even under `reauthenticate`: 0.9.56 seals
+    /// it.
     #[test]
-    fn test_a_compaction_before_the_seal_keeps_the_sealed_reason() {
+    fn test_a_store_holding_plaintext_from_before_0_9_18_keeps_the_database_closed() {
         fn copy(from: &Path, to: &Path) {
             std::fs::create_dir_all(to).unwrap();
             for entry in std::fs::read_dir(from).unwrap() {
@@ -6790,17 +6938,22 @@ mod tests {
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content-0.9.17"),
             &dir,
         );
-        let db = crate::Database::open(&dir).unwrap();
-        let content = db.content();
-        let engine = content.engine();
-        assert_eq!(engine.compact_due(), DUE_KEYED | DUE_SEALED);
-        // The engine's merge alone, with no checkpoint before it to seal.
-        crate::engine::Engine::compact(engine).unwrap();
-        assert_eq!(engine.compact_due(), DUE_SEALED);
-        db.encrypt_content().unwrap();
-        db.compact().unwrap();
-        assert_eq!(db.content().engine().compact_due(), 0);
-        drop(db);
+        // 0.9.57: the store's plaintext keeps the database closed, before
+        // and after `reauthenticate`; 0.9.56 seals it.
+        for _ in 0..2 {
+            match crate::Database::open(&dir) {
+                Err(crate::Error::Corrupt { what, .. } | crate::Error::Unreadable { what, .. }) => {
+                    assert_eq!(what, PLAINTEXT_STORE);
+                }
+                other => panic!("opened or another error: {:?}", other.err()),
+            }
+        }
+        match crate::reauthenticate(&dir, crate::Keys::default()) {
+            Err(crate::Error::Corrupt { what, .. } | crate::Error::Unreadable { what, .. }) => {
+                assert_eq!(what, PLAINTEXT_STORE);
+            }
+            other => panic!("accepted or another error: {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

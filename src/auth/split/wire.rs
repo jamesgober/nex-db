@@ -1273,6 +1273,24 @@ pub(crate) fn put_error(w: &mut Writer<'_>, err: &Error) {
             put_account(w, *account);
             w.u64(position.get());
         }
+        Error::Unauthenticated { what } => {
+            w.u8(20);
+            put_text(w, what);
+        }
+        Error::WrittenByOlderVersion { what } => {
+            w.u8(21);
+            put_text(w, what);
+        }
+        Error::BackupBeforeAuthentication => w.u8(22),
+        Error::AlreadyAuthenticated => w.u8(23),
+        Error::BackupExtendedByOlderVersion { position } => {
+            w.u8(24);
+            w.u64(position.get());
+        }
+        Error::RekeyUnfinished { replica } => {
+            w.u8(25);
+            w.u8(u8::from(*replica));
+        }
     }
 }
 
@@ -1385,6 +1403,20 @@ fn read_error(r: &mut Reader<'_>) -> Result<Error> {
         19 => Error::RestoreRefused {
             account: get_account(r)?,
             position: crate::Position::from_u64(r.u64()?),
+        },
+        20 => Error::Unauthenticated {
+            what: intern(r.str16()?),
+        },
+        21 => Error::WrittenByOlderVersion {
+            what: intern(r.str16()?),
+        },
+        22 => Error::BackupBeforeAuthentication,
+        23 => Error::AlreadyAuthenticated,
+        24 => Error::BackupExtendedByOlderVersion {
+            position: crate::Position::from_u64(r.u64()?),
+        },
+        25 => Error::RekeyUnfinished {
+            replica: r.u8()? != 0,
         },
         _ => return Err(Error::corrupt(REPLY, 0)),
     };

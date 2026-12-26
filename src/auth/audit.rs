@@ -220,12 +220,28 @@ struct FileSink {
     file: File,
     len: u64,
     buf: Vec<u8>,
+    /// Records past the checkpoint's tail, cut at the first write or sync
+    /// rather than at the open: an open refused after it leaves the file
+    /// as it was. Replay writes them again.
+    cut: bool,
+}
+
+impl FileSink {
+    /// Cut what lies past `len`, once.
+    fn cut(&mut self) -> std::io::Result<()> {
+        if self.cut {
+            self.file.set_len(self.len)?;
+            self.cut = false;
+        }
+        Ok(())
+    }
 }
 
 impl Sink for FileSink {
     fn write(&mut self, record: &Record<'_>) -> std::result::Result<(), SinkError> {
         self.buf.clear();
         codec::encode_record(record, &mut self.buf).map_err(|_| SinkError::Other)?;
+        self.cut().map_err(|_| SinkError::Io)?;
         self.file.write_all(&self.buf).map_err(|_| SinkError::Io)?;
         self.len += self.buf.len() as u64;
         Ok(())
@@ -263,7 +279,8 @@ impl std::fmt::Debug for AuditChain {
 impl AuditChain {
     /// Open the chain in `auth_dir` at `tail` (from the last checkpoint, or
     /// an empty chain when there is none). Records written after that
-    /// checkpoint are cut; replay writes them again.
+    /// checkpoint are cut at the first write or sync; replay writes them
+    /// again.
     ///
     /// # Errors
     ///
@@ -304,9 +321,9 @@ impl AuditChain {
             std::io::Read::read_exact(&mut file, &mut header).map_err(storage)?;
             codec::verify_file_header(&header)
                 .map_err(|_| Error::corrupt("the audit chain header", 0))?;
-            file.set_len(tail.len).map_err(storage)?;
         }
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).map_err(storage)?;
+        let cut = on_disk > tail.len;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(tail.len)).map_err(storage)?;
         let chain = Chain::resume(
             KeyedHasher {
                 key,
@@ -316,6 +333,7 @@ impl AuditChain {
                 file,
                 len: tail.len,
                 buf: Vec::new(),
+                cut,
             },
             GivenClock(Cell::new(0)),
             RecordId::from_u64(tail.next_id),
@@ -341,7 +359,7 @@ impl AuditChain {
     /// [`Error::Storage`] when the file cannot be read.
     #[cfg(feature = "audit-export")]
     pub(crate) fn verified(&self) -> Result<Vec<super::export::Verified>> {
-        let len = {
+        let (len, last) = {
             let mut guard = self.chain.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(chain) = guard.as_mut() else {
                 return Err(Error::storage(
@@ -349,7 +367,7 @@ impl AuditChain {
                     "the chain was closed",
                 ));
             };
-            chain.sink_mut().len
+            (chain.sink_mut().len, chain.last_hash().into_bytes())
         };
         let storage = |e| Error::storage("reading the audit chain", e);
         let mut bytes = Vec::new();
@@ -386,6 +404,15 @@ impl AuditChain {
                 hash: record.hash.into_bytes(),
             });
             at += used;
+        }
+        // The end the chain holds in memory, which the session checkpoint
+        // keeps under the current keys: a chain written again from its
+        // start with an older root key (a re-key keeps the chain's key)
+        // ends in another hash, and a file emptied of its records gives no
+        // end where the chain has one.
+        let end = out.last().map_or([0u8; 32], |record| record.hash);
+        if end != last {
+            return Err(Error::corrupt("the audit chain (its end)", len));
         }
         Ok(out)
     }
@@ -456,10 +483,9 @@ impl AuditChain {
             last_hash: chain.last_hash().into_bytes(),
             last_nanos: chain.last_timestamp().as_nanos(),
         };
-        chain
-            .sink_mut()
-            .file
-            .sync_all()
+        let sink = chain.sink_mut();
+        sink.cut()
+            .and_then(|()| sink.file.sync_all())
             .map_err(|e| Error::storage("syncing the audit chain", e))?;
         Ok(tail)
     }
@@ -491,6 +517,23 @@ pub(crate) fn verify_file(path: &Path, key: &[u8; 32]) -> Result<u64> {
         count += 1;
     }
     Ok(count)
+}
+
+/// Tests only: each record of the chain at `path` as its time, actor,
+/// action and target (opened when sealed).
+#[cfg(all(test, feature = "audit-export"))]
+pub(crate) fn read_all(path: &Path, key: &[u8; 32]) -> Vec<(u64, String, String, String)> {
+    let bytes = std::fs::read(path).unwrap();
+    let mut at = FILE_HEADER_LEN;
+    let mut out = Vec::new();
+    while at < bytes.len() {
+        let (r, used) = codec::decode_record(&bytes[at..]).unwrap();
+        at += used;
+        assert!(r.action != SEALED_ACTION, "plain records");
+        out.push((r.timestamp.as_nanos(), r.actor, r.action, r.target));
+    }
+    let _ = key;
+    out
 }
 
 /// Opens `data` as a sealed record's target, for fuzzing and tests.

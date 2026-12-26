@@ -309,6 +309,9 @@ fn test_an_observer_may_seal_on_an_unreadable_record() {
         store.put(key, value).unwrap();
         store.flush().unwrap();
     }
+    // Kept closed by the store's state row (0.9.57) until accepted as it
+    // is; the record is then still read as unreadable.
+    let _ = nex_db::reauthenticate(&t.0, nex_db::Keys::default()).unwrap();
     let (slot, wait) = alarmed(&t.0, SealOn::Unreadable);
     let held = Arc::clone(&slot);
     let work = std::thread::spawn(move || {

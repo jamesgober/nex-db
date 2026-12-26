@@ -1811,6 +1811,13 @@ fn test_no_byte_of_an_api_key_row_stops_an_erasure_or_the_open() {
             store.put(key, value).unwrap();
             store.flush().unwrap();
         }
+        // The store's state row tells the change at the open (0.9.57);
+        // accepted as it is, the row is read as before.
+        assert!(matches!(
+            Database::open(&dir),
+            Err(Error::WrittenByOlderVersion { .. })
+        ));
+        let _ = nex_db::reauthenticate(&dir, nex_db::Keys::default()).unwrap();
         {
             let db = Database::open(&dir).unwrap();
             assert!(db.auth().api_keys(bob).is_ok(), "{at}");
@@ -1945,7 +1952,7 @@ fn test_a_restore_with_a_damaged_slot_gives_no_used_recovery_code_back() {
     let n = slot_of(&copy, ann);
     flip(&copy, n, 50);
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     let db = Database::open(&into).unwrap();
     assert!(signs_in(&db, "bob@example.com"));
     assert!(!signs_in(&db, "ann@example.com"));
@@ -2233,15 +2240,21 @@ fn test_a_restore_that_cannot_apply_a_later_change_is_refused() {
     };
     flip(&copy, slot_of(&copy, ann), 50);
     flip(&copy, dave_slot, 50);
+    // The backup's record is taken away by `restore_any` (the key file
+    // was changed): the rest is compared.
     let data = |dir: &std::path::Path| -> Vec<(PathBuf, Vec<u8>)> {
         tree(dir)
             .into_iter()
-            .filter(|(path, _)| !path.ends_with("synced"))
+            .filter(|(path, _)| {
+                !path.ends_with("synced")
+                    && !path.ends_with("AUTH")
+                    && !path.ends_with("AUTH.pending")
+            })
             .collect()
     };
     let kept = data(&backup);
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     // The open recovers as any open does (the log up to the point into
     // the stores, flushed again at the close) before the replay; the
     // refused replay writes nothing: the commits it applies and the key
@@ -2265,7 +2278,7 @@ fn test_a_restore_that_cannot_apply_a_later_change_is_refused() {
         assert!(replay(&into) == restored, "the refused replay wrote");
     }
     let again = t.0.join("again");
-    let _ = nex_db::restore(&backup, &again, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &again, RestorePoint::Position(point));
     assert!(refused_for(Database::open(&again), ann));
     // What a restore reads stays as it was (each log's `synced` length
     // mark is written by every restore, as in earlier versions).
@@ -2282,7 +2295,7 @@ fn test_a_restore_that_cannot_apply_a_later_change_is_refused() {
         ("after", RestorePoint::Position(after)),
     ] {
         let to = t.0.join(name);
-        let _ = nex_db::restore(&backup, &to, at).unwrap();
+        restore_any(&backup, &to, at);
         let db = Database::open(&to).unwrap();
         assert!(signs_in(&db, "bob@example.com"), "{name}");
         assert!(!signs_in(&db, "carol@example.com"), "{name}");
@@ -2338,8 +2351,34 @@ fn restored_with(
         std::fs::write(&copy, bytes).unwrap();
     }
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     (into, other, ann)
+}
+
+/// Restore `backup` to `point`. A backup whose key file a test changed is
+/// refused by its record (0.9.57); the replay's answer to the damaged slot
+/// is then reached as for a backup without a record: restored
+/// unauthenticated and accepted. An answer the replay refuses with is
+/// given again by the next open.
+fn restore_any(backup: &std::path::Path, into: &std::path::Path, point: RestorePoint) {
+    match nex_db::restore(backup, into, point) {
+        Ok(_) => return,
+        // The message names the file and the way to restore the rest.
+        Err(Error::Corrupt { what, .. })
+            if what.contains("account-keys file (not the one its record names")
+                && what.contains("restore_unauthenticated") => {}
+        // Its record already taken away by an earlier call.
+        Err(Error::BackupBeforeAuthentication) => {}
+        Err(err) => panic!("{err}"),
+    }
+    for file in ["AUTH", "AUTH.pending"] {
+        let _ = std::fs::remove_file(backup.join(file));
+    }
+    let _ = nex_db::restore_unauthenticated(backup, into, point).unwrap();
+    match nex_db::reauthenticate(into, nex_db::Keys::default()) {
+        Ok(_) | Err(Error::RestoreRefused { .. }) => {}
+        Err(err) => panic!("{err}"),
+    }
 }
 
 const LATER: &str = "a later password for ann";
@@ -2477,7 +2516,7 @@ fn test_a_restore_erases_an_account_whose_slot_names_it_and_is_damaged() {
         std::fs::write(&copy, bytes).unwrap();
     }
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     for _ in 0..2 {
         let db = Database::open(&into).unwrap();
         assert!(signs_in(&db, "bob@example.com"));
@@ -2650,7 +2689,7 @@ fn test_nothing_taken_away_after_the_restore_point_comes_back() {
                 harm_slot(&key_file(&backup.join("base")), n, ann, slot == "lost");
             }
             let into = t.0.join("restored");
-            let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+            restore_any(&backup, &into, RestorePoint::Position(point));
             let db = match Database::open(&into) {
                 Err(Error::RestoreRefused { account, .. }) => {
                     assert_eq!(account, ann, "{slot}/{kind}");
@@ -2716,10 +2755,10 @@ fn test_an_erasure_missing_from_the_backups_log_refuses_only_earlier_points() {
         (ann, point)
     };
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     assert!(refused_at(Database::open(&into), ann).is_some());
     let latest = t.0.join("latest");
-    let _ = nex_db::restore(&backup, &latest, RestorePoint::Latest).unwrap();
+    restore_any(&backup, &latest, RestorePoint::Latest);
     let db = Database::open(&latest).unwrap();
     assert!(signs_in(&db, "bob@example.com"));
     assert!(!signs_in(&db, "ann@example.com"));
@@ -2760,10 +2799,10 @@ fn test_the_position_a_refusal_names_opens() {
             harm_slot(&file, slot_of(&file, *account), *account, false);
         }
         let first = t.0.join("first");
-        let _ = nex_db::restore(&backup, &first, RestorePoint::Position(point)).unwrap();
+        restore_any(&backup, &first, RestorePoint::Position(point));
         let named = refused_at(Database::open(&first), ann).unwrap();
         let second = t.0.join("second");
-        let _ = nex_db::restore(&backup, &second, RestorePoint::Position(named)).unwrap();
+        restore_any(&backup, &second, RestorePoint::Position(named));
         let db = Database::open(&second).unwrap();
         assert!(signs_in(&db, "bob@example.com"), "{made_later}");
         assert!(!signs_in(&db, "ann@example.com"), "{made_later}");
@@ -2796,7 +2835,7 @@ fn test_a_refused_restore_opens_once_its_slot_is_put_back() {
     let file = key_file(&backup.join("base"));
     harm_slot(&file, slot_of(&file, ann), ann, false);
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     let keys = |dir: &std::path::Path| -> Vec<Option<Vec<u8>>> {
         ["account-keys", "keyring", "key", "key.check"]
             .iter()
@@ -2862,6 +2901,6 @@ fn test_a_refusal_names_an_account_in_another_realm() {
         }
     }
     let into = t.0.join("restored");
-    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    restore_any(&backup, &into, RestorePoint::Position(point));
     assert!(refused_at(Database::open(&into), ann).is_some());
 }

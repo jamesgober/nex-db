@@ -69,6 +69,110 @@ pub fn open(path: impl AsRef<Path>) -> Result<Database> {
     Database::open(path)
 }
 
+/// Accept a database's files as they are, once, as its authenticated
+/// state (0.9.57).
+///
+/// From 0.9.57 a database keeps a state record and, in each account
+/// store, a state row, both under its key; the open checks the files
+/// against them. A database made before 0.9.57 has neither, and its open
+/// returns [`Error::Unauthenticated`]; files changed since by a version
+/// before 0.9.57 (after going back to it) give
+/// [`Error::WrittenByOlderVersion`]. This function writes a new state
+/// record and new state rows from the files as they stand, and opens the
+/// database once to check it.
+///
+/// It accepts every change in the directory that is not plaintext,
+/// including one made by someone who can write its files but lacks its
+/// key: older row values, removed rows, catalog records. Run it only when
+/// the directory is known to be intact (for a database made before
+/// 0.9.57, at the upgrade), never as an answer to an open that fails on
+/// its own. Otherwise restore from a backup.
+///
+/// A plain account record (from 0.2 or earlier, or written without the
+/// key) is still refused, as is a content store holding values from
+/// before 0.9.18 that were never sealed: open that one with 0.9.56 first,
+/// until its values are sealed.
+///
+/// # Errors
+///
+/// - [`Error::AlreadyAuthenticated`] when the database opens without it:
+///   nothing is written.
+/// - [`Error::Sealed`] when the database is sealed: unseal it with the
+///   version it was sealed by, or run this with that version's keys.
+/// - [`Error::Corrupt`] for a plain account record or an unsealed content
+///   store, and as [`open`] for any other check.
+/// - As [`open`].
+pub fn reauthenticate(path: impl AsRef<Path>, keys: Keys) -> Result<Reauthenticated> {
+    let path = path.as_ref();
+    match Database::builder(path).keys(keys.clone()).open() {
+        Ok(db) => {
+            drop(db);
+            return Err(Error::AlreadyAuthenticated);
+        }
+        Err(
+            Error::Unauthenticated { .. }
+            | Error::WrittenByOlderVersion { .. }
+            | Error::BackupBeforeAuthentication
+            | Error::RekeyUnfinished { replica: true },
+        ) => {}
+        Err(other) => return Err(other),
+    }
+    #[cfg(feature = "auth")]
+    if crate::auth::is_sealed(&path.join("auth")) {
+        return Err(Error::Sealed);
+    }
+    let mut builder = Database::builder(path).keys(keys.clone());
+    builder.accept_state = true;
+    let db = builder.open()?;
+    let mut stores = Vec::new();
+    let names: std::collections::BTreeMap<u32, String> = db
+        .core()
+        .catalog()
+        .collections()
+        .into_iter()
+        .map(|c| (c.id, c.name.to_string()))
+        .collect();
+    db.registry().each(&mut |engine| {
+        if let Some((collection, fact)) = engine.state_fact() {
+            stores.push(AcceptedStore {
+                engine: engine.name(),
+                collection: names.get(&collection).cloned().unwrap_or_default(),
+                position: Position::from_u64(fact.floor),
+                sealed: fact.sealed,
+            });
+        }
+    });
+    db.inner
+        .observers
+        .security(crate::observe::SecurityEvent::Reauthenticated);
+    drop(db);
+    // Checked the way every later open checks it.
+    drop(Database::builder(path).keys(keys).open()?);
+    Ok(Reauthenticated { stores })
+}
+
+/// What [`reauthenticate`] accepted.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reauthenticated {
+    /// Every store, as it was accepted.
+    pub stores: Vec<AcceptedStore>,
+}
+
+/// One store [`reauthenticate`] accepted.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedStore {
+    /// The engine: `"auth"` or `"content"`.
+    pub engine: &'static str,
+    /// The realm's or space's name.
+    pub collection: String,
+    /// The last commit the store held when it was accepted.
+    pub position: Position,
+    /// The store is sealed (content values under the key).
+    pub sealed: bool,
+}
+
 /// Realms, and spaces, beyond the default one a database can hold.
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
 const MAX_EXTRA: usize = 15;
@@ -78,6 +182,9 @@ const MAX_EXTRA: usize = 15;
 struct Engines {
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     dir: PathBuf,
+    /// The database id ([`keys::DbId`]) every check of its state binds.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    db_id: keys::DbId,
     /// The root key and the key ring; `None` with split auth, where only
     /// the auth process holds them, and while the database is sealed.
     #[cfg(feature = "auth")]
@@ -108,8 +215,25 @@ struct Engines {
     /// Held by a re-key (written) and a backup (read), so a backup copies
     /// the key files of one generation.
     rekeying: std::sync::RwLock<()>,
+    /// A re-key made ready before writes are held, until it is prepared
+    /// ([`Engines::rekey_ready`]). Unused with split auth, whose auth
+    /// process keeps its own.
+    #[cfg(feature = "auth")]
+    ready: Mutex<Option<crate::auth::rekey::Ready>>,
+    /// The log position of the last re-key's switch, from the state record
+    /// and each re-key: every space hosted from now on refuses a section
+    /// under the previous keys above it.
+    #[cfg(feature = "content")]
+    switched_at: std::sync::atomic::AtomicU64,
+    /// With split auth: the auth process reported that the last re-key
+    /// finished (its previous keys left the ring), for the state record.
+    #[cfg(feature = "split-auth")]
+    split_finished: AtomicBool,
     #[cfg(feature = "auth")]
     max_sessions: usize,
+    /// Under [`reauthenticate`]: stores take their state as they are.
+    #[cfg(feature = "auth")]
+    accept_state: bool,
     /// The channel to the auth process, with split auth.
     #[cfg(feature = "split-auth")]
     channel: Option<Arc<crate::auth::split::Channel>>,
@@ -155,6 +279,23 @@ struct Engines {
     /// Background compactions that failed since the open, by store
     /// directory: one entry per store that has failed.
     compaction_failures: Mutex<Vec<(PathBuf, u64)>>,
+}
+
+/// How a re-key failed.
+#[cfg(feature = "auth")]
+enum RekeyFailed {
+    /// Before its switch: nothing changed.
+    Before(Error),
+    /// At or after its switch: the files are left to the next open, which
+    /// finishes it or finds it never happened.
+    After(Error),
+}
+
+#[cfg(feature = "auth")]
+impl From<Error> for RekeyFailed {
+    fn from(err: Error) -> Self {
+        RekeyFailed::Before(err)
+    }
 }
 
 impl Engines {
@@ -380,9 +521,61 @@ impl Engines {
     }
 
     /// Re-key: a new root key from `keys`, and new encryption keys for
-    /// every realm.
+    /// every realm and space. Called with writes held and every store
+    /// flushed to `switched` (the switch position; [`NOT_SWITCHED`] on a
+    /// replica, which learns it from its primary), and `facts` what the
+    /// stores now say for the state `record`. The next generation's state
+    /// rows, session checkpoints and state record are written first, under
+    /// the new keys, then the key ring (the switch), then they take the
+    /// current ones' place.
+    ///
+    /// [`NOT_SWITCHED`]: crate::core::state::NOT_SWITCHED
     #[cfg(feature = "auth")]
-    fn rekey(&self, keys: &Keys) -> Result<()> {
+    fn rekey_ready(&self, keys: &Keys) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            return crate::auth::split::rekey_ready(channel, keys);
+        }
+        let ready = crate::auth::rekey::ready(
+            &self.dir.join("auth"),
+            &self.root,
+            &self.keys,
+            keys,
+            &|f| self.local_realms(f),
+        )?;
+        *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(ready);
+        // The next data key files are written, nothing else: a stop here
+        // opens with the previous key, which removes them.
+        stop_point!("rekey.ready");
+        Ok(())
+    }
+
+    /// A re-key made ready that will not be prepared: what it wrote goes.
+    #[cfg(feature = "auth")]
+    fn rekey_unready(&self) {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            let _ = crate::auth::split::rekey_drop(channel);
+            return;
+        }
+        drop(
+            self.ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let _ = crate::auth::rekey::drop_prepared(&|f| self.local_realms(f));
+    }
+
+    #[cfg(feature = "auth")]
+    fn rekey(
+        &self,
+        switched: crate::core::record::Seq,
+        record: Option<&crate::core::state::StateRecord>,
+        facts: &[(EngineId, u32, crate::core::state::Fact)],
+    ) -> std::result::Result<(), RekeyFailed> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         // Each space's keys go into the ring with the realms', marked as a
         // space's, and the spaces take their new keys once it is written.
@@ -403,22 +596,65 @@ impl Engines {
         let spaces = Vec::new();
         #[cfg(feature = "split-auth")]
         if let Some(channel) = &self.channel {
-            let next = crate::auth::split::rekey(channel, keys, &spaces)?;
+            let next = crate::auth::split::rekey_prepare(channel, &spaces, switched)?;
             #[cfg(feature = "content")]
-            self.content_rekeyed(next);
+            let state_key = next.as_ref().map(|c| c.state_keys(&self.db_id).current);
+            #[cfg(not(feature = "content"))]
+            let state_key: Option<crypt_io::Zeroizing<[u8; 32]>> = None;
+            if let (Some(record), Some(key)) = (record, state_key) {
+                if let Err(err) = record.write_rekeyed(key, facts, switched) {
+                    let _ = record.drop_rekeyed();
+                    let _ = crate::auth::split::rekey_drop(channel);
+                    return Err(RekeyFailed::Before(err));
+                }
+            }
+            crash_point!();
+            // From here a failure leaves the files to the next open.
+            crate::auth::split::rekey_switch(channel).map_err(RekeyFailed::After)?;
+            crash_point!();
+            if let Some(record) = record {
+                record.rekeyed().map_err(RekeyFailed::After)?;
+            }
+            self.split_finished.store(false, Ordering::Release);
+            #[cfg(feature = "content")]
+            self.content_rekeyed(next, switched);
             #[cfg(not(feature = "content"))]
             let _ = next;
             return Ok(());
         }
-        crate::auth::rekey::rekey(
-            &self.dir.join("auth"),
+        let auth_dir = self.dir.join("auth");
+        let ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Error::invalid("keys", "no re-key ready"))?;
+        let prepared = crate::auth::rekey::prepare(
             &self.root,
-            &self.keys,
-            keys,
+            ready,
             &|f| self.local_realms(f),
             crate::replica::KEY_LABEL,
             spaces,
+            switched,
         )?;
+        if let Some(record) = record {
+            let key = prepared.next().state_keys(&self.db_id).current;
+            if let Err(err) = record.write_rekeyed(key, facts, switched) {
+                let _ = record.drop_rekeyed();
+                let _ = crate::auth::rekey::drop_prepared(&|f| self.local_realms(f));
+                return Err(RekeyFailed::Before(err));
+            }
+        }
+        stop_point!("rekey.record");
+        // From here a failure leaves the files to the next open.
+        crate::auth::rekey::switch(&auth_dir, &self.root, &self.keys, prepared, &|f| {
+            self.local_realms(f)
+        })
+        .map_err(RekeyFailed::After)?;
+        stop_point!("rekey.switched");
+        if let Some(record) = record {
+            record.rekeyed().map_err(RekeyFailed::After)?;
+        }
         #[cfg(feature = "content")]
         {
             let next = self
@@ -428,7 +664,7 @@ impl Engines {
                 .as_ref()
                 .map(crate::core::content_keys::ContentRoot::of);
             if next.is_some() {
-                self.content_rekeyed(next);
+                self.content_rekeyed(next, switched);
             }
         }
         Ok(())
@@ -447,7 +683,11 @@ impl Engines {
     /// root `next` of a re-key, or, with `None`, without the previous
     /// generation's once they left the ring.
     #[cfg(all(feature = "auth", feature = "content"))]
-    fn content_rekeyed(&self, next: Option<crate::core::content_keys::ContentRoot>) {
+    fn content_rekeyed(
+        &self,
+        next: Option<crate::core::content_keys::ContentRoot>,
+        switched: crate::core::record::Seq,
+    ) {
         let mut current = self
             .content_root
             .write()
@@ -458,14 +698,80 @@ impl Engines {
         let retired = next.is_none();
         let next = next.unwrap_or_else(|| now.without_retiring());
         crash_point!();
+        if !retired {
+            self.switched_at.store(switched, Ordering::Release);
+        }
         self.local_spaces(&mut |engine| {
             if retired {
                 engine.retire();
             } else {
-                engine.rekey_switch(crate::content::seal::space_keys(&next, engine.collection()));
+                engine.rekey_switch(
+                    crate::content::seal::space_keys(&next, engine.collection()),
+                    switched,
+                );
             }
         });
         *current = Some(next);
+    }
+
+    /// The switch position the state record holds: every space refuses a
+    /// section under the previous keys above it.
+    #[cfg(feature = "content")]
+    fn set_switched_at(&self, switched: crate::core::record::Seq) {
+        self.switched_at.store(switched, Ordering::Release);
+        self.local_spaces(&mut |engine| engine.set_switched_at(switched));
+    }
+
+    /// Whether the last re-key has finished: the key ring holds no previous
+    /// keys, after at least one re-key. With split auth, as the auth
+    /// process last reported.
+    #[cfg(feature = "auth")]
+    fn rekey_finished(&self) -> bool {
+        #[cfg(feature = "split-auth")]
+        if self.channel.is_some() {
+            return self.split_finished.load(Ordering::Acquire);
+        }
+        self.root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|root| root.ring.as_ref())
+            .is_some_and(|ring| ring.generation > 0 && ring.retiring.is_empty())
+    }
+
+    /// Whether the key ring still holds a re-key's previous keys. Unknown
+    /// (false) with split auth, whose account stores check it.
+    #[cfg(feature = "auth")]
+    fn ring_retiring(&self) -> bool {
+        self.root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|root| root.ring.as_ref())
+            .is_some_and(|ring| !ring.retiring.is_empty())
+    }
+
+    /// A replica's ring made a primary's (`reauthenticate`): the previous
+    /// seal keys and the replica flag go, the previous file keys stay for
+    /// the values the pass has not sealed again yet. Written after the
+    /// checkpoint that put every applied commit in the stores.
+    #[cfg(feature = "auth")]
+    fn promote_ring(&self) -> Result<()> {
+        let mut slot = self.root.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(root) = slot.as_mut() else {
+            return Ok(());
+        };
+        let Some(ring) = root.ring.as_mut().filter(|ring| ring.replica) else {
+            return Ok(());
+        };
+        let mut next = ring.clone();
+        next.replica = false;
+        for (_, keys) in &mut next.retiring {
+            *keys = keys.without_seal();
+        }
+        keys::write_ring(&self.dir.join("auth"), &root.key, &next)?;
+        *ring = next;
+        Ok(())
     }
 
     /// After a re-key: seal the stores again under the new keys (the
@@ -540,6 +846,7 @@ fn open_default_realm(
     #[cfg(feature = "split-auth")] channel: Option<&Arc<crate::auth::split::Channel>>,
     max_sessions: usize,
     store: lsm_db::LsmConfig,
+    accept_state: bool,
 ) -> Result<AuthSlot> {
     #[cfg(feature = "split-auth")]
     if let Some(channel) = channel {
@@ -552,12 +859,13 @@ fn open_default_realm(
     if root.is_none() && !sealed {
         return Err(Error::KeyUnavailable);
     }
-    Ok(AuthSlot::Local(AuthEngine::open(
+    Ok(AuthSlot::Local(AuthEngine::open_accepting(
         &auth_dir.join("accounts"),
         root,
         DEFAULT_REALM.id,
         max_sessions,
         store,
+        accept_state,
     )?))
 }
 
@@ -672,12 +980,13 @@ impl Registry for Engines {
                 fs::create_dir(&dir)?;
                 let dir = dir.join(collection.id.to_string());
                 fs::create_dir(&dir)?;
-                let engine = AuthEngine::open(
+                let engine = AuthEngine::open_accepting(
                     &dir.join("accounts"),
                     root.as_ref(),
                     collection.id,
                     self.max_sessions,
                     self.budget.store_config(self.next_shares(false)),
+                    self.accept_state,
                 )?;
                 crash_point!();
                 engine.adopt(&collection.definition)?;
@@ -711,6 +1020,7 @@ impl Registry for Engines {
                     shares,
                 )?;
                 crash_point!();
+                engine.set_switched_at(self.switched_at.load(Ordering::Acquire));
                 engine.adopt(&collection.definition)?;
                 place(&self.spaces, engine)?;
                 self.rebalance()
@@ -780,16 +1090,33 @@ impl Registry for Engines {
             self.local_spaces(&mut |engine| ready &= engine.ready_to_retire(floor, replica));
             ready
         };
+        // What each space's pass says, counted again from its store: run
+        // once every realm is ready too.
+        #[cfg(feature = "content")]
+        let spaces_left = || -> Result<bool> {
+            let mut left = false;
+            let mut counted = Ok(());
+            self.local_spaces(&mut |engine| match engine.holds_under_previous() {
+                Ok(found) => left |= found,
+                Err(err) => counted = Err(err),
+            });
+            counted.map(|()| left)
+        };
+        #[cfg(not(feature = "content"))]
+        let spaces_left = || -> Result<bool> { Ok(false) };
         #[cfg(not(feature = "content"))]
         let spaces_ready = true;
         #[cfg(feature = "split-auth")]
         if let Some(channel) = &self.channel {
+            let spaces_ready = spaces_ready && !spaces_left()?;
             let retired = crate::auth::split::retire(channel, floor, spaces_ready)?;
+            if retired {
+                self.split_finished.store(true, Ordering::Release);
+            }
             #[cfg(feature = "content")]
             if retired {
-                self.content_rekeyed(None);
+                self.content_rekeyed(None, crate::core::state::NOT_SWITCHED);
             }
-            let _ = retired;
             return Ok(());
         }
         let retired = crate::auth::rekey::retire(
@@ -799,14 +1126,71 @@ impl Registry for Engines {
             replica,
             &|f| self.local_realms(f),
             spaces_ready,
+            &spaces_left,
         )?;
         #[cfg(feature = "content")]
         if retired {
-            self.content_rekeyed(None);
+            self.content_rekeyed(None, crate::core::state::NOT_SWITCHED);
         }
         let _ = retired;
         Ok(())
     }
+
+    fn rekey_finished(&self) -> bool {
+        #[cfg(feature = "auth")]
+        return Engines::rekey_finished(self);
+        #[cfg(not(feature = "auth"))]
+        false
+    }
+}
+
+/// Check the files against the state record before the log replays: the
+/// catalog checkpoint is the one it names (or the next, written when a crash
+/// came), and no engine's files are behind their last checkpoint or lost
+/// their seal.
+/// The catalog checkpoint's digest is returned when it is the record's
+/// `next` one, which a stop between writing the checkpoint and recording it
+/// leaves: the caller records it as the current one once the open passed.
+fn check_state(
+    record: &crate::core::state::StateRecord,
+    catalog: &crate::core::catalog::Catalog,
+    engines: &dyn Registry,
+) -> Result<Option<[u8; 32]>> {
+    // A missing checkpoint is recovery's to answer, as before: rebuilt
+    // from a log that holds every commit (whose records are the log's
+    // limit until it is authenticated), otherwise `Corrupt`.
+    let mut promote = None;
+    if let Some(digest) = catalog.digest() {
+        if !record.allows_catalog(Some(digest)) {
+            return Err(Error::WrittenByOlderVersion {
+                what: "the catalog checkpoint",
+            });
+        }
+        if record.is_catalog_next(digest) {
+            promote = Some(digest);
+        }
+    }
+    let mut failed = None;
+    engines.each(&mut |engine| {
+        let Some((collection, now)) = engine.state_fact() else {
+            return;
+        };
+        let Some(fact) = record.fact(engine.id(), collection) else {
+            return;
+        };
+        if now.floor < fact.floor {
+            failed.get_or_insert(Error::corrupt(
+                "a store behind its last checkpoint",
+                now.floor,
+            ));
+        }
+        if fact.sealed && !now.sealed {
+            failed.get_or_insert(Error::WrittenByOlderVersion {
+                what: "a content store's sealed mark",
+            });
+        }
+    });
+    failed.map_or(Ok(promote), Err)
 }
 
 /// A collection, as [`Database::collections`] lists it.
@@ -871,6 +1255,13 @@ pub struct Builder {
     memory_budget: usize,
     #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
     idempotency_window: Duration,
+    /// Set only by [`reauthenticate`].
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    accept_state: bool,
+    /// Tests only: skip the check for a re-key an earlier version left
+    /// unfinished, to reach what lies behind it.
+    #[cfg(test)]
+    skip_unfinished_check: bool,
 }
 
 impl Builder {
@@ -1068,6 +1459,9 @@ impl Database {
             replica: false,
             memory_budget: DEFAULT_MEMORY_BUDGET,
             idempotency_window: DEFAULT_IDEMPOTENCY_WINDOW,
+            accept_state: false,
+            #[cfg(test)]
+            skip_unfinished_check: false,
         }
     }
 
@@ -1127,6 +1521,54 @@ impl Database {
         let dir = core.dir().to_path_buf();
         let auth_dir = dir.join("auth");
         fs::create_dir(&auth_dir)?;
+        // The database id every check of its state binds (0.9.57): drawn by
+        // a new database before anything else is written, and by
+        // `reauthenticate` for a database made before 0.9.57, which writes
+        // it only once the whole open has passed.
+        let (db_id, id_pending) = if new_database {
+            (keys::create_id(&auth_dir)?, false)
+        } else {
+            match keys::read_id(&auth_dir)? {
+                id if id != keys::DbId::default() || !builder.accept_state => (id, false),
+                _ => (keys::draw_id()?, true),
+            }
+        };
+        // A directory `restore_unauthenticated` made stays closed until it
+        // is accepted as it is: answered before any store opens, so no
+        // store's own check answers first. Sealed, it opens sealed as
+        // before (accepting needs it unsealed).
+        #[cfg(any(
+            feature = "content",
+            all(feature = "auth", not(feature = "split-auth"))
+        ))]
+        {
+            #[cfg(feature = "auth")]
+            let sealed_dir = crate::auth::is_sealed(&auth_dir);
+            #[cfg(not(feature = "auth"))]
+            let sealed_dir = false;
+            if !builder.accept_state
+                && !sealed_dir
+                && auth_dir
+                    .join(crate::backup_record::UNAUTHENTICATED_FILE)
+                    .exists()
+            {
+                return Err(Error::BackupBeforeAuthentication);
+            }
+        }
+        // The first open after a restore: what the restored files are now,
+        // read before any store opens (with split auth, before the auth
+        // process opens its own), and checked under the key below.
+        let restored_live =
+            match fs::read_optional(&auth_dir.join(crate::backup_record::RESTORED_FILE))? {
+                Some(bytes)
+                    if !builder.accept_state
+                        && !auth_dir.join(crate::core::state::STATE_FILE).exists() =>
+                {
+                    let restored = crate::backup_record::Restored::decode(&bytes)?;
+                    Some(crate::backup::live_digests(&dir, &restored)?)
+                }
+                _ => None,
+            };
         // The memory budget; an auth process takes its part of it.
         #[cfg(feature = "split-auth")]
         let (budget, auth_budget) = match &builder.auth.0 {
@@ -1162,11 +1604,18 @@ impl Database {
         #[cfg_attr(not(feature = "auth"), allow(unused_variables))]
         let root = match &channel {
             Some(_) => None,
-            None => Some(keys::root_key(&builder.keys, &auth_dir, new_database)?),
+            None => Some(keys::Root {
+                id: db_id,
+                ..keys::root_key(&builder.keys, &auth_dir, new_database)?
+            }),
         };
         let ship_key = root
             .as_ref()
             .map(|root| root.ship_key(crate::replica::KEY_LABEL));
+        // The state record's keys, from the current generation's content
+        // root and the database id. With split auth this process holds no
+        // root key; the auth process hands over the content root.
+        let state_keys = root.as_ref().map(|root| root.state_keys(&db_id));
         // A sealed database checks its key, as above, and then opens its
         // realms without it. With split auth the auth process does the same
         // and says so.
@@ -1188,6 +1637,33 @@ impl Database {
                 .as_ref()
                 .map(crate::core::content_keys::ContentRoot::of),
         };
+        #[cfg(feature = "content")]
+        let state_keys = state_keys.or_else(|| content_root.as_ref().map(|c| c.state_keys(&db_id)));
+        // Before any store opens, from the key ring alone (with split auth
+        // the auth process does the same):
+        // - A re-key a version before 0.9.57 began and did not finish (see
+        //   `KeyRing::begun_by_an_earlier_version`). That version finishes
+        //   it; taken over here, the previous keys could go while values
+        //   still need them. Refused under `reauthenticate` too.
+        // - A replica's directory whose re-key has not finished: its ring
+        //   still holds the previous seal keys. Only a replica opens it, or
+        //   `reauthenticate`, which makes it a primary's.
+        #[cfg(test)]
+        let checked = !builder.skip_unfinished_check;
+        #[cfg(not(test))]
+        let checked = true;
+        if let Some(ring) = root
+            .as_ref()
+            .and_then(|root| root.ring.as_ref())
+            .filter(|_| checked)
+        {
+            if !new_database && ring.begun_by_an_earlier_version() {
+                return Err(Error::RekeyUnfinished { replica: false });
+            }
+            if !builder.replica && !builder.accept_state && ring.replica {
+                return Err(Error::RekeyUnfinished { replica: true });
+            }
+        }
         #[cfg(feature = "auth")]
         let root = if sealed { None } else { root };
         #[cfg(feature = "auth")]
@@ -1216,12 +1692,14 @@ impl Database {
             channel.as_ref(),
             builder.max_sessions,
             budget.store_config(shares),
+            builder.accept_state,
         )?;
 
         #[cfg(feature = "content")]
         let wake = Arc::new(crate::content::schedule::Wake::default());
         let engines = Engines {
             dir: dir.clone(),
+            db_id,
             #[cfg(feature = "auth")]
             auth,
             #[cfg(feature = "auth")]
@@ -1238,10 +1716,18 @@ impl Database {
             #[cfg(feature = "auth")]
             seal_turns: AtomicU64::new(0),
             rekeying: std::sync::RwLock::new(()),
+            #[cfg(feature = "auth")]
+            ready: Mutex::new(None),
+            #[cfg(feature = "content")]
+            switched_at: std::sync::atomic::AtomicU64::new(crate::core::state::NOT_SWITCHED),
+            #[cfg(feature = "split-auth")]
+            split_finished: AtomicBool::new(false),
             #[cfg(feature = "split-auth")]
             channel,
             #[cfg(feature = "auth")]
             max_sessions: builder.max_sessions,
+            #[cfg(feature = "auth")]
+            accept_state: builder.accept_state,
             #[cfg(feature = "auth")]
             realms: [const { std::sync::OnceLock::new() }; MAX_EXTRA],
             #[cfg(feature = "content")]
@@ -1285,8 +1771,166 @@ impl Database {
         if let Some(from) = core.catalog().sealed_audit_from() {
             engines.seal_audit_from(from)?;
         }
+        let mut accepted_before_open = None;
+        let mut promote_catalog = None;
+        let mut first_after_restore = false;
+        if let Some(state_keys) = state_keys {
+            let key = state_keys.current.clone();
+            let auth = builder.dir.join("auth");
+            let accept = builder.accept_state;
+            // Accepting, a record that does not check is replaced: only its
+            // last acceptance is carried over, when it can be read.
+            let opened = match crate::core::state::StateRecord::open(&auth, &state_keys) {
+                Ok(opened) => opened,
+                Err(_) if accept => None,
+                // Under no key that counts: `WrittenByOlderVersion`. One
+                // that checks but does not decode: `Corrupt`.
+                Err(err) => return Err(err),
+            };
+            let accepted_before = opened.as_ref().and_then(|r| r.accepted());
+            // Accepting replaces the record, but not one that says a re-key
+            // finished: checked against the ring below.
+            #[cfg(feature = "auth")]
+            let accepted_finished = accept && opened.as_ref().is_some_and(|r| r.finished());
+            // A database restored from a backup without a record stays
+            // closed until it is accepted as it is.
+            if !accept
+                && auth
+                    .join(crate::backup_record::UNAUTHENTICATED_FILE)
+                    .exists()
+            {
+                return Err(Error::BackupBeforeAuthentication);
+            }
+            // A restored database: what the restore read is checked under
+            // the key, and its state record then made from the stores.
+            let restored = match fs::read_optional(&auth.join(crate::backup_record::RESTORED_FILE))?
+            {
+                Some(bytes) if opened.is_none() && !accept => {
+                    let restored = crate::backup_record::Restored::decode(&bytes)?;
+                    restored.check(&key)?;
+                    restored.check_live(restored_live.as_deref().unwrap_or_default())?;
+                    crate::backup::check_restored_log(
+                        &restored,
+                        &builder.dir.join("core").join("log"),
+                    )?;
+                    true
+                }
+                _ => false,
+            };
+            let record = match opened {
+                Some(record) if !accept => {
+                    promote_catalog = check_state(&record, core.catalog(), &engines)?;
+                    record
+                }
+                Some(_) => crate::core::state::StateRecord::new(&auth, key),
+                None if new_database && !accept && !restored => {
+                    crate::core::state::StateRecord::create(&auth, key)?
+                }
+                None if new_database || accept || restored => {
+                    crate::core::state::StateRecord::new(&auth, key)
+                }
+                None => {
+                    // Stores that hold a state row were written by 0.9.57
+                    // or later, which wrote the record first: it was
+                    // removed.
+                    let mut holds = false;
+                    engines.each(&mut |e| holds |= e.holds_state());
+                    return Err(if holds {
+                        Error::WrittenByOlderVersion {
+                            what: "the database's state record (missing beside stores that hold \
+                                   authenticated state)",
+                        }
+                    } else {
+                        Error::Unauthenticated {
+                            what: "the database",
+                        }
+                    });
+                }
+            };
+            // A key ring that still holds the previous keys of a re-key the
+            // record marks finished: a ring from before it finished, put
+            // back. Split auth: the auth process's account stores check it.
+            #[cfg(feature = "auth")]
+            if (record.finished() || accepted_finished) && engines.ring_retiring() {
+                return Err(Error::WrittenByOlderVersion {
+                    what: crate::core::state::RING_AFTER_FINISH,
+                });
+            }
+            #[cfg(feature = "content")]
+            engines.set_switched_at(record.switched());
+            core.set_state(Arc::new(record));
+            accepted_before_open = accepted_before;
+            first_after_restore = restored;
+        }
 
-        core.recover(&engines, new_database, &[DEFAULT_REALM, DEFAULT_SPACE])?;
+        // After a restore the log stays whole until the state record is
+        // written: a stop before leaves the next open the log the restore
+        // wrote to check again.
+        core.recover_cut(
+            &engines,
+            new_database,
+            &[DEFAULT_REALM, DEFAULT_SPACE],
+            !first_after_restore,
+        )?;
+        let auth_dir = builder.dir.join("auth");
+        let restored_file = auth_dir.join(crate::backup_record::RESTORED_FILE);
+        let unauthenticated_file = auth_dir.join(crate::backup_record::UNAUTHENTICATED_FILE);
+        // A catalog checkpoint a stop left written but not yet recorded as
+        // the current one: recorded now that the open passed, unless
+        // recovery replaced it meanwhile.
+        if let (Some(digest), Some(record)) = (promote_catalog, core.state_record()) {
+            record.promote_catalog(digest)?;
+        }
+        if builder.accept_state || (core.state_record().is_some() && restored_file.exists()) {
+            // The files as they are become the authenticated state: the
+            // catalog checkpoint, and every store after a checkpoint.
+            // Accepting, the record is written last, after the id and the
+            // state rows: a stop before it leaves a database that does not
+            // open until it is accepted again, never one accepted without
+            // a trace.
+            if builder.accept_state {
+                // The acceptance stays visible in the record: when, and how
+                // many stores it took as they stood.
+                let mut stores = 0u32;
+                engines.each(&mut |e| stores += u32::from(e.state_fact().is_some()));
+                if let Some(record) = core.state_record() {
+                    record.note_accepted(crate::core::now_ms(), stores, accepted_before_open);
+                }
+                // Everything checked: the id, then the stores' state rows,
+                // then the record at the checkpoint, each binding the id.
+                if id_pending {
+                    keys::write_id(&auth_dir, db_id)?;
+                    stop_point!("accept.id");
+                }
+                let mut released = Ok(());
+                engines.each(&mut |e| {
+                    if released.is_ok() {
+                        released = e.release_state();
+                    }
+                });
+                released?;
+                stop_point!("accept.rows");
+            }
+            if let Some(digest) = core.catalog().digest() {
+                core.state_record()
+                    .ok_or(Error::KeyUnavailable)?
+                    .catalog_written(digest)?;
+            }
+            core.checkpoint(&engines, true)?;
+            // A replica made a primary: its previous seal keys go, now that
+            // every commit it applied is in the stores.
+            #[cfg(feature = "auth")]
+            if builder.accept_state {
+                engines.promote_ring()?;
+            }
+            // A stop here leaves the state record written and the restore's
+            // files in place: the next open checks them again.
+            crash_point!();
+            // Checked, or accepted: the restore's files go.
+            for file in [&restored_file, &unauthenticated_file] {
+                crate::backup_record::remove_synced(file)?;
+            }
+        }
         for expected in [DEFAULT_REALM, DEFAULT_SPACE] {
             // A default collection keeps its id, engine, and name; its
             // definition (a realm's policy) may change.
@@ -1334,6 +1978,7 @@ impl Database {
         #[cfg(feature = "auth")]
         if !sealed {
             db.reapply_pending()?;
+            db.mark_unfinished_rekey()?;
         }
         #[cfg(not(feature = "auth"))]
         db.reapply_pending()?;
@@ -1345,6 +1990,59 @@ impl Database {
         }
         db.checkpointer = start_checkpointer(&db.inner);
         Ok(db)
+    }
+
+    /// A primary that opens with a re-key unfinished: every realm and
+    /// space that has had no section under the new keys since the open gets
+    /// one, as the re-key's own commit gives it. A replica drops the
+    /// previous keys, and learns the switch, only from such a section; a
+    /// stop between the switch and that commit would otherwise leave an
+    /// idle realm without one. Split auth has no replicas.
+    #[cfg(feature = "auth")]
+    fn mark_unfinished_rekey(&self) -> Result<()> {
+        let engines = &self.inner.engines;
+        #[cfg(feature = "split-auth")]
+        if engines.channel.is_some() {
+            return Ok(());
+        }
+        if !engines.ring_retiring() {
+            return Ok(());
+        }
+        let mut realms = Vec::new();
+        engines.local_realms(&mut |engine| {
+            if !engine.marked_since_open()? {
+                realms.push(engine.collection());
+            }
+            Ok(())
+        })?;
+        #[cfg(feature = "content")]
+        let mut spaces = Vec::new();
+        #[cfg(feature = "content")]
+        engines.local_spaces(&mut |engine| {
+            if !engine.marked_since_open() {
+                spaces.push(engine.collection());
+            }
+        });
+        #[cfg(feature = "content")]
+        let none = realms.is_empty() && spaces.is_empty();
+        #[cfg(not(feature = "content"))]
+        let none = realms.is_empty();
+        if none {
+            return Ok(());
+        }
+        let mut told = Vec::new();
+        let done = self.commit_told(&mut told, &mut |tx: &mut Transaction<'_>| {
+            for &realm in &realms {
+                tx.auth_of(realm).mark_rekeyed()?;
+            }
+            #[cfg(feature = "content")]
+            for &space in &spaces {
+                tx.content_of(space).mark_rekeyed();
+            }
+            Ok(())
+        });
+        self.tell_kept(told, &done);
+        done.map(|_| ())
     }
 
     /// Another handle of the database `inner` belongs to, for the database's
@@ -1896,13 +2594,134 @@ impl Database {
         Ok(())
     }
 
+    /// Tests only: a re-key's switch alone, as a stop right after it leaves
+    /// the files.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn rekey_switch_only(&self, keys: &Keys) -> Result<()> {
+        self.inner.engines.rekey_ready(keys)?;
+        self.switch_held()
+    }
+
+    /// Tests only: every record the log holds, in order.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn records_for_test(&self, f: &mut dyn FnMut(&[u8])) {
+        self.inner
+            .core
+            .records(|_, bytes| {
+                f(bytes);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Tests only: `reauthenticate`'s open of `path` without the check for
+    /// a re-key an earlier version left unfinished.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn open_accepting_unchecked(path: &Path, keys: crate::Keys) -> Result<Database> {
+        let mut builder = Database::builder(path).keys(keys).checkpoint_every(1 << 40);
+        builder.accept_state = true;
+        builder.skip_unfinished_check = true;
+        builder.open()
+    }
+
+    /// Tests only: every space's pass says it is done and its sealed mark
+    /// is written under the current key, whatever its store holds.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn pretend_content_passes_done(&self) {
+        self.inner
+            .engines
+            .local_spaces(&mut |engine| engine.pretend_pass_done());
+    }
+
+    /// Tests only: some realm's engine holds a previous log seal key.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn previous_seal_key_held(&self) -> bool {
+        let mut held = false;
+        self.inner
+            .engines
+            .local_realms(&mut |engine| {
+                held |= engine.holds_previous_seal_key();
+                Ok(())
+            })
+            .unwrap();
+        held
+    }
+
+    /// Tests only: stop writes, as a crash leaves them, so dropping the
+    /// database writes nothing more (no closing checkpoint).
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn halt_for_test(&self) {
+        self.inner.core.halt_for_test();
+    }
+
+    /// The re-key's switch, with writes held: every store flushed to the
+    /// last commit, the switch position, then the next generation's files
+    /// and the key ring ([`Engines::rekey`]). A failure at or after the
+    /// ring stops writes: the files are left to the next open.
+    ///
+    /// Cost while writes are held: a flush of every store (a normal
+    /// checkpoint runs first, so it holds little), one scan of each
+    /// account store, one session checkpoint and one state record more,
+    /// and the key ring; see `docs/API.md` for a measured figure.
+    #[cfg(feature = "auth")]
+    fn switch_held(&self) -> Result<()> {
+        let engines = &self.inner.engines;
+        let core = &self.inner.core;
+        let frozen = match core.freeze() {
+            Ok(frozen) => frozen,
+            Err(err) => {
+                engines.rekey_unready();
+                return Err(err);
+            }
+        };
+        let facts = match frozen.checkpoint_facts(engines) {
+            Ok(facts) => facts,
+            Err(err) => {
+                // Refused before the switch; writes stop, as for any
+                // failed flush.
+                engines.rekey_unready();
+                frozen.halt(&err);
+                return Err(err);
+            }
+        };
+        stop_point!("rekey.flushed");
+        // A replica learns where its primary switched from the first
+        // section under the new keys it receives.
+        let switched = if core.is_replica() {
+            crate::core::state::NOT_SWITCHED
+        } else {
+            frozen.last()
+        };
+        match engines.rekey(switched, core.state_record().map(|r| &**r), &facts) {
+            Ok(()) => Ok(()),
+            Err(RekeyFailed::Before(err)) => {
+                engines.rekey_unready();
+                Err(err)
+            }
+            Err(RekeyFailed::After(err)) => {
+                if let Some(record) = core.state_record() {
+                    record.stop_writes();
+                }
+                frozen.halt(&err);
+                Err(err)
+            }
+        }
+    }
+
     /// The re-key itself, with the seal lock and the re-key lock held.
     /// What its commit tells observers is kept in `told`, for the caller to
     /// tell once it holds no lock.
     #[cfg(feature = "auth")]
     fn rekey_held(&self, keys: &Keys, told: &mut Vec<Told>) -> Result<()> {
         let engines = &self.inner.engines;
-        engines.rekey(keys)?;
+        // A normal checkpoint first, while writes go on: the flush with
+        // writes held then has little to write.
+        self.inner.core.checkpoint(engines, true)?;
+        // While writes go on: every data key written again under the next
+        // file key, and every account store counted under the next row key
+        // from a snapshot. With writes held only what changed since.
+        engines.rekey_ready(keys)?;
+        self.switch_held()?;
         crash_point!();
         // One section under the new keys in every realm: a replica drops
         // the previous keys only after it, and the audit chain records the

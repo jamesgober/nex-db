@@ -188,6 +188,9 @@ pub(crate) const AUTH_FILES: OwnFiles = OwnFiles {
         OWNER_PROBE,
         "sealed",
         "sessions.ckpt",
+        "sessions.ckpt.rekeyed",
+        crate::core::state::STATE_FILE,
+        crate::core::state::STATE_REKEYED,
     ],
     old: &[
         "keys.tmp",
@@ -200,7 +203,7 @@ pub(crate) const AUTH_FILES: OwnFiles = OwnFiles {
 
 /// A named realm's directory: its session checkpoint.
 pub(crate) const REALM_FILES: OwnFiles = OwnFiles {
-    own: &["sessions.ckpt"],
+    own: &["sessions.ckpt", "sessions.ckpt.rekeyed"],
     old: &["sessions.tmp"],
 };
 
@@ -343,6 +346,26 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Give the file at `from` the name `to`, replacing what is there, and make
+/// the rename durable: for a copy written whole (with [`write_atomic`])
+/// under a name of its own, which takes the file's place in one step.
+#[cfg_attr(not(feature = "auth"), allow(dead_code))]
+pub(crate) fn rename_over(from: &Path, to: &Path) -> Result<()> {
+    disk::rename(from, to)
+        .and_then(|()| sync_dir(parent(to)))
+        .map_err(|e| Error::storage("replacing a database file", e))
+}
+
+/// Remove the file at `path`, if there is one, and make that durable.
+#[cfg_attr(not(feature = "auth"), allow(dead_code))]
+pub(crate) fn remove_durably(path: &Path) -> Result<()> {
+    match disk::remove_file(path) {
+        Ok(()) => sync_dir(parent(path)).map_err(|e| Error::storage("removing a file", e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::storage("removing a file", e)),
+    }
+}
+
 /// Make `dir`'s own name durable in the directory holding it: for a store
 /// directory another crate created, which syncs what is inside it only.
 #[cfg_attr(not(any(feature = "auth", feature = "content")), allow(dead_code))]
@@ -443,6 +466,7 @@ fn database_of(store: &Path) -> Option<&Path> {
 #[cfg(any(feature = "auth", feature = "content"))]
 pub(crate) fn open_store(dir: &Path, config: lsm_db::LsmConfig) -> Result<lsm_db::Lsm> {
     settle_store(dir)?;
+    remove_bloom_sidecars(dir)?;
     let store = lsm_db::Lsm::open_with(dir, config).map_err(|err| match err {
         // Every check an open fails (a run or the manifest missing or
         // damaged) is damage on disk: the open removed nothing, and the
@@ -456,6 +480,40 @@ pub(crate) fn open_store(dir: &Path, config: lsm_db::LsmConfig) -> Result<lsm_db
     })?;
     sync_parent(dir)?;
     Ok(store)
+}
+
+/// Remove every bloom filter sidecar (`<run>.bloom`, and its `.tmp`) from
+/// the store directory `dir`. lsm-db reads them only when some crate of the
+/// application turns on its `bloom` feature (this crate never does); its
+/// checksum is not keyed, so the account store's set hash cannot vouch for
+/// what a point read through one answers. Without them lsm-db reads every
+/// run: slower point reads with
+/// that feature on, the same answers. Cost: one directory listing per store
+/// at open.
+#[cfg(any(feature = "auth", feature = "content"))]
+fn remove_bloom_sidecars(dir: &Path) -> Result<()> {
+    let entries = match disk::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::storage("reading a store directory", e)),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::storage("reading a store directory", e))?;
+        let name = entry.file_name();
+        // Without regard to case: a file system that ignores case opens
+        // `run.sst.BLOOM` as `run.sst.bloom`.
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".bloom") || name.ends_with(".bloom.tmp") {
+            disk::remove_file(entry.path())
+                .map_err(|e| Error::storage("removing a bloom filter file", e))?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync_dir(dir).map_err(|e| Error::storage("syncing a store directory", e))?;
+    }
+    Ok(())
 }
 
 /// Ownership of a database directory. Held for the life of the database;

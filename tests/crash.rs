@@ -243,6 +243,10 @@ fn child_work(dir: &Path, step: &str) {
         "backup" => sweep::backup_child(dir),
         #[cfg(outage)]
         "value-files" => sweep::value_files_child(dir),
+        #[cfg(outage)]
+        "first-open" => sweep::first_open_child(dir),
+        #[cfg(outage)]
+        "reauthenticate" => sweep::reauthenticate_child(dir),
         other => panic!("unknown step {other}"),
     }
 }
@@ -565,8 +569,9 @@ mod sweep {
         println!("{acknowledged} racing commits checked over 6 cuts");
     }
 
-    /// Copy the database 0.9.17 wrote (`tests/fixtures/content-0.9.17`),
-    /// its content in plaintext, to `to`.
+    /// Copy the database 0.9.17 wrote and 0.9.56 sealed
+    /// (`tests/fixtures/content-0.9.17-then-0.9.56`) to `to`, and accept it
+    /// once with `reauthenticate`, as an upgrade from 0.9.56 does.
     fn fixture(to: &Path) {
         fn copy(from: &Path, to: &Path) {
             std::fs::create_dir_all(to).unwrap();
@@ -581,14 +586,16 @@ mod sweep {
             }
         }
         copy(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content-0.9.17"),
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/content-0.9.17-then-0.9.56"),
             to,
         );
+        let _ = nex_db::reauthenticate(to, nex_db::Keys::default()).unwrap();
     }
 
-    /// What the conversion sweep's child does, on a copy of the fixture: the
-    /// conversion through checkpoints after every commit, a seal of what is
-    /// left at once, and a re-key that seals it all again.
+    /// What the upgrade sweep's child does, on an accepted copy of the
+    /// fixture: commits with a checkpoint after each, a seal of what is
+    /// left (nothing), and a re-key that seals it all again.
     fn convert(dir: &Path) {
         let db = Database::builder(dir).checkpoint_every(1).open().unwrap();
         page_in(&db, "site", "/c0");
@@ -780,7 +787,7 @@ mod sweep {
     }
 
     #[test]
-    fn test_every_crash_point_of_a_conversion_leaves_a_database_that_opens() {
+    fn test_every_crash_point_after_an_upgrade_from_0_9_56_leaves_a_database_that_opens() {
         let _serial = super::serial();
         let mut at = 1;
         loop {
@@ -789,7 +796,7 @@ mod sweep {
             let run = run_child(&dir.0, "convert", &[("NEX_CRASH_AT", at.to_string())]);
             assert!(
                 run.code == Some(0) || run.code == Some(CRASHED),
-                "crash point {at}: the conversion failed: {:?} ({:?})",
+                "crash point {at}: the workload failed: {:?} ({:?})",
                 run.failure,
                 run.code
             );
@@ -805,8 +812,8 @@ mod sweep {
             );
             acks.extend(touch.acks);
             check(&dir.0, &acks).unwrap_or_else(|e| panic!("crash point {at}: {e}"));
-            // Whatever the crash interrupted finishes: the conversion, and
-            // a re-key down to retiring its previous keys.
+            // Whatever the crash interrupted finishes: a re-key down to
+            // retiring its previous keys.
             let db = super::open_db(&dir.0).unwrap();
             db.encrypt_content().unwrap();
             let status = db.key_status().unwrap();
@@ -821,7 +828,7 @@ mod sweep {
             at += 1;
         }
         assert!(at > 20, "only {at} crash points");
-        println!("{at} crash points of a conversion checked");
+        println!("{at} crash points after an upgrade from 0.9.56 checked");
     }
 
     /// Make an account named `who`, then acknowledge it.
@@ -1164,6 +1171,137 @@ mod sweep {
         }
         assert!(at > 20, "only {at} crash points");
         println!("{at} crash points of a backup checked");
+    }
+
+    /// The child: open the restored database at `dir` (its first open,
+    /// which checks what the restore read and writes its state record),
+    /// stopping at crash point `NEX_CRASH_AT`, then publish a page.
+    pub(super) fn first_open_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
+        let db = Database::open(dir).unwrap();
+        page_in(&db, "site", "/after");
+        std::process::exit(0);
+    }
+
+    /// Whatever point a crash stops a restored database's first open at,
+    /// the next open checks it again and opens it with every commit the
+    /// backup held.
+    #[test]
+    fn test_every_crash_point_of_a_restored_first_open() {
+        let _serial = super::serial();
+        let made = TempDir::new("first-open-made");
+        let backup = made.0.join("backup");
+        let pages = vec![
+            Ack::Page("site".to_owned(), "/p0".to_owned()),
+            Ack::Page("docs".to_owned(), "/d0".to_owned()),
+        ];
+        {
+            let db = Database::open(made.0.join("db")).unwrap();
+            session_in(&db, "users", "u0@example.com");
+            page_in(&db, "site", "/p0");
+            space(&db, "docs");
+            page_in(&db, "docs", "/d0");
+            let _ = db.backup(&backup).unwrap();
+        }
+        let mut at = 1;
+        loop {
+            let dir = TempDir::new(&format!("first-open-{at}"));
+            let into = dir.0.join("restored");
+            let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Latest).unwrap();
+            let run = run_child(&into, "first-open", &[("NEX_CRASH_AT", at.to_string())]);
+            assert!(
+                run.code == Some(0) || run.code == Some(CRASHED),
+                "crash point {at}: the first open failed: {:?} ({:?})",
+                run.failure,
+                run.code
+            );
+            check(&into, &pages).unwrap_or_else(|e| panic!("crash point {at}: {e}"));
+            assert!(
+                !into.join("auth").join("restored").exists(),
+                "crash point {at}: the restore's file stayed"
+            );
+            if run.code == Some(0) {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 5, "only {at} crash points");
+        println!("{at} crash points of a restored first open checked");
+    }
+
+    /// The child: `reauthenticate` the directory at `dir`, stopping at
+    /// crash point `NEX_CRASH_AT`.
+    pub(super) fn reauthenticate_child(dir: &Path) {
+        let at: u64 = std::env::var("NEX_CRASH_AT").unwrap().parse().unwrap();
+        let mut scope = failpoint::global_scope();
+        let _ = scope.arm("nex.crash", When::Nth(at), Action::Error(ErrorKind::Other));
+        let _ = nex_db::reauthenticate(dir, nex_db::Keys::default()).unwrap();
+        std::process::exit(0);
+    }
+
+    /// Whatever point a crash stops `reauthenticate` at, on a database
+    /// 0.9.55 wrote, the directory is either not accepted yet (a second
+    /// call accepts it) or accepted, and opens with what it held.
+    #[test]
+    fn test_every_crash_point_of_reauthenticate() {
+        let _serial = super::serial();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("erasure-0.9.55");
+        let mut at = 1;
+        loop {
+            let dir = TempDir::new(&format!("reauthenticate-{at}"));
+            copy_tree(&fixture, &dir.0);
+            let run = run_child(
+                &dir.0,
+                "reauthenticate",
+                &[("NEX_CRASH_AT", at.to_string())],
+            );
+            assert!(
+                run.code == Some(0) || run.code == Some(CRASHED),
+                "crash point {at}: reauthenticate failed: {:?} ({:?})",
+                run.failure,
+                run.code
+            );
+            match nex_db::reauthenticate(&dir.0, nex_db::Keys::default()) {
+                Ok(_) | Err(nex_db::Error::AlreadyAuthenticated) => {}
+                Err(e) => panic!("crash point {at}: the second call: {e}"),
+            }
+            let db = Database::open(&dir.0)
+                .unwrap_or_else(|e| panic!("crash point {at}: the open after: {e}"));
+            assert!(
+                matches!(
+                    db.auth()
+                        .verify_password("ann@example.com", "correct horse battery staple"),
+                    Ok(nex_db::PasswordCheck::Verified(_))
+                ),
+                "crash point {at}"
+            );
+            drop(db);
+            if run.code == Some(0) {
+                break;
+            }
+            at += 1;
+        }
+        assert!(at > 5, "only {at} crash points");
+        println!("{at} crash points of reauthenticate checked");
+    }
+
+    /// A copy of the directory tree `from` at `to`.
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                let _ = std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
     }
 
     #[test]

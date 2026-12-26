@@ -458,6 +458,18 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// On a read replica: true when the engine still holds a re-key's
+    /// previous keys and `section` is sealed under the current ones, the
+    /// first sign of where its primary switched (0.9.57).
+    fn under_new_keys(&self, _seq: Seq, _section: &Section<'_>) -> bool {
+        false
+    }
+
+    /// On a read replica: its primary switched at `seq` (0.9.57). From now
+    /// on a section under the previous keys past it is refused, in every
+    /// collection, whether or not it had a section under the new keys.
+    fn learn_switch(&self, _seq: Seq) {}
+
     /// [`apply`](Self::apply), and add to `accounts` each account whose
     /// key a replica needs to apply `section` and the log never carries
     /// (the auth engine's per-account data keys). Called instead of
@@ -520,6 +532,25 @@ pub(crate) trait Engine: Send + Sync {
     /// The highest sequence number this engine's own files hold. Recovery
     /// replays the log from just above the lowest mark of all engines.
     fn durable_through(&self) -> Seq;
+
+    /// What the state record keeps of this engine's collection: its
+    /// collection, the mark its files hold, and whether its store is
+    /// sealed. `None` for an engine the record does not cover.
+    fn state_fact(&self) -> Option<(u32, crate::core::state::Fact)> {
+        None
+    }
+
+    /// Under [`reauthenticate`](crate::reauthenticate), once the whole
+    /// open has passed: write the store state the engine held back.
+    fn release_state(&self) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    /// Whether the engine's store holds authenticated state of its own
+    /// (0.9.57), which only a database with a state record writes.
+    fn holds_state(&self) -> bool {
+        false
+    }
 
     /// Make the engine's own files hold everything through `upto` and
     /// return the new durable mark (`upto`, or more). Every commit at or
@@ -758,6 +789,13 @@ pub(crate) trait BackupSink {
     fn began_sealed(&self) -> Option<bool> {
         None
     }
+    /// For a later backup under its record (0.9.57): the pass, the base,
+    /// and the backup log's start, which the auth process of split auth
+    /// binds its pending digests to. `None` otherwise.
+    #[cfg_attr(not(feature = "split-auth"), allow(dead_code))]
+    fn pending_pass(&self) -> Option<(u64, Seq, Seq)> {
+        None
+    }
 }
 
 /// One transaction's work in one engine.
@@ -864,6 +902,12 @@ pub(crate) trait Registry {
     /// `replica` is true on a read replica.
     fn checkpointed(&self, _floor: crate::core::record::Seq, _replica: bool) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether the last re-key has finished (its previous keys left the
+    /// key ring), after at least one: the state record marks it.
+    fn rekey_finished(&self) -> bool {
+        false
     }
 
     /// A number raised by every seal and unseal: a backup compares it at

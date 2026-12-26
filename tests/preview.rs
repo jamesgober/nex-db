@@ -207,6 +207,8 @@ fn fixture(dir: &TempDir, name: &str) -> PathBuf {
 fn test_a_store_0_9_23_wrote_after_0_9_24_previews_right() {
     let dir = TempDir::new("downgrade");
     let path = fixture(&dir, "content-0.9.24-then-0.9.23");
+    // Accepted as it is (0.9.57).
+    let _ = nex_db::reauthenticate(&path, nex_db::Keys::default()).unwrap();
     let id = |s: &str| s.parse::<EntityId>().unwrap();
     let a = id("01M9AR3VECD5GJ1DHCF82D5VG0");
     let b = id("01M9AR3VF3MTRZHH31R16931V5");

@@ -88,7 +88,7 @@ the lower one. "Read" lists the older numbers the current version still opens.
 | Content section | 2 | 1 | LOG_FORMAT.md |
 | Commit keys section | 1 | | LOG_FORMAT.md |
 | `auth/keys` | 1 | | FILE_FORMATS.md |
-| `auth/keyring` | 2 | 1 | FILE_FORMATS.md |
+| `auth/keyring` | 2; 3 on a replica during a re-key | 1 | FILE_FORMATS.md |
 | `auth/account-keys` | 2 after a re-key, else 1 | 1 | FILE_FORMATS.md |
 | `auth/sessions.ckpt` | 2; 3 while a device-bound session lives | 1 | FILE_FORMATS.md |
 | Account record | 3 | 1, 2 | FILE_FORMATS.md |

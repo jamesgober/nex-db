@@ -222,7 +222,8 @@ current root key does not give.
 
 ```text
 magic "NXDBRING" [8]
-format u16                2 (1 before 0.9.20, still read)
+format u16                2; 3 on a replica during a re-key (0.9.57);
+                          1 before 0.9.20, still read
 generation u32            the number of re-keys
 nonce [24]
 ciphertext
@@ -230,7 +231,11 @@ tag [16]
 ```
 
 Format 2 was first written by 0.9.20; 0.9.15 to 0.9.19 read format 1 only
-and report a format 2 key ring as corrupt.
+and report a format 2 key ring as corrupt. Format 3 (0.9.57) is format 2
+with one byte more at the end of the plaintext, written only by a read
+replica's re-key and replaced by format 2 when the re-key finishes or
+`reauthenticate` makes the directory a primary's; 0.9.56 and earlier
+report it as corrupt.
 
 XChaCha20-Poly1305 under `keyed BLAKE3(root key, "nex-db 2026 key ring")`,
 the first 14 bytes as associated data. The plaintext:
@@ -249,7 +254,11 @@ retiring count times:     collection u32, generation u32, log seal key [32],
                           file key [32] (a realm's, or from 0.9.18 a
                           space's, its collection id with the top bit
                           set: see Content keys)
-content index key [32]    format 2 only (see Keyed store keys)
+content index key [32]    formats 2 and 3 (see Keyed store keys)
+flags u8                  format 3 only: 1, the re-key of a read replica
+                          that has not learned where its primary switched
+                          (the ring still holds the previous log seal
+                          keys); no other value is valid
 ```
 
 A realm's lasting keys are those its first root key derived; a realm

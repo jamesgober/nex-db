@@ -232,6 +232,9 @@ pub(crate) struct Core {
     #[cfg(test)]
     checkpoint_pause: CheckpointPause,
     catalog: Catalog,
+    /// The state record, once the open has checked it (or made it, for a
+    /// new database). None in a process that holds no key to check it.
+    state: std::sync::OnceLock<Arc<super::state::StateRecord>>,
     /// Recent changes for the change feed.
     feed: FeedLog,
     /// Recent records, for shipping to read replicas.
@@ -283,6 +286,7 @@ impl Core {
             #[cfg(test)]
             checkpoint_pause: CheckpointPause::default(),
             catalog,
+            state: std::sync::OnceLock::new(),
             feed: FeedLog::default(),
             ship: ShipBuffer::default(),
             replica: AtomicBool::new(false),
@@ -293,11 +297,25 @@ impl Core {
 
     /// Replay the log into the engines and publish the last sequence number.
     /// For a new database, define `defaults` in its first record.
+    #[cfg(test)]
     pub(crate) fn recover(
         &self,
         engines: &dyn Registry,
         new_database: bool,
         defaults: &[Collection],
+    ) -> Result<()> {
+        self.recover_cut(engines, new_database, defaults, true)
+    }
+
+    /// [`recover`](Self::recover), leaving the log whole when `cut` is
+    /// false: at the first open after a restore, whose checks read the log
+    /// the restore wrote until the state record is written.
+    pub(crate) fn recover_cut(
+        &self,
+        engines: &dyn Registry,
+        new_database: bool,
+        defaults: &[Collection],
+        cut: bool,
     ) -> Result<()> {
         let (last, last_ms) = self.replay(engines)?;
         // The engines hold everything replay read: drop what the last
@@ -305,7 +323,9 @@ impl Core {
         let mut floor = Seq::MAX;
         engines.each(&mut |engine| floor = floor.min(engine.durable_through()));
         crash_point!();
-        self.truncate_held(floor)?;
+        if cut {
+            self.truncate_held(floor)?;
+        }
         {
             let mut state = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
             state.last = last;
@@ -323,6 +343,18 @@ impl Core {
     /// The database directory.
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// From now on keep `record` current: the catalog's checkpoints and
+    /// each checkpoint's floors.
+    pub(crate) fn set_state(&self, record: Arc<super::state::StateRecord>) {
+        self.catalog.set_record(Arc::clone(&record));
+        let _ = self.state.set(record);
+    }
+
+    /// The state record, once set.
+    pub(crate) fn state_record(&self) -> Option<&Arc<super::state::StateRecord>> {
+        self.state.get()
     }
 
     /// The catalog.
@@ -369,6 +401,13 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner)
             .last;
         self.order.wait_visible(last);
+    }
+
+    /// Tests only: stop every later commit and checkpoint, as a crash
+    /// would.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn halt_for_test(&self) {
+        self.order.halt();
     }
 
     /// True after a failed write: every later commit is refused.
@@ -567,6 +606,7 @@ impl Core {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
+        let waiting = Instant::now();
         let commit = {
             span!("freeze.commit");
             self.commit.lock().unwrap_or_else(PoisonError::into_inner)
@@ -577,12 +617,14 @@ impl Core {
             span!("freeze.visible");
             self.order.wait_visible(last);
         }
+        let in_flight = waiting.elapsed();
         if self.halted() {
             return Err(halted_error());
         }
         Ok(Frozen {
             core: self,
             last,
+            in_flight,
             _checkpointing: checkpointing,
             _commit: commit,
         })
@@ -698,6 +740,22 @@ impl Core {
             self.mark_if_disk(&err);
             return Err(err);
         }
+        // Every store is flushed: their marks become the record's floors,
+        // before the log below them is cut.
+        if let Some(record) = self.state.get() {
+            let mut facts = Vec::new();
+            engines.each(&mut |engine| {
+                if let Some((collection, fact)) = engine.state_fact() {
+                    facts.push((engine.id(), collection, fact));
+                }
+            });
+            crash_point!();
+            if let Err(err) = record.checkpointed(&facts) {
+                self.order.halt();
+                self.mark_if_disk(&err);
+                return Err(err);
+            }
+        }
         self.since_checkpoint.store(0, Ordering::Release);
         // A first backup copying the log keeps it from its pin on; the
         // engines are told the floor the log is cut at, so none retires
@@ -731,6 +789,19 @@ impl Core {
             }
             if floor != Seq::MAX {
                 engines.checkpointed(floor, self.is_replica())?;
+            }
+        }
+        // The last re-key finished: the record says so, after the key ring
+        // went without the previous keys. A stop between leaves it to the
+        // next open's checkpoint.
+        if let Some(record) = self.state.get() {
+            if !record.finished() && engines.rekey_finished() {
+                stop_point!("retire.record");
+                if let Err(err) = record.finish() {
+                    self.order.halt();
+                    self.mark_if_disk(&err);
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -1097,7 +1168,61 @@ impl Core {
     /// - [`Error::KeyUnavailable`] when an engine does not hold the keys of
     ///   a record, after the records before it committed.
     /// - As a commit, after a failed write.
-    pub(crate) fn receive(&self, engines: &dyn Registry, records: Vec<Arc<[u8]>>) -> Result<Seq> {
+    pub(crate) fn receive(
+        &self,
+        engines: &dyn Registry,
+        mut records: Vec<Arc<[u8]>>,
+    ) -> Result<Seq> {
+        // The first record under a re-key's new keys says where the primary
+        // switched: the records through it commit, the switch is set in
+        // every collection and written to disk, and only then the rest.
+        if let Some((at, switched)) = self.switch_in(engines, &records)? {
+            let rest = records.split_off(at + 1);
+            let last = self.receive_batch(engines, records)?;
+            if last >= switched {
+                engines.each(&mut |engine| engine.learn_switch(switched));
+                self.checkpoint(engines, true)?;
+            }
+            if rest.is_empty() || last < switched {
+                return Ok(last);
+            }
+            return self.receive_batch(engines, rest);
+        }
+        self.receive_batch(engines, records)
+    }
+
+    /// Of `records`, shipped to a replica whose state record knows no
+    /// switch: the index and position of the first holding a section under
+    /// a re-key's new keys.
+    fn switch_in(
+        &self,
+        engines: &dyn Registry,
+        records: &[Arc<[u8]>],
+    ) -> Result<Option<(usize, Seq)>> {
+        if self
+            .state
+            .get()
+            .is_none_or(|record| record.switched() != super::state::NOT_SWITCHED)
+        {
+            return Ok(None);
+        }
+        for (at, bytes) in records.iter().enumerate() {
+            let view = record::decode(bytes, 0)?;
+            for section in &view.sections {
+                if engines
+                    .get(section.engine, section.collection)
+                    .is_some_and(|engine| engine.under_new_keys(view.seq, section))
+                {
+                    return Ok(Some((at, view.seq)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`receive`](Self::receive), for records with no switch to set
+    /// between them.
+    fn receive_batch(&self, engines: &dyn Registry, records: Vec<Arc<[u8]>>) -> Result<Seq> {
         let mut decoded = Vec::with_capacity(records.len());
         // A record an engine could not open (under keys of a re-key this
         // replica has not had) ends the shipment: the records before it
@@ -1174,9 +1299,35 @@ impl Core {
         result?;
         if count > 0 {
             self.reclaim(engines);
-            self.maybe_checkpoint(engines);
+            if self.switch_learned(engines) {
+                // The first section under a re-key's new keys arrived:
+                // where it did is on disk at once (one checkpoint per
+                // re-key), so after a restart a section under the
+                // previous keys past it is refused as well.
+                self.checkpoint(engines, true)?;
+            } else {
+                self.maybe_checkpoint(engines);
+            }
         }
         refused.map_or(Ok(last), Err)
+    }
+
+    /// A replica's engines learned the switch position of a re-key the
+    /// state record does not hold yet.
+    fn switch_learned(&self, engines: &dyn Registry) -> bool {
+        let Some(record) = self.state.get() else {
+            return false;
+        };
+        if record.switched() != super::state::NOT_SWITCHED {
+            return false;
+        }
+        let mut learned = false;
+        engines.each(&mut |engine| {
+            if let Some((_, fact)) = engine.state_fact() {
+                learned |= fact.switched != super::state::NOT_SWITCHED;
+            }
+        });
+        learned
     }
 
     /// The heap the ship buffer holds (0 until the first shipment).
@@ -1499,6 +1650,9 @@ impl Drop for LogPin<'_> {
 pub(crate) struct Frozen<'c> {
     core: &'c Core,
     last: Seq,
+    /// How long the freeze waited for the commits sequenced before it to
+    /// be synced and applied.
+    in_flight: Duration,
     _checkpointing: MutexGuard<'c, ()>,
     _commit: MutexGuard<'c, CommitState>,
 }
@@ -1508,6 +1662,38 @@ impl Frozen<'_> {
     /// The last commit: everything the database holds.
     pub(crate) fn last(&self) -> Seq {
         self.last
+    }
+
+    /// How long the freeze waited for the commits sequenced before it to
+    /// be synced and applied.
+    pub(crate) fn in_flight(&self) -> Duration {
+        self.in_flight
+    }
+
+    /// Make every engine's files hold everything through the last commit,
+    /// and return what each now says for the state record.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) fn checkpoint_facts(
+        &self,
+        engines: &dyn Registry,
+    ) -> Result<Vec<(crate::engine::EngineId, u32, super::state::Fact)>> {
+        self.checkpoint(engines)?;
+        let mut facts = Vec::new();
+        engines.each(&mut |engine| {
+            if let Some((collection, fact)) = engine.state_fact() {
+                facts.push((engine.id(), collection, fact));
+            }
+        });
+        Ok(facts)
+    }
+
+    /// Stop writes after `err` left the files in a state only an open can
+    /// sort out (a re-key that failed at or after its switch): every later
+    /// commit is refused, and a failure of the disk marks the database.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) fn halt(&self, err: &Error) {
+        self.core.order.halt();
+        self.core.mark_if_disk(err);
     }
 
     /// Make every engine's files hold everything through the last commit.

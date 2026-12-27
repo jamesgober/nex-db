@@ -45,7 +45,7 @@ use std::{
 use crypt_io::{Crypt, Zeroizing, kdf, mac};
 use lsm_db::Lsm;
 
-use crate::engine::NotedBatch as Batch;
+use crate::engine::NotedBatch;
 
 use self::{
     audit::{AuditChain, Tail},
@@ -63,7 +63,7 @@ use crate::{
         codec::{Reader, Writer},
         conflict::ConflictTable,
         fs,
-        keys::{LASTING, Lasting, RealmKeys, Retiring, generation_id, key_of},
+        keys::{DbId, LASTING, Lasting, RealmKeys, Retiring, bound_key, generation_id, key_of},
         now_ms,
         pipeline::SnapshotGuard,
         record::{SEALED, Section, Seq},
@@ -76,9 +76,14 @@ use crate::{
     observe::SecurityEvent,
 };
 
-/// Section format 1: the operations in plain form (0.1 and 0.2 logs). Read,
-/// never written.
+/// Section format 1: the operations in plain form, as 0.1 and 0.2 wrote
+/// them. Never read: anyone who can write a database's files can make one
+/// without its key, so such a section is refused as damage.
 const FORMAT_PLAIN: u16 = 1;
+
+/// Why a section in plain form, or a plain account record, is refused.
+const PLAIN_AUTH: &str = "an auth record in plain form, as only 0.2 and earlier wrote \
+                          it or as someone without the key could write it; it is never read";
 
 /// Section format 2, written from 0.3: the operations padded and encrypted
 /// (see [`seal`]).
@@ -246,9 +251,39 @@ fn table_full() -> Error {
 
 /// Key of the account store's applied-through mark.
 const META_APPLIED: &[u8] = b"\0meta/applied";
+/// The store's authenticated state, written in every batch beside the
+/// rows it changes (0.9.57): format, the mark, and a MAC over the realm,
+/// the mark, and the store's set hash (the XOR of a keyed digest of every
+/// row). A row written, removed or put back by someone without the key, or
+/// a mark moved, no longer matches it.
+///
+/// The set hash itself is never written, logged, returned or shown: with it
+/// and a MAC from the past, someone who learned an older key could tell
+/// which rows a store held; without it, only the MAC is on disk.
+const META_STATE: &[u8] = b"\0meta/state";
+/// The next generation's state row, written by a re-key before its switch
+/// and put in place of [`META_STATE`] after it (0.9.57).
+const META_STATE_REKEYED: &[u8] = b"\0meta/state-rekeyed";
+/// The store's own rows, left out of the set hash.
+const META_PREFIX: &[u8] = b"\0meta/";
+const STATE_FORMAT: u8 = 1;
+/// Format, mark, switch position, finished, MAC.
+const STATE_LEN: usize = 1 + 8 + 8 + 1 + 32;
+/// Purpose of the key of each row's digest: from the current generation's
+/// seal key, so a re-key counts the set hash again under the new one.
+const ROW_PURPOSE: &[u8] = b"account store rows";
+/// Purpose of the state row's MAC key: from the current generation's seal
+/// key, so after a re-key only the new root key writes it.
+const MAC_PURPOSE: &[u8] = b"account store state";
 
 /// The session checkpoint file, next to the account store.
 const SESSIONS_FILE: &str = "sessions.ckpt";
+/// What a store whose rows no longer give the running set hash answers.
+pub(crate) const STORE_CHANGED_RUNNING: &str =
+    "the account store (its rows do not match its running state)";
+/// The next generation's session checkpoint, written by a re-key before its
+/// switch and put in place of [`SESSIONS_FILE`] after it (0.9.57).
+const SESSIONS_REKEYED: &str = "sessions.ckpt.rekeyed";
 
 /// Format of the session checkpoint file.
 const SESSIONS_FORMAT: u16 = 2;
@@ -270,9 +305,6 @@ const SLOT_DECOY: u8 = 3;
 const REASON_SIGNED_OUT_EVERYWHERE: u8 = 3;
 /// An erased account's session, kept only in checkpoints.
 const REASON_ERASED: u8 = 4;
-
-/// Account record format.
-const ACCOUNT_FORMAT: u8 = 1;
 
 /// Standing codes in account records.
 const STANDING_ACTIVE: u8 = 1;
@@ -677,6 +709,15 @@ fn before_save() {
 /// and its audit chain. Dropped whole when the database is sealed, and every
 /// key is wiped when the last holder lets go.
 struct Unsealed {
+    /// Keys each row's digest in the account store's set hash: this
+    /// generation's. Not a lasting key: the set hash is an XOR, so whoever
+    /// knows the key that digests rows can choose rows that leave it as it
+    /// is, and must lose that power with a re-key.
+    row_key: Zeroizing<[u8; 32]>,
+    /// Keys the state row's MAC: this generation's only, ever.
+    mac_key: Zeroizing<[u8; 32]>,
+    /// The database id, which both keys bind.
+    id: DbId,
     token_key: Zeroizing<[u8; 32]>,
     /// Digests single-use tokens, apart from sessions: one is never the
     /// other.
@@ -751,7 +792,9 @@ impl GenKeys {
             SEAL_KEY_ID,
             self.generation,
             &self.seal_key,
-            self.retiring.as_ref().map(|r| (r.generation, &*r.seal)),
+            self.retiring
+                .as_ref()
+                .and_then(|r| r.seal_key().map(|key| (r.generation, key))),
         )
     }
 
@@ -770,6 +813,15 @@ impl GenKeys {
     fn open_file(&self, store_key: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let id = key_id(value)?;
         open_with(self.file_for(id)?, id, store_key, value)
+    }
+
+    /// The same keys without the previous generation's: for what a
+    /// previous key must never open (the session checkpoint).
+    fn current_only(&self) -> GenKeys {
+        GenKeys {
+            retiring: None,
+            ..self.clone()
+        }
     }
 
     /// The data key file's keys.
@@ -793,9 +845,20 @@ impl Unsealed {
         enc: GenKeys,
         keys: Arc<datakeys::DataKeys>,
         audit: Arc<AuditChain>,
+        (id, collection): (DbId, u32),
     ) -> Unsealed {
         let key = |i: usize| lasting.0[i].clone();
+        // Bound to the database, the realm, the store, and the key
+        // generation, each with its length in front (`bound_key`): after a
+        // re-key back to an earlier root key, the state rows of the
+        // generation that used it before do not count.
+        let mut scope = collection.to_be_bytes().to_vec();
+        scope.extend_from_slice(b"accounts");
+        scope.extend_from_slice(&enc.generation.to_le_bytes());
         Unsealed {
+            row_key: bound_key(&enc.seal_key, ROW_PURPOSE, &id, &scope),
+            mac_key: bound_key(&enc.seal_key, MAC_PURPOSE, &id, &scope),
+            id,
             token_key: key(0),
             single_use_key: key(1),
             session_id_key: key(2),
@@ -823,6 +886,31 @@ impl Unsealed {
     fn open_file(&self, store_key: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         self.enc.open_file(store_key, value)
     }
+}
+
+/// A re-key prepared and not switched yet
+/// ([`AuthEngine::rekey_prepare`]).
+struct Prepared {
+    /// The next generation's keys.
+    next: Arc<Unsealed>,
+    /// The set hash counted under its row key.
+    counted: Zeroizing<[u8; 32]>,
+    /// The switch position.
+    switched: Seq,
+}
+
+/// A re-key's count of the account store under the next row key, taken
+/// from a snapshot before writes are held ([`AuthEngine::rekey_ready`]).
+struct Ready {
+    row_key: Zeroizing<[u8; 32]>,
+    counted: Zeroizing<[u8; 32]>,
+}
+
+/// What every store write since a re-key's snapshot changed in the set hash
+/// under the next row key.
+struct Shadow {
+    row_key: Zeroizing<[u8; 32]>,
+    delta: Zeroizing<[u8; 32]>,
 }
 
 /// Store tags whose values may be sealed under the file key.
@@ -1054,6 +1142,9 @@ pub(crate) struct AuthEngine {
     /// Whether the session checkpoint was read into the tables: not yet,
     /// when the database opened sealed.
     loaded: AtomicBool,
+    /// Take the store's rows as they are, once, at the first load: see
+    /// [`open_accepting`](Self::open_accepting).
+    accept_state: bool,
     accounts: Lsm,
     /// What the account store's keys held when a backup's dump began,
     /// while one runs: every write to the store goes through it.
@@ -1088,6 +1179,37 @@ pub(crate) struct AuthEngine {
     resealed_values: AtomicU64,
     /// Keeps a checkpoint's mark from interleaving with an apply's batch.
     writing: Mutex<()>,
+    /// The set hash of the account store as written so far, whose MAC is
+    /// kept beside each batch in [`META_STATE`]. A secret: wiped when
+    /// replaced or dropped, and never written, logged, returned or shown.
+    set_hash: Mutex<Zeroizing<[u8; 32]>>,
+    /// The state row on disk lacks what the engine holds (accepting: not
+    /// written yet; or the re-key's finished mark): the next write
+    /// replaces it, and a re-key cannot finish until then.
+    state_due: AtomicBool,
+    /// The log position of the last re-key's switch: no section under the
+    /// previous keys is accepted above it. Kept in the state row. A replica
+    /// learns it from the first section under the new keys it applies.
+    /// [`NOT_SWITCHED`](crate::core::state::NOT_SWITCHED) when there was
+    /// none, or it is not known yet.
+    switched_at: AtomicU64,
+    /// The last re-key has finished: its previous keys left the key ring.
+    /// Kept in the state row; a ring that still holds them keeps the
+    /// database closed.
+    finished: AtomicBool,
+    /// A re-key prepared and not switched yet: the next generation's keys
+    /// and the set hash counted under its row key.
+    rekeying: Mutex<Option<Prepared>>,
+    /// A re-key's work done before writes are held
+    /// ([`rekey_ready`](Self::rekey_ready)).
+    ready: Mutex<Option<Ready>>,
+    /// While a re-key is ready and not prepared: the next row key, and what
+    /// every store write since the snapshot changed in the set hash under
+    /// it. Locked under `set_hash`.
+    shadow: Mutex<Option<Shadow>>,
+    /// Accepting the store as it is: its state row is held back until the
+    /// whole open has passed ([`release_state`](Self::release_state)).
+    state_held: AtomicBool,
     sessions: SessionTable,
     epochs: EpochTable,
     /// Account record versions kept for running snapshots.
@@ -1144,12 +1266,28 @@ impl AuthEngine {
     /// `root` the database is sealed: the engine opens without a key, its
     /// session checkpoint unread, and refuses every call until
     /// [`unseal`](Self::unseal).
+    #[cfg_attr(not(any(test, feature = "split-auth")), allow(dead_code))]
     pub(crate) fn open(
         dir: &Path,
         root: Option<&RealmKeys>,
         collection: u32,
         max_sessions: usize,
         store: lsm_db::LsmConfig,
+    ) -> Result<Self> {
+        Self::open_accepting(dir, root, collection, max_sessions, store, false)
+    }
+
+    /// As [`open`](Self::open). With `accept`, a store whose state row is
+    /// missing or does not match takes a new one, from the rows as they
+    /// are; a plain account row is still refused. Only
+    /// [`reauthenticate`](crate::reauthenticate) passes it.
+    pub(crate) fn open_accepting(
+        dir: &Path,
+        root: Option<&RealmKeys>,
+        collection: u32,
+        max_sessions: usize,
+        store: lsm_db::LsmConfig,
+        accept: bool,
     ) -> Result<Self> {
         let accounts = fs::open_store(dir, store)?;
         let auth_dir = dir.parent().unwrap_or(dir).to_path_buf();
@@ -1178,6 +1316,7 @@ impl AuthEngine {
             sealing: AtomicBool::new(root.is_none()),
             in_flight: InFlight::default(),
             loaded: AtomicBool::new(false),
+            accept_state: accept,
             accounts,
             accounts_priors: crate::engine::Priors::default(),
             applied: AtomicU64::new(applied),
@@ -1195,6 +1334,14 @@ impl AuthEngine {
             last_new: AtomicU64::new(0),
             resealed_values: AtomicU64::new(0),
             writing: Mutex::new(()),
+            set_hash: Mutex::new(Zeroizing::new([0; 32])),
+            state_due: AtomicBool::new(false),
+            switched_at: AtomicU64::new(crate::core::state::NOT_SWITCHED),
+            finished: AtomicBool::new(false),
+            rekeying: Mutex::new(None),
+            ready: Mutex::new(None),
+            shadow: Mutex::new(None),
+            state_held: AtomicBool::new(false),
             sessions: SessionTable::new(max_sessions, now_ms()),
             epochs: EpochTable::new(),
             versions: Versions::new(),
@@ -1225,7 +1372,7 @@ impl AuthEngine {
         let auth_dir = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let lasting = lasting_keys(realm);
         let enc = GenKeys::of(realm);
-        let checkpoint = read_checkpoint(&self.sessions_file, &enc)?;
+        let checkpoint = self.read_sessions(&enc)?;
         let keys = Arc::new(datakeys::DataKeys::open(
             &auth_dir.join(KEYS_FILE),
             enc.slot_keys(),
@@ -1243,10 +1390,22 @@ impl AuthEngine {
                 Ordering::AcqRel,
             );
         }
-        let unsealed = Arc::new(Unsealed::of(&lasting, enc, keys, audit));
-        if self.loaded.swap(true, Ordering::AcqRel) {
+        let unsealed = Arc::new(Unsealed::of(
+            &lasting,
+            enc,
+            keys,
+            audit,
+            (realm.id, self.collection),
+        ));
+        if self.loaded.load(Ordering::Acquire) {
             return Ok(unsealed);
         }
+        if self.accept_state {
+            self.accept_rows(&unsealed)?;
+        } else {
+            self.check_state(&unsealed)?;
+        }
+        self.loaded.store(true, Ordering::Release);
         if let Some(checkpoint) = checkpoint {
             for (account, epoch) in checkpoint.epochs {
                 self.epochs.raise(account, epoch);
@@ -1357,32 +1516,241 @@ impl AuthEngine {
         Ok(())
     }
 
-    /// Take the keys of a new generation, `realm`, keeping the current
-    /// encryption keys as the retiring ones: values are sealed under the new
-    /// keys from now on, and both open.
-    pub(crate) fn rekey_switch(&self, realm: &RealmKeys) -> Result<()> {
+    /// Prepare a re-key to the keys of a new generation, `realm`, with
+    /// writes held and the store and the session checkpoint flushed: the
+    /// next generation's state row (the set hash counted under its row key,
+    /// the store's mark, `switched` as the switch position) and session
+    /// checkpoint, written beside the current ones under its keys. Nothing
+    /// counts until [`rekey_switch`](Self::rekey_switch); a stop before the
+    /// switch leaves them under keys no ring holds, and the next open
+    /// removes them. Cost: one scan of the account store, one store flush
+    /// and one session checkpoint written, per re-key.
+    pub(crate) fn rekey_ready(&self, realm: &RealmKeys) -> Result<()> {
         let old = self.unsealed()?;
         if old.enc.retiring.is_some() {
             return Err(Error::invalid("keys", RETIRING));
         }
+        let enc = GenKeys::of(realm);
+        let next = Unsealed::of(
+            &old.lasting,
+            enc.clone(),
+            Arc::clone(&old.keys),
+            Arc::clone(&old.audit),
+            (old.id, self.collection),
+        );
+        let counted = old
+            .keys
+            .write_rekeyed(enc.generation, &enc.file_key)
+            .and_then(|()| self.count_for_rekey(&old.row_key, &next.row_key));
+        match counted {
+            Ok(counted) => {
+                *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ready {
+                    row_key: next.row_key.clone(),
+                    counted,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.rekey_drop();
+                Err(err)
+            }
+        }
+    }
+
+    /// The store's rows from a snapshot, counted under the current row key
+    /// `now` and the next one `next`: under `now` they must give the set
+    /// hash the engine held at the snapshot, or the store changed without
+    /// the key while the database ran, and the re-key would make that
+    /// change genuine (it is refused, before anything is written). Every
+    /// write from the snapshot on adds its change under `next` to the
+    /// shadow, which [`rekey_prepare`](Self::rekey_prepare) takes.
+    fn count_for_rekey(&self, now: &[u8; 32], next: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+        let (rows, held) = {
+            let set_hash = self.set_hash.lock().unwrap_or_else(PoisonError::into_inner);
+            *self.shadow.lock().unwrap_or_else(PoisonError::into_inner) = Some(Shadow {
+                row_key: Zeroizing::new(*next),
+                delta: Zeroizing::new([0u8; 32]),
+            });
+            (self.accounts.scan(..)?, set_hash.clone())
+        };
+        let mut counted = Zeroizing::new([0u8; 32]);
+        let mut found = Zeroizing::new([0u8; 32]);
+        for (row, value) in rows {
+            if !row.starts_with(META_PREFIX) {
+                xor_into(&mut counted, &row_digest(next, &row, &value));
+                xor_into(&mut found, &row_digest(now, &row, &value));
+            }
+        }
+        if !same_bytes(&found, &held) {
+            return Err(Error::corrupt(STORE_CHANGED_RUNNING, 0));
+        }
+        Ok(counted)
+    }
+
+    /// With writes held, every store flushed to `switched`: the next
+    /// generation's state row and session checkpoint, and the data key
+    /// file's copy brought up to date (see [`rekey_ready`](Self::rekey_ready)).
+    pub(crate) fn rekey_prepare(&self, realm: &RealmKeys, switched: Seq) -> Result<()> {
+        let old = self.unsealed()?;
+        if old.enc.retiring.is_some() {
+            return Err(Error::invalid("keys", RETIRING));
+        }
+        let ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Error::invalid("keys", "no re-key ready"))?;
+        // Off a replica the previous seal key goes at the switch: every
+        // section under it is at or below the switch, which the flush
+        // put in the stores.
+        let previous = retiring_of(&old.enc);
         let enc = GenKeys {
-            retiring: Some(retiring_of(&old.enc)),
+            retiring: Some(if switched == crate::core::state::NOT_SWITCHED {
+                previous
+            } else {
+                previous.without_seal()
+            }),
             ..GenKeys::of(realm)
         };
-        old.keys.set_keys(enc.slot_keys());
         let next = Unsealed::of(
             &old.lasting,
             enc,
             Arc::clone(&old.keys),
             Arc::clone(&old.audit),
+            (old.id, self.collection),
         );
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        // The snapshot's count and every change since: the set hash under
+        // the next row key, without a scan while writes are held.
+        let counted = {
+            let _set_hash = self.set_hash.lock().unwrap_or_else(PoisonError::into_inner);
+            let shadow = self
+                .shadow
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .filter(|s| {
+                    same_bytes(&s.row_key, &next.row_key)
+                        && same_bytes(&ready.row_key, &next.row_key)
+                })
+                .ok_or_else(|| Error::invalid("keys", "no re-key ready"))?;
+            let mut counted = ready.counted.clone();
+            xor_into(&mut counted, &shadow.delta);
+            counted
+        };
+        let applied = self.applied.load(Ordering::Acquire);
+        let mut batch = Batch::new();
+        batch.put(
+            META_STATE_REKEYED,
+            state_row(
+                &next.mac_key,
+                self.collection,
+                applied,
+                &counted,
+                switched,
+                false,
+            ),
+        );
+        self.write_store(batch)?;
+        self.accounts.flush()?;
+        stop_point!("rekey.rows");
+        let through = self.sessions_through.load(Ordering::Acquire);
+        let bytes = self.checkpoint_bytes(through, &old, &next.enc)?;
+        fs::write_atomic(&self.sessions_file.with_file_name(SESSIONS_REKEYED), &bytes)?;
+        stop_point!("rekey.sessions");
+        old.keys.finish_rekeyed()?;
+        *self.rekeying.lock().unwrap_or_else(PoisonError::into_inner) = Some(Prepared {
+            next: Arc::new(next),
+            counted,
+            switched,
+        });
+        Ok(())
+    }
+
+    /// After the key ring was written under the new root key: take the
+    /// prepared keys, keeping the current encryption keys as the retiring
+    /// ones (values are sealed under the new keys from now on, and both
+    /// open), and put the next generation's state row and session
+    /// checkpoint in place. A stop before leaves them to the next open,
+    /// which puts them in place.
+    pub(crate) fn rekey_switch(&self) -> Result<()> {
+        let Some(Prepared {
+            next,
+            counted,
+            switched,
+        }) = self
+            .rekeying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Err(Error::invalid("keys", "no re-key prepared"));
+        };
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = next.enc.generation;
+        let keys = Arc::clone(&next.keys);
+        let slot_keys = next.enc.current_only().slot_keys();
+        self.unsealed.switch(next);
+        *self.set_hash.lock().unwrap_or_else(PoisonError::into_inner) = counted;
+        self.switched_at.store(switched, Ordering::Release);
+        self.finished.store(false, Ordering::Release);
         // Every value the store holds now may be under the old keys.
         let _ = self.last_old.fetch_max(
             self.applied.load(Ordering::Acquire).max(1),
             Ordering::AcqRel,
         );
-        self.unsealed.switch(Arc::new(next));
-        Ok(())
+        // The state row the write below makes is the prepared one: same
+        // keys, mark, set hash and switch position.
+        let mut batch = Batch::new();
+        batch.delete(META_STATE_REKEYED);
+        self.write_store(batch)?;
+        self.accounts.flush()?;
+        stop_point!("rekey.row-in-place");
+        fail_point!("rekey.sessions-in-place");
+        fs::rename_over(
+            &self.sessions_file.with_file_name(SESSIONS_REKEYED),
+            &self.sessions_file,
+        )?;
+        self.saved_generation.store(generation, Ordering::Release);
+        // The data key file's copy under the new file key in its place:
+        // no slot is under the previous file key from here on.
+        keys.switch_rekeyed(slot_keys)
+    }
+
+    /// A re-key that stopped before its switch: what it prepared goes.
+    pub(crate) fn rekey_drop(&self) -> Result<()> {
+        drop(
+            self.ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        {
+            let _set_hash = self.set_hash.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(
+                self.shadow
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
+        }
+        let copy = self.unsealed().map(|u| u.keys.drop_rekeyed());
+        if self
+            .rekeying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some()
+        {
+            let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut batch = Batch::new();
+            batch.delete(META_STATE_REKEYED);
+            self.write_store(batch)?;
+            self.accounts.flush()?;
+            fs::remove_durably(&self.sessions_file.with_file_name(SESSIONS_REKEYED))?;
+        }
+        copy.unwrap_or(Ok(()))
     }
 
     /// Seal every account-store value and data key under the retiring file
@@ -1393,6 +1761,11 @@ impl AuthEngine {
         let unsealed = self.unsealed()?;
         if unsealed.enc.retiring.is_none() {
             return Ok(());
+        }
+        // A state row that lacks what the engine holds: written first.
+        if self.state_due.load(Ordering::Acquire) && !self.state_held.load(Ordering::Acquire) {
+            let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            self.write_store(Batch::new())?;
         }
         let generation = unsealed.enc.generation;
         // Sections past this one may still be writing: one under the old
@@ -1437,7 +1810,7 @@ impl AuthEngine {
                         }
                     }
                     if !batch.is_empty() {
-                        batch.write(&self.accounts, &self.accounts_priors)?;
+                        self.write_store(batch)?;
                         let _ = self.resealed_values.fetch_add(sealed, Ordering::AcqRel);
                     }
                     crash_point!();
@@ -1503,7 +1876,8 @@ impl AuthEngine {
         }
         let generation = unsealed.enc.generation;
         let last = self.last_old.load(Ordering::Acquire);
-        self.resealed.load(Ordering::Acquire) >= last
+        !self.state_due.load(Ordering::Acquire)
+            && self.resealed.load(Ordering::Acquire) >= last
             && self.accounts_durable.load(Ordering::Acquire) >= last
             && floor >= last
             && (!replica || self.last_new.load(Ordering::Acquire) > last)
@@ -1512,6 +1886,45 @@ impl AuthEngine {
             && !self
                 .versions
                 .any(|value| under_old_file_key(value, generation))
+    }
+
+    /// Before the retiring keys go, after
+    /// [`ready_to_retire`](Self::ready_to_retire): true when a value of the
+    /// account store is still under the previous file key, counted from the
+    /// store itself, every row, rather than from the pass's marks. The pass
+    /// then runs again at the next checkpoint.
+    pub(crate) fn holds_under_previous(&self) -> Result<bool> {
+        let unsealed = self.unsealed()?;
+        if unsealed.enc.retiring.is_none() {
+            return Ok(false);
+        }
+        let generation = unsealed.enc.generation;
+        for (row, value) in self.accounts.scan(..)? {
+            if !row.starts_with(META_PREFIX) && under_old_file_key(&value, generation) {
+                self.resealed.store(0, Ordering::Release);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Tests only: the engine holds a previous log seal key.
+    #[cfg(all(test, feature = "content"))]
+    pub(crate) fn holds_previous_seal_key(&self) -> bool {
+        self.unsealed().is_ok_and(|unsealed| {
+            unsealed
+                .enc
+                .retiring
+                .as_ref()
+                .is_some_and(|retiring| retiring.seal_key().is_some())
+        })
+    }
+
+    /// True unless a re-key's previous keys are held and no section under
+    /// the current keys was applied since the open.
+    pub(crate) fn marked_since_open(&self) -> Result<bool> {
+        let unsealed = self.unsealed()?;
+        Ok(unsealed.enc.retiring.is_none() || self.last_new.load(Ordering::Acquire) > 0)
     }
 
     /// Drop the retiring keys, after [`ready_to_retire`](Self::ready_to_retire)
@@ -1528,12 +1941,25 @@ impl AuthEngine {
             enc,
             Arc::clone(&current.keys),
             Arc::clone(&current.audit),
+            (current.id, self.collection),
         );
         self.unsealed.set(Some(Arc::new(next)));
         self.last_old.store(0, Ordering::Release);
         self.resealed.store(0, Ordering::Release);
         self.last_new.store(0, Ordering::Release);
         self.resealed_values.store(0, Ordering::Release);
+        // The finished mark, after the ring: from now on a ring that still
+        // holds the previous keys keeps the database closed. A stop before
+        // it is written leaves it to the next open.
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.finished.store(true, Ordering::Release);
+        if self.sealed() || self.state_held.load(Ordering::Acquire) {
+            self.state_due.store(true, Ordering::Release);
+            return Ok(());
+        }
+        stop_point!("retire.row");
+        self.write_store(Batch::new())?;
+        self.accounts.flush()?;
         Ok(())
     }
 
@@ -1561,6 +1987,24 @@ impl AuthEngine {
         // waited. The snapshot below, taken after that save, holds every
         // session change through it.
         let through = through.max(self.sessions_through.load(Ordering::Acquire));
+        let unsealed = self.unsealed()?;
+        let file = self.checkpoint_bytes(through, &unsealed, &unsealed.enc)?;
+        fs::write_atomic(&self.sessions_file, &file)?;
+        let _ = self.sessions_through.fetch_max(through, Ordering::AcqRel);
+        self.saved_generation
+            .store(unsealed.enc.generation, Ordering::Release);
+        Ok(())
+    }
+
+    /// The session checkpoint through `through`, as its file holds it,
+    /// sealed under the file key of `enc`; the audit chain's tail from
+    /// `unsealed`, after syncing the chain.
+    fn checkpoint_bytes(
+        &self,
+        through: Seq,
+        unsealed: &Unsealed,
+        enc: &GenKeys,
+    ) -> Result<Vec<u8>> {
         let epochs = self.epochs.snapshot();
         // Slots whose time has passed go first: they are invalid either way.
         let _ = self.sessions.reclaim(now_ms());
@@ -1572,7 +2016,6 @@ impl AuthEngine {
             .any(|(_, slot, _)| matches!(slot, Slot::Live(s) if s.bound.is_some()));
         let mut plain =
             Zeroizing::new(Vec::with_capacity(8 + epochs.len() * 20 + slots.len() * 70));
-        let unsealed = self.unsealed()?;
         let tail = unsealed.audit.sync()?;
         let mut w = Writer::new(&mut plain);
         tail.encode(&mut w);
@@ -1627,7 +2070,7 @@ impl AuthEngine {
             w.bytes(key);
             w.u64(*until);
         }
-        let sealed = unsealed.seal_file(&sessions_aad(through), &plain)?;
+        let sealed = enc.seal_file(&sessions_aad(through), &plain)?;
         let mut file = Vec::with_capacity(14 + sealed.len());
         let mut w = Writer::new(&mut file);
         w.u16(if bound {
@@ -1637,11 +2080,30 @@ impl AuthEngine {
         });
         w.u64(through);
         w.bytes32(&sealed)?;
-        fs::write_atomic(&self.sessions_file, &file)?;
-        let _ = self.sessions_through.fetch_max(through, Ordering::AcqRel);
-        self.saved_generation
-            .store(unsealed.enc.generation, Ordering::Release);
-        Ok(())
+        Ok(file)
+    }
+
+    /// Read the session checkpoint under the current generation's file key
+    /// of `enc` only: a previous key never opens it, as it holds what
+    /// changes state (epochs, lock-outs, revoked sessions). The next
+    /// generation's checkpoint a re-key left takes its place when it opens
+    /// under the key (a stop after the switch, before it was put in place);
+    /// otherwise (a stop before the switch) it is removed.
+    fn read_sessions(&self, enc: &GenKeys) -> Result<Option<Checkpoint>> {
+        let current = enc.current_only();
+        let rekeyed = self.sessions_file.with_file_name(SESSIONS_REKEYED);
+        let found = read_checkpoint(&self.sessions_file, &current);
+        if fs::read_optional(&rekeyed)?.is_none() {
+            return found;
+        }
+        if found.is_err() {
+            if let Ok(Some(next)) = read_checkpoint(&rekeyed, &current) {
+                fs::rename_over(&rekeyed, &self.sessions_file)?;
+                return Ok(Some(next));
+            }
+        }
+        fs::remove_durably(&rekeyed)?;
+        found
     }
 
     /// The realm's roles as last applied.
@@ -2190,37 +2652,9 @@ impl AuthEngine {
                 None => Ok(None),
             };
         }
-        // A plain account keeps its credential apart.
-        let mut r = Reader::new(value, "an account record", 0);
-        if r.u8()? != ACCOUNT_FORMAT {
-            return Err(Error::corrupt("an account record", 0));
-        }
-        let created_ms = r.u64()?;
-        let digest = r.fixed::<32>()?;
-        let standing = decode_standing(r.u8()?, 0, 0)?;
-        let _epoch = r.u32()?;
-        r.finish()?;
-        let Some(bytes) = self
-            .accounts
-            .get(credential_key(self.collection, account))?
-        else {
-            return Err(Error::corrupt("an account without a credential", 0));
-        };
-        let bytes = Zeroizing::new(bytes);
-        let mut r = Reader::new(&bytes, "a credential record", 0);
-        if r.u8()? != CREDENTIAL_PASSWORD {
-            return Err(Error::corrupt("a credential record", 0));
-        }
-        let phc = Zeroizing::new(r.str16()?.to_owned());
-        r.finish()?;
-        Ok(Some(AccountRecord {
-            created_ms,
-            digest,
-            standing,
-            phc,
-            identifiers: Vec::new(),
-            roles: Vec::new(),
-        }))
+        // A plain record (0.2 and earlier) is never read: anyone who can
+        // write the store's files could make one.
+        Err(Error::corrupt(PLAIN_AUTH, 0))
     }
 
     /// Add the audit record of the `n`-th operation of commit `seq`. Called
@@ -2229,11 +2663,6 @@ impl AuthEngine {
     fn audit_op(&self, seq: Seq, n: u32, op: &Op<'_>) -> Result<()> {
         let account = |a: AccountId| format!("account {a}");
         let (at_ms, action, target) = match op {
-            Op::CreateAccount {
-                account: a,
-                created_ms,
-                ..
-            } => (*created_ms, "account.created", account(*a)),
             Op::CreateSealedAccount {
                 account: a,
                 value,
@@ -2393,9 +2822,7 @@ impl AuthEngine {
     /// still name the session's account.
     fn change_of(&self, op: &Op<'_>) -> Option<Change> {
         Some(match op {
-            Op::CreateAccount { account, .. } | Op::CreateSealedAccount { account, .. } => {
-                Change::AccountCreated { account: *account }
-            }
+            Op::CreateSealedAccount { account, .. } => Change::AccountCreated { account: *account },
             Op::RevokeSession { digest, .. } => Change::SessionRevoked {
                 account: match self.sessions.get(digest) {
                     Some(Slot::Live(session)) => Some(session.account),
@@ -3494,12 +3921,6 @@ impl Drop for HashingSlot<'_> {
 // value rather than boxed.
 #[allow(clippy::large_enum_variant)]
 enum Op<'a> {
-    CreateAccount {
-        account: AccountId,
-        digest: [u8; 32],
-        created_ms: u64,
-        phc: &'a str,
-    },
     CreateSealedAccount {
         account: AccountId,
         digest: [u8; 32],
@@ -3628,12 +4049,8 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
     let mut ops = Vec::new();
     while !r.is_empty() {
         let op = match r.u8()? {
-            OP_CREATE_ACCOUNT => Op::CreateAccount {
-                account: AccountId::from_bytes(r.fixed()?),
-                digest: r.fixed()?,
-                created_ms: r.u64()?,
-                phc: r.str16()?,
-            },
+            // Only ever written in plain form (format 1), never sealed.
+            OP_CREATE_ACCOUNT => return Err(Error::corrupt(PLAIN_AUTH, seq)),
             OP_CREATE_SEALED_ACCOUNT => Op::CreateSealedAccount {
                 account: AccountId::from_bytes(r.fixed()?),
                 digest: r.fixed()?,
@@ -3872,6 +4289,15 @@ impl AuthEngine {
         if section.collection != self.collection {
             return Err(Error::corrupt("an auth section header", seq));
         }
+        // The store and the session checkpoint already hold this commit:
+        // skipped unread, as the log keeps its last record below the marks.
+        // Opening it would need the keys it was sealed under, which a
+        // finished re-key has retired. A replica noting the accounts of a
+        // shipped commit still reads it.
+        if accounts.is_none() && seq <= self.durable_through() {
+            let _ = self.stored_through.fetch_max(seq, Ordering::AcqRel);
+            return Ok(());
+        }
         let unsealed = match self.unsealed() {
             Ok(unsealed) => unsealed,
             // Sealed: the engine's files hold every commit at or below its
@@ -3882,14 +4308,32 @@ impl AuthEngine {
         };
         let plain;
         let body = match (section.format, section.flags) {
-            (FORMAT_PLAIN, 0) => section.body,
+            (FORMAT_PLAIN, 0) => return Err(Error::corrupt(PLAIN_AUTH, seq)),
             (FORMAT, SEALED) => {
+                // Above the switch, a section under the previous keys is
+                // refused before anything is opened.
+                if unsealed.enc.retiring.is_some()
+                    && section_key_id(seq, section.body)? >> 8 != unsealed.enc.generation
+                    && seq > self.switched_at.load(Ordering::Acquire)
+                {
+                    return Err(Error::corrupt(crate::core::state::OLD_KEY_SECTION, seq));
+                }
                 let generation;
                 (plain, generation) = open(&unsealed.enc, seq, section)?;
                 if unsealed.enc.retiring.is_some() {
                     if generation == unsealed.enc.generation {
                         let _ = self.last_new.fetch_max(seq, Ordering::AcqRel);
+                        // A replica learns where its primary switched: no
+                        // section under the previous keys follows this one.
+                        let _ = self.switched_at.fetch_min(seq, Ordering::AcqRel);
                     } else {
+                        // Above the switch, every section is under the new
+                        // keys (the stores were flushed to it with writes
+                        // held): one under the previous keys was not
+                        // written by this database.
+                        if seq > self.switched_at.load(Ordering::Acquire) {
+                            return Err(Error::corrupt(crate::core::state::OLD_KEY_SECTION, seq));
+                        }
                         let _ = self.last_old.fetch_max(seq, Ordering::AcqRel);
                     }
                 }
@@ -4044,33 +4488,11 @@ impl AuthEngine {
                     batch.put(key, *value);
                     batch.put(identifier_key(self.collection, digest), account.as_bytes());
                 }
-                if let Op::CreateAccount {
-                    account,
-                    digest,
-                    created_ms,
-                    phc,
-                } = op
-                {
-                    let mut record = Vec::with_capacity(46);
-                    let mut w = Writer::new(&mut record);
-                    w.u8(ACCOUNT_FORMAT);
-                    w.u64(*created_ms);
-                    w.bytes(digest);
-                    w.u8(STANDING_ACTIVE);
-                    w.u32(0);
-                    batch.put(account_key(self.collection, *account), record);
-                    batch.put(identifier_key(self.collection, digest), account.as_bytes());
-                    let mut credential = Zeroizing::new(Vec::with_capacity(3 + phc.len()));
-                    let mut w = Writer::new(&mut credential);
-                    w.u8(CREDENTIAL_PASSWORD);
-                    w.str16(phc)?;
-                    batch.put(credential_key(self.collection, *account), &credential[..]);
-                }
             }
             if !batch.is_empty() {
                 batch.put(META_APPLIED, seq.to_le_bytes());
                 let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-                batch.write(&self.accounts, &self.accounts_priors)?;
+                self.write_store(batch)?;
                 self.applied.store(seq, Ordering::Release);
             }
             // The records are gone from the store; now the key every other
@@ -4197,8 +4619,7 @@ impl AuthEngine {
                 } if what == UPDATE_PASSWORD || what == UPDATE_SEVERAL => {
                     self.password_set(account, &account_key(self.collection, account), value);
                 }
-                Op::CreateAccount { .. }
-                | Op::CreateSealedAccount { .. }
+                Op::CreateSealedAccount { .. }
                 | Op::EraseAccount { .. }
                 | Op::UpdateAccount { .. }
                 | Op::SetIdentifier { .. }
@@ -4216,6 +4637,25 @@ impl AuthEngine {
 }
 
 impl Engine for AuthEngine {
+    fn release_state(&self) -> Result<()> {
+        AuthEngine::release_state(self)
+    }
+
+    fn holds_state(&self) -> bool {
+        matches!(self.accounts.get(META_STATE), Ok(Some(_)))
+    }
+
+    fn state_fact(&self) -> Option<(u32, crate::core::state::Fact)> {
+        Some((
+            self.collection,
+            crate::core::state::Fact {
+                floor: self.accounts_durable.load(Ordering::Acquire),
+                sealed: false,
+                switched: self.switched_at.load(Ordering::Acquire),
+            },
+        ))
+    }
+
     fn id(&self) -> EngineId {
         EngineId::AUTH
     }
@@ -4259,7 +4699,7 @@ impl Engine for AuthEngine {
         let unsealed = self.unsealed()?;
         let plain;
         let body = match (section.format, section.flags) {
-            (FORMAT_PLAIN, 0) => section.body,
+            (FORMAT_PLAIN, 0) => return Err(Error::corrupt(PLAIN_AUTH, seq)),
             (FORMAT, SEALED) => {
                 (plain, _) = open(&unsealed.enc, seq, section)?;
                 unpad(&plain, seq)?
@@ -4285,6 +4725,26 @@ impl Engine for AuthEngine {
         Ok(())
     }
 
+    fn under_new_keys(&self, seq: Seq, section: &Section<'_>) -> bool {
+        if (section.format, section.flags) != (FORMAT, SEALED) {
+            return false;
+        }
+        let Ok(unsealed) = self.unsealed() else {
+            return false;
+        };
+        unsealed.enc.retiring.is_some()
+            && section_key_id(seq, section.body).is_ok_and(|id| id >> 8 == unsealed.enc.generation)
+    }
+
+    fn learn_switch(&self, seq: Seq) {
+        if self
+            .unsealed()
+            .is_ok_and(|unsealed| unsealed.enc.retiring.is_some())
+        {
+            let _ = self.switched_at.fetch_min(seq, Ordering::AcqRel);
+        }
+    }
+
     fn readable(&self, seq: Seq, section: &Section<'_>) -> Result<()> {
         if (section.format, section.flags) != (FORMAT, SEALED) {
             return Ok(());
@@ -4293,8 +4753,15 @@ impl Engine for AuthEngine {
         let Ok(unsealed) = self.unsealed() else {
             return Ok(());
         };
-        match unsealed.enc.seal_for(section_key_id(seq, section.body)?) {
+        let id = section_key_id(seq, section.body)?;
+        match unsealed.enc.seal_for(id) {
             Err(Error::KeyUnavailable) => Err(Error::KeyUnavailable),
+            Ok(_)
+                if id >> 8 != unsealed.enc.generation
+                    && seq > self.switched_at.load(Ordering::Acquire) =>
+            {
+                Err(Error::corrupt(crate::core::state::OLD_KEY_SECTION, seq))
+            }
             // Damage shows when the section is applied.
             _ => Ok(()),
         }
@@ -4324,12 +4791,24 @@ impl Engine for AuthEngine {
         }
         let mark = {
             let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-            let mark = upto.max(self.applied.load(Ordering::Acquire));
-            let mut batch = Batch::new();
-            batch.put(META_APPLIED, mark.to_le_bytes());
-            batch.write(&self.accounts, &self.accounts_priors)?;
-            self.applied.store(mark, Ordering::Release);
-            mark
+            let applied = self.applied.load(Ordering::Acquire);
+            if self.sealed() {
+                // No key to authenticate a new mark with, and no auth commit
+                // while sealed: the mark stays, and the log keeps what is
+                // above it until the unseal.
+                applied
+            } else {
+                let mark = upto.max(applied);
+                let mut batch = Batch::new();
+                batch.put(META_APPLIED, mark.to_le_bytes());
+                self.write_store(batch)?;
+                self.applied.store(mark, Ordering::Release);
+                // Debug builds count the set hash again from every row at
+                // each checkpoint: the running one must equal it.
+                #[cfg(debug_assertions)]
+                self.recount()?;
+                mark
+            }
         };
         self.accounts.flush()?;
         fs::sync_names(&self.dir)?;
@@ -4449,7 +4928,9 @@ impl Engine for AuthEngine {
             }
             Err(e) => return Err(e),
         }
-        crate::engine::dump_store(&self.accounts, &self.dir, out)
+        let mut out = self.recounting(out);
+        crate::engine::dump_store(&self.accounts, &self.dir, &mut out)?;
+        out.finish()
     }
 
     fn backup_check(&self, out: &dyn crate::engine::BackupSink) -> Result<()> {
@@ -4490,18 +4971,800 @@ impl Engine for AuthEngine {
         if !self.accounts_priors.runs(token) {
             return Ok(());
         }
+        let mut out = self.recounting(out);
         crate::engine::dump_store_at_base(
             &self.accounts,
             &self.accounts_priors,
             token,
             &self.dir,
-            out,
-        )
+            &mut out,
+        )?;
+        out.finish()
     }
 
     fn end_dump(&self, token: u64) {
         self.accounts_priors.end(token);
     }
+}
+
+/// A batch for the account store. It keeps what it writes, so the store's
+/// digest follows each batch ([`AuthEngine::write_store`]).
+#[derive(Default)]
+struct Batch {
+    inner: NotedBatch,
+    ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn put(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
+        self.inner.put(key.as_ref(), value.as_ref());
+        self.ops
+            .push((key.as_ref().to_vec(), Some(value.as_ref().to_vec())));
+    }
+
+    fn delete(&mut self, key: impl AsRef<[u8]>) {
+        self.inner.delete(key.as_ref());
+        self.ops.push((key.as_ref().to_vec(), None));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
+/// One row's part of the account store's set hash: keyed, so no one
+/// without the key can say what a row adds, or make two changes cancel.
+fn row_digest(key: &[u8; 32], row: &[u8], value: &[u8]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(4 + row.len() + value.len());
+    input.extend_from_slice(&(row.len() as u32).to_le_bytes());
+    input.extend_from_slice(row);
+    input.extend_from_slice(value);
+    mac::blake3_keyed(key, &input)
+}
+
+/// Whether `a` and `b` are equal, in time that does not depend on where
+/// they differ.
+fn same_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn xor_into(hash: &mut [u8; 32], part: &[u8; 32]) {
+    for (d, p) in hash.iter_mut().zip(part) {
+        *d ^= p;
+    }
+}
+
+/// The MAC of the state row: the realm, the mark, the set hash, the last
+/// re-key's switch position, and whether it finished.
+fn state_mac(
+    key: &[u8; 32],
+    collection: u32,
+    applied: Seq,
+    set_hash: &[u8; 32],
+    switched: Seq,
+    finished: bool,
+) -> [u8; 32] {
+    let mut input = Zeroizing::new(Vec::with_capacity(5 + 4 + 8 + 32 + 8 + 1));
+    input.extend_from_slice(b"state");
+    input.extend_from_slice(&collection.to_be_bytes());
+    input.extend_from_slice(&applied.to_le_bytes());
+    input.extend_from_slice(set_hash);
+    input.extend_from_slice(&switched.to_le_bytes());
+    input.push(u8::from(finished));
+    mac::blake3_keyed(key, &input)
+}
+
+/// The state row: format, the mark, the switch position, finished, and the
+/// MAC. The set hash is not in it.
+fn state_row(
+    key: &[u8; 32],
+    collection: u32,
+    applied: Seq,
+    set_hash: &[u8; 32],
+    switched: Seq,
+    finished: bool,
+) -> Vec<u8> {
+    let mut state = Vec::with_capacity(STATE_LEN);
+    state.push(STATE_FORMAT);
+    state.extend_from_slice(&applied.to_le_bytes());
+    state.extend_from_slice(&switched.to_le_bytes());
+    state.push(u8::from(finished));
+    state.extend_from_slice(&state_mac(
+        key, collection, applied, set_hash, switched, finished,
+    ));
+    state
+}
+
+/// A state row read back: the mark, the switch position, finished, and the
+/// MAC.
+struct StateRow {
+    applied: Seq,
+    switched: Seq,
+    finished: bool,
+    mac: [u8; 32],
+}
+
+impl StateRow {
+    fn decode(state: &[u8]) -> Option<StateRow> {
+        if state.len() != STATE_LEN || state[0] != STATE_FORMAT {
+            return None;
+        }
+        let finished = match state[17] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(StateRow {
+            applied: Seq::from_le_bytes(state[1..9].try_into().ok()?),
+            switched: Seq::from_le_bytes(state[9..17].try_into().ok()?),
+            finished,
+            mac: state[18..].try_into().ok()?,
+        })
+    }
+
+    /// Whether it checks under `key`, with set hash `hash`, at mark `held`.
+    fn checks(&self, key: &[u8; 32], collection: u32, held: Seq, hash: &[u8; 32]) -> bool {
+        self.applied == held
+            && same_bytes(
+                &self.mac,
+                &state_mac(
+                    key,
+                    collection,
+                    self.applied,
+                    hash,
+                    self.switched,
+                    self.finished,
+                ),
+            )
+    }
+}
+
+impl AuthEngine {
+    /// Write `batch` to the account store with the store's state row beside
+    /// it: the mark (the batch's, or the one held) and the MAC of the set
+    /// hash after the batch, under this generation's key. Called under
+    /// [`writing`](Self::writing), or before the engine is shared.
+    fn write_store(&self, batch: Batch) -> Result<()> {
+        let (row_key, mac_key) =
+            self.with_keys(|keys| (keys.row_key.clone(), keys.mac_key.clone()))?;
+        self.write_store_under(batch, &row_key, &mac_key)
+    }
+
+    /// As [`write_store`](Self::write_store), under the row and MAC keys
+    /// given: for the open, before the engine holds its keys.
+    fn write_store_under(
+        &self,
+        batch: Batch,
+        row_key: &[u8; 32],
+        mac_key: &[u8; 32],
+    ) -> Result<()> {
+        let Batch { mut inner, ops } = batch;
+        let mut set_hash = self.set_hash.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = set_hash.clone();
+        let mut shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut shadow_next = shadow
+            .as_ref()
+            .map(|s| (s.row_key.clone(), s.delta.clone()));
+        let mut applied = self.applied.load(Ordering::Acquire);
+        let mut written: HashMap<&[u8], Option<&[u8]>> = HashMap::new();
+        for (row, value) in &ops {
+            if row.as_slice() == META_APPLIED {
+                if let Some(Ok(bytes)) = value.as_deref().map(<[u8; 8]>::try_from) {
+                    applied = Seq::from_le_bytes(bytes);
+                }
+            }
+            if row.starts_with(META_PREFIX) {
+                continue;
+            }
+            let before = match written.get(row.as_slice()) {
+                Some(before) => before.map(<[u8]>::to_vec),
+                None => self.accounts.get(row)?,
+            };
+            if let Some(before) = &before {
+                xor_into(&mut next, &row_digest(row_key, row, before));
+            }
+            if let Some(value) = value {
+                xor_into(&mut next, &row_digest(row_key, row, value));
+            }
+            if let Some((key, delta)) = shadow_next.as_mut() {
+                if let Some(before) = &before {
+                    xor_into(delta, &row_digest(key, row, before));
+                }
+                if let Some(value) = value {
+                    xor_into(delta, &row_digest(key, row, value));
+                }
+            }
+            let _ = written.insert(row.as_slice(), value.as_deref());
+        }
+        // Accepting, the row waits until the whole open has passed.
+        let held = self.state_held.load(Ordering::Acquire);
+        if !held {
+            inner.put(
+                META_STATE,
+                state_row(
+                    mac_key,
+                    self.collection,
+                    applied,
+                    &next,
+                    self.switched_at.load(Ordering::Acquire),
+                    self.finished.load(Ordering::Acquire),
+                ),
+            );
+        }
+        inner.write(&self.accounts, &self.accounts_priors)?;
+        *set_hash = next;
+        if let (Some(shadow), Some((_, delta))) = (shadow.as_mut(), shadow_next) {
+            shadow.delta = delta;
+        }
+        if !held {
+            self.state_due.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Accepting the store as it stands ([`reauthenticate`](crate::reauthenticate)):
+    /// compute its set hash from every row (a plain account row is still
+    /// refused), and hold its state row back until
+    /// [`release_state`](Self::release_state). Nothing is written here.
+    fn accept_rows(&self, unsealed: &Arc<Unsealed>) -> Result<()> {
+        // A ring that holds a re-key's previous keys beside a row that says
+        // the re-key finished was put back: never accepted. The ring is
+        // cleaned before any row says finished, so this holds even for a
+        // row that does not check.
+        if unsealed.enc.retiring.is_some() {
+            for bytes in [
+                self.accounts.get(META_STATE)?,
+                self.accounts.get(META_STATE_REKEYED)?,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if StateRow::decode(&bytes).is_some_and(|row| row.finished) {
+                    return Err(Error::WrittenByOlderVersion {
+                        what: crate::core::state::RING_AFTER_FINISH,
+                    });
+                }
+            }
+        }
+        let mut found = Zeroizing::new([0u8; 32]);
+        let accounts = store_key(self.collection, b'a', &[]);
+        for (row, value) in self.accounts.scan(..)? {
+            if row.starts_with(META_PREFIX) {
+                continue;
+            }
+            if row.starts_with(&accounts) && value.first() != Some(&VALUE_SEALED) {
+                return Err(Error::corrupt(PLAIN_AUTH, 0));
+            }
+            xor_into(&mut found, &row_digest(&unsealed.row_key, &row, &value));
+        }
+        self.state_held.store(true, Ordering::Release);
+        self.state_due.store(true, Ordering::Release);
+        *self.set_hash.lock().unwrap_or_else(PoisonError::into_inner) = found;
+        Ok(())
+    }
+
+    /// Write the state row held back while accepting, once the whole open
+    /// has passed: the store is authenticated as it stands from here.
+    pub(crate) fn release_state(&self) -> Result<()> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.state_held.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.write_store(Batch::new())?;
+        self.accounts.flush()?;
+        Ok(())
+    }
+
+    /// Count the set hash again from every row and compare it with the
+    /// running one (debug builds, at each checkpoint, under the writing
+    /// lock). A mismatch is a bug or a change made without the key.
+    #[cfg(debug_assertions)]
+    fn recount(&self) -> Result<()> {
+        let Ok(row_key) = self.with_keys(|k| k.row_key.clone()) else {
+            return Ok(());
+        };
+        let mut found = Zeroizing::new([0u8; 32]);
+        for (row, value) in self.accounts.scan(..)? {
+            if !row.starts_with(META_PREFIX) {
+                xor_into(&mut found, &row_digest(&row_key, &row, &value));
+            }
+        }
+        let running = self.set_hash.lock().unwrap_or_else(PoisonError::into_inner);
+        if same_bytes(&found, &running) {
+            Ok(())
+        } else {
+            Err(Error::corrupt(STORE_CHANGED_RUNNING, 0))
+        }
+    }
+
+    /// Check the account store against its state row, once the realm's
+    /// keys are at hand: the MAC of the set hash of every row as it is, and
+    /// of the mark, under this generation's key only. A store that holds
+    /// rows but no state row, or whose rows or mark were changed without the
+    /// key, keeps the database closed.
+    ///
+    /// The next generation's state row a re-key left takes the row's place
+    /// when it checks under the key (a stop after the switch, before it was
+    /// put in place); otherwise (a stop before the switch) it is removed.
+    /// A row that marks the last re-key finished keeps the database closed
+    /// while the key ring still holds that re-key's previous keys: a ring
+    /// from before the re-key finished, put back.
+    fn check_state(&self, unsealed: &Unsealed) -> Result<()> {
+        let mut found = Zeroizing::new([0u8; 32]);
+        let mut rows = 0u64;
+        for (row, value) in self.accounts.scan(..)? {
+            if row.starts_with(META_PREFIX) {
+                continue;
+            }
+            xor_into(&mut found, &row_digest(&unsealed.row_key, &row, &value));
+            rows += 1;
+        }
+        let held = self.applied.load(Ordering::Acquire);
+        let checked = |bytes: Option<Vec<u8>>| {
+            bytes
+                .as_deref()
+                .and_then(StateRow::decode)
+                .filter(|row| row.checks(&unsealed.mac_key, self.collection, held, &found))
+        };
+        let state = self.accounts.get(META_STATE)?;
+        let had_state = state.is_some();
+        let mut row = checked(state);
+        let rekeyed = self.accounts.get(META_STATE_REKEYED)?;
+        let mut rewrite = false;
+        if rekeyed.is_some() {
+            if row.is_none() {
+                row = checked(rekeyed);
+            }
+            rewrite = true;
+        }
+        match row {
+            Some(row) => {
+                let retiring = unsealed.enc.retiring.is_some();
+                if row.finished && retiring {
+                    return Err(Error::WrittenByOlderVersion {
+                        what: crate::core::state::RING_AFTER_FINISH,
+                    });
+                }
+                // A re-key of this version puts the data key file under the
+                // new file key at its switch: one from before it was put
+                // back. From then on only the current file key opens a
+                // slot (a replica that has not learned the switch, or one
+                // made a primary before it did, still needs the previous
+                // one; a re-key an earlier version began never opens here).
+                if row.switched != crate::core::state::NOT_SWITCHED {
+                    if unsealed.keys.generation() != unsealed.enc.generation {
+                        return Err(Error::WrittenByOlderVersion {
+                            what: "the data key file (from before the last re-key's switch)",
+                        });
+                    }
+                    unsealed
+                        .keys
+                        .set_keys(unsealed.enc.current_only().slot_keys());
+                }
+                self.switched_at.store(row.switched, Ordering::Release);
+                self.finished.store(row.finished, Ordering::Release);
+                // The ring went without the previous keys, and a stop came
+                // before the row said so: written by the next write.
+                if !retiring && unsealed.enc.generation > 0 && !row.finished {
+                    self.finished.store(true, Ordering::Release);
+                    self.state_due.store(true, Ordering::Release);
+                }
+            }
+            // A new store: nothing in it yet.
+            None if rows == 0 && !had_state => {}
+            None if !had_state => {
+                return Err(Error::Unauthenticated {
+                    what: "the account store",
+                });
+            }
+            None => {
+                return Err(Error::WrittenByOlderVersion {
+                    what: "the account store",
+                });
+            }
+        }
+        *self.set_hash.lock().unwrap_or_else(PoisonError::into_inner) = found;
+        if rewrite {
+            // The next generation's row in place, or gone: one batch.
+            let mut batch = Batch::new();
+            batch.delete(META_STATE_REKEYED);
+            self.write_store_under(batch, &unsealed.row_key, &unsealed.mac_key)?;
+            self.accounts.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl AuthEngine {
+    /// `out`, recounting the account store's set hash from the pairs a
+    /// dump hands it: the backup is refused when they do not match the state
+    /// row among them. Sealed, there is no key to recount with.
+    fn recounting<'a>(&self, out: &'a mut dyn crate::engine::BackupSink) -> Recounting<'a> {
+        let keys = self
+            .with_keys(|k| RecountKeys {
+                row: k.row_key.clone(),
+                mac: k.mac_key.clone(),
+            })
+            .ok();
+        Recounting {
+            out,
+            keys,
+            collection: self.collection,
+            dumped: None,
+        }
+    }
+}
+
+/// A backup sink that recounts what the account store's dump holds
+/// (0.9.57): a mismatch found by a backup while the database serves calls,
+/// rather than at the next open. Cost: one keyed digest per row dumped.
+struct Recounting<'a> {
+    out: &'a mut dyn crate::engine::BackupSink,
+    keys: Option<RecountKeys>,
+    collection: u32,
+    dumped: Option<Dumped>,
+}
+
+/// The keys a backup recounts an account store with: this generation's
+/// only, as a re-key's switch puts the state row under the new keys with
+/// writes held.
+struct RecountKeys {
+    row: Zeroizing<[u8; 32]>,
+    mac: Zeroizing<[u8; 32]>,
+}
+
+/// What a backup's dump of an account store held.
+struct Dumped {
+    /// The set hash under this generation's row key.
+    hash: Zeroizing<[u8; 32]>,
+    rows: u64,
+    state: Option<Vec<u8>>,
+    applied: Option<Vec<u8>>,
+}
+
+impl Recounting<'_> {
+    fn finish(self) -> Result<()> {
+        let (
+            Some(keys),
+            Some(Dumped {
+                hash,
+                rows,
+                state,
+                applied,
+            }),
+        ) = (self.keys, self.dumped)
+        else {
+            return Ok(());
+        };
+        let mismatch = || Error::corrupt("the account store (its rows do not match its state)", 0);
+        let Some(state) = state else {
+            return if rows == 0 { Ok(()) } else { Err(mismatch()) };
+        };
+        let row = StateRow::decode(&state).ok_or_else(mismatch)?;
+        let held = applied
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map_or(0, Seq::from_le_bytes);
+        if row.checks(&keys.mac, self.collection, held, &hash) {
+            Ok(())
+        } else {
+            Err(mismatch())
+        }
+    }
+}
+
+impl crate::engine::BackupSink for Recounting<'_> {
+    fn file(&mut self, path: &Path) -> Result<()> {
+        self.out.file(path)
+    }
+
+    fn keys(&mut self, path: &Path, read: crate::engine::KeysRead<'_>) -> Result<()> {
+        self.out.keys(path, read)
+    }
+
+    fn store(
+        &mut self,
+        dir: &Path,
+        pairs: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        let Some(keys) = &self.keys else {
+            return self.out.store(dir, pairs);
+        };
+        let mut hash = Zeroizing::new([0u8; 32]);
+        let (mut rows, mut state, mut applied) = (0u64, None, None);
+        let mut counted = pairs.inspect(|(row, value)| {
+            if row.as_slice() == META_STATE {
+                state = Some(value.clone());
+            } else if row.as_slice() == META_APPLIED {
+                applied = Some(value.clone());
+            } else if !row.starts_with(META_PREFIX) {
+                xor_into(&mut hash, &row_digest(&keys.row, row, value));
+                rows += 1;
+            }
+        });
+        self.out.store(dir, &mut counted)?;
+        self.dumped = Some(Dumped {
+            hash,
+            rows,
+            state,
+            applied,
+        });
+        Ok(())
+    }
+
+    fn target(&self) -> (&Path, &Path, bool) {
+        self.out.target()
+    }
+
+    fn merge(&mut self, items: Vec<(u8, String)>) -> Result<()> {
+        self.out.merge(items)
+    }
+
+    fn backed_up(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.out.backed_up(path)
+    }
+
+    fn slot_damaged(&mut self, path: &Path, slot: u32, kept: bool) {
+        self.out.slot_damaged(path, slot, kept);
+    }
+
+    fn keys_pass(&self) -> crate::engine::KeysPass {
+        self.out.keys_pass()
+    }
+
+    fn began_sealed(&self) -> Option<bool> {
+        self.out.began_sealed()
+    }
+
+    fn pending_pass(&self) -> Option<(u64, Seq, Seq)> {
+        self.out.pending_pass()
+    }
+}
+
+/// Tests only: the key that digests the rows of realm `collection`'s
+/// account store, as whoever holds `realm`'s keys derives it, and one
+/// row's digest under it.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn forged_row_digest(
+    realm: &RealmKeys,
+    collection: u32,
+    row: &[u8],
+    value: &[u8],
+) -> [u8; 32] {
+    let enc = GenKeys {
+        retiring: None,
+        ..GenKeys::of(realm)
+    };
+    let mut scope = collection.to_be_bytes().to_vec();
+    scope.extend_from_slice(b"accounts");
+    scope.extend_from_slice(&enc.generation.to_le_bytes());
+    let key = bound_key(&enc.seal_key, ROW_PURPOSE, &realm.id, &scope);
+    row_digest(&key, row, value)
+}
+
+/// Tests only: every identifier row taken out of the default realm's
+/// account store behind the engine's back, as a change to its files while
+/// the database runs. Returns how many.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn drop_identifier_rows(db: &crate::Database) -> usize {
+    let auth = db.auth();
+    #[allow(irrefutable_let_patterns)]
+    let AuthRef::Local(engine) = auth.engine else {
+        unreachable!("an embedded database")
+    };
+    let mut prefix = engine.collection.to_be_bytes().to_vec();
+    prefix.push(b'i');
+    let mut batch = lsm_db::Batch::new();
+    let mut n = 0;
+    for (row, _) in engine.accounts.scan(..).unwrap() {
+        if row.starts_with(&prefix) {
+            batch.delete(&row);
+            n += 1;
+        }
+    }
+    engine.accounts.write(batch).unwrap();
+    engine.accounts.flush().unwrap();
+    n
+}
+
+/// Tests only: the actions the default realm's audit chain gives.
+#[cfg(all(test, feature = "audit-export"))]
+pub(crate) fn audit_actions(db: &crate::Database) -> Result<Vec<String>> {
+    let auth = db.auth();
+    #[allow(irrefutable_let_patterns)]
+    let AuthRef::Local(engine) = auth.engine else {
+        unreachable!("an embedded database")
+    };
+    let chain = Arc::clone(&engine.unsealed().unwrap().audit);
+    let read = chain.verified()?;
+    Ok(read
+        .iter()
+        .map(|r| format!("{} {}", r.action, r.target))
+        .collect())
+}
+
+/// Tests only: every audit record written again by whoever holds an older
+/// root key (`realm`), the last letters of each target changed. The chain's
+/// key is one a re-key keeps. Returns what the records said.
+#[cfg(all(test, feature = "audit-export"))]
+pub(crate) fn forge_audit_chain(auth_dir: &Path, realm: &RealmKeys) -> Vec<String> {
+    let key = lasting_keys(realm).0[LASTING_AUDIT].clone();
+    let path = auth_dir.join(audit::AUDIT_FILE);
+    let len = std::fs::metadata(&path).unwrap().len();
+    let read = audit::read_all(&path, &key);
+    let aside = auth_dir.join("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    let chain = AuditChain::open(&aside, key, None).unwrap();
+    let mut was = Vec::new();
+    for (nanos, actor, action, target) in read {
+        was.push(format!("{action} {target}"));
+        let (seq, n) = actor.trim_start_matches("commit ").split_once('.').unwrap();
+        let target: String = target
+            .char_indices()
+            .map(|(i, c)| if i + 4 >= target.len() { 'X' } else { c })
+            .collect();
+        chain
+            .append(
+                seq.parse().unwrap(),
+                n.parse().unwrap(),
+                nanos / 1_000_000,
+                &action,
+                &target,
+                false,
+            )
+            .unwrap();
+    }
+    let _ = chain.sync().unwrap();
+    drop(chain);
+    let new = std::fs::read(aside.join(audit::AUDIT_FILE)).unwrap();
+    assert_eq!(new.len() as u64, len, "as long as it was");
+    std::fs::write(&path, new).unwrap();
+    std::fs::remove_dir_all(&aside).unwrap();
+    was
+}
+
+/// Tests only: a session for `account`, issued in commit `seq` by whoever
+/// holds `realm`'s keys: the token, and the sealed section's body.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn forged_session(
+    realm: &RealmKeys,
+    collection: u32,
+    seq: Seq,
+    account: AccountId,
+) -> (String, Vec<u8>) {
+    let enc = GenKeys {
+        retiring: None,
+        ..GenKeys::of(realm)
+    };
+    let lasting = lasting_keys(realm);
+    let (token, random) = Token::generate().unwrap();
+    let digest = mac::blake3_keyed(&lasting.0[0], &random[..]);
+    let mut plain = Zeroizing::new(vec![0u8; 4]);
+    let mut w = Writer::new(&mut plain);
+    w.u8(OP_ISSUE_SESSION);
+    w.bytes(&digest);
+    w.bytes(account.as_bytes());
+    w.u64(now_ms());
+    w.u64(now_ms() + 3_600_000);
+    let mut body = Vec::new();
+    let id = generation_id(SEAL_KEY_ID, enc.generation);
+    seal(&enc.seal_key, id, seq, collection, &mut plain, &mut body).unwrap();
+    (token.as_str().to_owned(), body)
+}
+
+/// Tests only: the state row whoever holds `realm`'s keys would write for
+/// the account store `store` of realm `collection` as it is: what someone
+/// with an older root key could forge.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn forged_state_row(store: &Lsm, realm: &RealmKeys, collection: u32) -> Vec<u8> {
+    let unsealed_keys = {
+        let enc = GenKeys {
+            retiring: None,
+            ..GenKeys::of(realm)
+        };
+        let mut scope = collection.to_be_bytes().to_vec();
+        scope.extend_from_slice(b"accounts");
+        scope.extend_from_slice(&enc.generation.to_le_bytes());
+        (
+            bound_key(&enc.seal_key, ROW_PURPOSE, &realm.id, &scope),
+            bound_key(&enc.seal_key, MAC_PURPOSE, &realm.id, &scope),
+        )
+    };
+    let (row_key, mac_key) = unsealed_keys;
+    let mut hash = [0u8; 32];
+    for (row, value) in store.scan(..).unwrap() {
+        if !row.starts_with(META_PREFIX) {
+            xor_into(&mut hash, &row_digest(&row_key, &row, &value));
+        }
+    }
+    let applied = store
+        .get(META_APPLIED)
+        .unwrap()
+        .map_or(0, |b| u64::from_le_bytes(b.as_slice().try_into().unwrap()));
+    state_row(
+        &mac_key,
+        collection,
+        applied,
+        &hash,
+        crate::core::state::NOT_SWITCHED,
+        false,
+    )
+}
+
+/// Tests only: an auth section of realm `collection` at `seq` that removes
+/// the identifier `digest`, sealed under `realm`'s log seal key, as whoever
+/// holds that generation's root key could write it.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn forged_identifier_removal(
+    realm: &RealmKeys,
+    seq: Seq,
+    collection: u32,
+    digest: [u8; 32],
+) -> Vec<u8> {
+    let enc = GenKeys {
+        retiring: None,
+        ..GenKeys::of(realm)
+    };
+    let mut plain = Zeroizing::new(vec![0; 4]);
+    write_ops(
+        &[StagedOp::SetIdentifier {
+            digest,
+            account: None,
+            at_ms: now_ms(),
+        }],
+        &mut plain,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    seal(
+        &enc.seal_key,
+        generation_id(SEAL_KEY_ID, enc.generation),
+        seq,
+        collection,
+        &mut plain,
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+/// Tests only: the session checkpoint at `path` opened under `from`'s file
+/// key, its lock-outs taken out, and sealed again under `to`'s.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn forged_sessions_without_lockouts(path: &Path, from: &RealmKeys, to: &RealmKeys) {
+    let plain_keys = |realm: &RealmKeys| GenKeys {
+        retiring: None,
+        ..GenKeys::of(realm)
+    };
+    let (from, to) = (plain_keys(from), plain_keys(to));
+    let lockouts = read_checkpoint(path, &from)
+        .unwrap()
+        .unwrap()
+        .lockouts
+        .len();
+    assert!(lockouts > 0, "no lock-out to take out");
+    let bytes = std::fs::read(path).unwrap();
+    let mut r = Reader::new(&bytes, "the session checkpoint", 0);
+    let format = r.u16().unwrap();
+    let through = r.u64().unwrap();
+    let sealed = r.bytes32().unwrap();
+    let mut plain = from
+        .open_file(&sessions_aad(through), sealed)
+        .unwrap()
+        .to_vec();
+    let cut = plain.len() - lockouts * 24;
+    plain.truncate(cut);
+    plain[cut - 4..cut].copy_from_slice(&0u32.to_le_bytes());
+    let sealed = to.seal_file(&sessions_aad(through), &plain).unwrap();
+    let mut file = Vec::new();
+    let mut w = Writer::new(&mut file);
+    w.u16(format);
+    w.u64(through);
+    w.bytes32(&sealed).unwrap();
+    std::fs::write(path, &file).unwrap();
 }
 
 /// An auth operation staged in a transaction.
@@ -7293,7 +8556,7 @@ impl LocalTx<'_, '_> {
         self.staged.replaying = true;
         let plain;
         let body = match (section.format, section.flags) {
-            (FORMAT_PLAIN, 0) => section.body,
+            (FORMAT_PLAIN, 0) => return Err(Error::corrupt(PLAIN_AUTH, seq)),
             (FORMAT, SEALED) => {
                 plain = open(&engine.unsealed()?.enc, seq, section)?.0;
                 unpad(&plain, seq)?
@@ -8471,6 +9734,11 @@ impl LocalTx<'_, '_> {
         let Some(mut record) = engine.api_key_record(&digest)? else {
             return Ok(false);
         };
+        // The index row is not sealed: one pointing at another key's record
+        // must never revoke that key in this one's place.
+        if record.id != id {
+            return Err(Error::corrupt("an api key index", 0));
+        }
         if record.revoked_ms != 0 {
             return Ok(false);
         }
@@ -10097,12 +11365,11 @@ mod tests {
     }
 
     /// A re-key holds its switch open, between the move of the generation
-    /// and the fill of every stripe, until a writer on another thread has
-    /// committed eight sessions: each one commits, where a writer that took
-    /// its stripe's keys failed every retry with `Conflict` until the
-    /// stripes were filled.
+    /// and the fill of every stripe, while a writer on another thread starts
+    /// eight sessions. Writes are held across the switch, so they commit
+    /// once it ends: each one commits.
     #[test]
-    fn test_a_writer_commits_while_a_rekey_switch_is_held_open() {
+    fn test_a_writer_started_while_a_rekey_switch_is_held_open_commits() {
         use std::{rc::Rc, sync::mpsc, time::Duration};
 
         let dir =
@@ -10136,24 +11403,24 @@ mod tests {
                 done.send(results).unwrap();
             })
         };
-        let seen = Rc::new(std::cell::RefCell::new(None));
+        let seen = Rc::new(std::cell::Cell::new(false));
         let held = Rc::clone(&seen);
         SWITCH_PAUSE.with(|pause| {
             *pause.borrow_mut() = Some(Box::new(move || {
                 go.send(()).unwrap();
-                *held.borrow_mut() = Some(finished.recv_timeout(Duration::from_secs(60)));
+                // The writer stages under the stripes while they move.
+                std::thread::sleep(Duration::from_millis(50));
+                held.set(true);
             }));
         });
         db.rekey(crate::Keys::file(dir.join("keys").join("b")))
             .unwrap();
         SWITCH_PAUSE.with(|pause| *pause.borrow_mut() = None);
+        assert!(seen.get(), "the switch ran");
+        let results = finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the writer finished once the switch ended");
         writer.join().unwrap();
-
-        let results = seen
-            .borrow_mut()
-            .take()
-            .expect("the switch ran")
-            .expect("the writer finished while the switch was held");
         assert_eq!(results.len(), 8);
         for result in results {
             assert_eq!(result, Ok(()));
@@ -10182,6 +11449,7 @@ mod tests {
         // Generation 1, with the previous keys of realms 1 and 5 and of
         // space 3 still in the ring.
         let root = Root {
+            id: Default::default(),
             key: RootKey::from_bytes([7; 32]),
             ring: Some(KeyRing {
                 generation: 1,
@@ -10189,6 +11457,7 @@ mod tests {
                 index: None,
                 lasting: Vec::new(),
                 retiring: vec![(1, old(1)), (5, old(5)), (3 | SPACE_TAG, old(3))],
+                replica: false,
             }),
         };
         let content = ContentRoot::of(&root);
@@ -10649,6 +11918,7 @@ mod tests {
             generation: 0,
             lasting: None,
             retiring: None,
+            id: Default::default(),
         };
         let engine = AuthEngine::open(
             &dir.join("accounts"),
@@ -10694,6 +11964,7 @@ mod tests {
             generation: 0,
             lasting: None,
             retiring: None,
+            id: Default::default(),
         };
         let engine = AuthEngine::open(
             &dir.join("accounts"),
@@ -10759,6 +12030,7 @@ mod tests {
             generation: 0,
             lasting: None,
             retiring: None,
+            id: Default::default(),
         };
         let engine = AuthEngine::open(
             &dir.join("accounts"),
@@ -10804,7 +12076,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_reads_plain_format_1_and_refuses_mixed_headers() {
+    fn test_apply_refuses_plain_format_1_and_mixed_headers() {
         let dir = std::env::temp_dir().join(format!(
             "nex-db-auth-plain-{}-{}",
             std::process::id(),
@@ -10818,6 +12090,7 @@ mod tests {
             generation: 0,
             lasting: None,
             retiring: None,
+            id: Default::default(),
         };
         let engine = AuthEngine::open(
             &dir.join("accounts"),
@@ -10842,8 +12115,14 @@ mod tests {
             collection: 1,
             body: &body,
         };
-        engine.apply(1, &plain, &mut Vec::new()).unwrap();
-        assert!(matches!(engine.sessions.get(&[4; 32]), Some(Slot::Live(_))));
+        // Anyone who can write the files can make a plain section: it is
+        // refused, and nothing of it applies.
+        let refused = engine.apply(1, &plain, &mut Vec::new());
+        assert!(
+            refused.as_ref().is_err_and(Error::is_corrupt),
+            "{refused:?}"
+        );
+        assert!(engine.sessions.get(&[4; 32]).is_none());
         // A format 2 section must be sealed, and a format 1 one must not.
         let unsealed = Section {
             format: FORMAT,
@@ -11084,9 +12363,7 @@ mod tests {
                         let old = engine.unsealed().unwrap().seal_file(&key, &plain).unwrap();
                         let mut batch = Batch::new();
                         batch.put(key, old);
-                        batch
-                            .write(&engine.accounts, &engine.accounts_priors)
-                            .unwrap();
+                        engine.write_store(batch).unwrap();
                     }
                     db.compact().unwrap();
                     let point = db.backup(&backup).unwrap().position();
@@ -11107,10 +12384,18 @@ mod tests {
                     bytes[16 + 50] ^= 1;
                     std::fs::write(&copy, &bytes).unwrap();
                 }
-                let _ =
-                    crate::restore(&backup, &into, crate::RestorePoint::Position(point)).unwrap();
                 let case = format!("slot whole: {whole}, ban: {ban}");
-                let opened = crate::open(&into);
+                let opened = if whole {
+                    let _ = crate::restore(&backup, &into, crate::RestorePoint::Position(point))
+                        .unwrap();
+                    crate::open(&into)
+                } else {
+                    crate::backup_record::open_changed_backup(
+                        &backup,
+                        &into,
+                        crate::RestorePoint::Position(point),
+                    )
+                };
                 if whole {
                     let db = opened.unwrap();
                     assert!(
@@ -11177,9 +12462,7 @@ mod tests {
             let plain = engine.open_private(ann, &key, &sealed).unwrap().unwrap();
             let old = engine.unsealed().unwrap().seal_file(&key, &plain).unwrap();
             batch.put(key, old);
-            batch
-                .write(&engine.accounts, &engine.accounts_priors)
-                .unwrap();
+            engine.write_store(batch).unwrap();
             assert!(matches!(
                 db.auth()
                     .verify_password("ann@example.com", password)

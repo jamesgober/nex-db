@@ -44,7 +44,7 @@ pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 /// Raised only when a message changes: its layout, a new message either
 /// side may send, or what one means. Each raise is listed in
 /// `docs/API.md` (Split auth).
-pub(crate) const PROTOCOL: u32 = 5;
+pub(crate) const PROTOCOL: u32 = 6;
 
 /// The nex-db version this program was built with: sent with the protocol
 /// so an error can name both sides' versions. Never compared.
@@ -124,8 +124,20 @@ pub(crate) mod op {
     pub(crate) const UNSEAL: u16 = 27;
     /// Whether the auth process opened sealed.
     pub(crate) const SEALED: u16 = 28;
-    /// Re-key under the root key from the source that follows.
+    /// Prepare the re-key made ready ([`REKEY_READY`]), with the switch
+    /// position (protocol 6): the next generation's files are written,
+    /// nothing counts until [`REKEY_SWITCH`].
     pub(crate) const REKEY: u16 = 29;
+    /// The prepared re-key's switch: the key ring, then the next
+    /// generation's files in place (protocol 6).
+    pub(crate) const REKEY_SWITCH: u16 = 44;
+    /// The prepared re-key will not switch: its files go (protocol 6).
+    pub(crate) const REKEY_DROP: u16 = 45;
+    /// Make a re-key under the root key from the source that follows
+    /// ready, while writes go on: the data key files under the next file
+    /// key, and each account store counted from a snapshot (protocol 6).
+    /// [`REKEY`] then prepares it.
+    pub(crate) const REKEY_READY: u16 = 46;
     /// A checkpoint dropped the log below the mark that follows: retire
     /// the previous key generation when nothing is under it.
     pub(crate) const RETIRE: u16 = 30;
@@ -135,6 +147,9 @@ pub(crate) mod op {
     pub(crate) const CONTENT_KEYS: u16 = 31;
     /// Merge the realm's store files, wiping the ones replaced.
     pub(crate) const COMPACT: u16 = 32;
+    /// The mark the realm's account store holds, which the application's
+    /// state record keeps (protocol 6).
+    pub(crate) const STATE_FACT: u16 = 43;
 
     pub(crate) const VALIDATE: u16 = 10;
     pub(crate) const HASH: u16 = 11;
@@ -309,26 +324,41 @@ pub(crate) fn content_keys(channel: &Channel) -> Result<crate::core::content_key
     )
 }
 
-/// Have the auth process re-key under the root key from `keys`: the
-/// application process sends where the key is, never the key, and its
-/// spaces' keys for the key ring. Returns the new content keys.
-pub(crate) fn rekey(
-    channel: &Channel,
-    keys: &crate::core::keys::Keys,
-    spaces: &[(u32, crate::core::keys::Retiring)],
-) -> Result<Option<ContentKeys>> {
+/// Have the auth process make a re-key under the root key from `keys`
+/// ready, while writes go on: the application process sends where the key
+/// is, never the key.
+pub(crate) fn rekey_ready(channel: &Channel, keys: &crate::core::keys::Keys) -> Result<()> {
     let (kind, name) = keys.wire()?;
     channel
-        .request(op::REKEY, |w| {
+        .request(op::REKEY_READY, |w| {
             w.u32(crate::core::catalog::DEFAULT_REALM.id);
             w.u8(kind);
             if let Some(name) = name {
                 wire::put_str(w, name)?;
             }
+            Ok(())
+        })?
+        .decode(|_| Ok(()))
+}
+
+/// Have the auth process prepare the re-key made ready, with writes held
+/// and its stores flushed to `switched`: the application process sends its
+/// spaces' keys for the key ring. Returns the next generation's content
+/// keys, from which the application writes the next generation's state
+/// record before [`rekey_switch`].
+pub(crate) fn rekey_prepare(
+    channel: &Channel,
+    spaces: &[(u32, crate::core::keys::Retiring)],
+    switched: crate::core::record::Seq,
+) -> Result<Option<ContentKeys>> {
+    channel
+        .request(op::REKEY, |w| {
+            w.u32(crate::core::catalog::DEFAULT_REALM.id);
             #[cfg(feature = "content")]
             crate::core::content_keys::put_retiring(w, spaces)?;
             #[cfg(not(feature = "content"))]
             let _ = spaces;
+            w.u64(switched);
             Ok(())
         })?
         .decode(|r| {
@@ -340,6 +370,19 @@ pub(crate) fn rekey(
                 Ok(None)
             }
         })
+}
+
+/// The prepared re-key's switch, in the auth process: the key ring under
+/// the new root key, then its next generation's files in place, then a
+/// pass seals its stores again.
+pub(crate) fn rekey_switch(channel: &Channel) -> Result<()> {
+    process_call(channel, op::REKEY_SWITCH, |_| Ok(()))
+}
+
+/// The prepared re-key will not switch: the auth process removes what it
+/// prepared.
+pub(crate) fn rekey_drop(channel: &Channel) -> Result<()> {
+    process_call(channel, op::REKEY_DROP, |_| Ok(()))
 }
 
 /// The content keys a re-key returns.

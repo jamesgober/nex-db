@@ -379,6 +379,9 @@ pub enum SecurityEvent {
     /// identifier is until the row is repaired; other accounts are not
     /// affected.
     IdentifierMismatch,
+    /// [`reauthenticate`](crate::reauthenticate) accepted the database's
+    /// files as they were, as its authenticated state (0.9.57).
+    Reauthenticated,
 }
 
 /// A scheduled content release ran, or could not (0.9.30): raised after

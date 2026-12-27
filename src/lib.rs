@@ -128,6 +128,71 @@ macro_rules! crash_point {
     };
 }
 
+/// A crash point with a name: tests stop a call there, as a crash would
+/// ([`stop::at`]).
+macro_rules! stop_point {
+    ($name:expr) => {
+        crash_point!();
+        #[cfg(test)]
+        crate::stop::at($name);
+    };
+}
+
+/// A named point where tests make a call fail as a full disk would
+/// ([`stop::fail`]): an [`Error::Storage`](crate::Error::Storage) returned
+/// from there. Nothing in other builds.
+macro_rules! fail_point {
+    ($name:expr) => {
+        #[cfg(test)]
+        if crate::stop::fails($name) {
+            return Err(crate::Error::storage("a write a test made fail", $name));
+        }
+    };
+}
+
+/// Tests only: stop the next call on this thread that reaches a named
+/// crash point ([`stop_point!`]), by a panic, as a crash would stop it;
+/// or make it fail at a named failure point ([`fail_point!`]).
+#[cfg(test)]
+pub(crate) mod stop {
+    use std::cell::Cell;
+
+    thread_local! {
+        static AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// Fail at `name` the next time this thread reaches it.
+    #[cfg_attr(not(all(feature = "auth", feature = "content")), allow(dead_code))]
+    pub(crate) fn fail(name: &'static str) {
+        FAIL.with(|at| at.set(Some(name)));
+    }
+
+    /// Reached failure point `name`: true when asked to fail there.
+    pub(crate) fn fails(name: &'static str) -> bool {
+        if FAIL.with(Cell::get) == Some(name) {
+            FAIL.with(|at| at.set(None));
+            return true;
+        }
+        false
+    }
+
+    /// Stop at `name` the next time this thread reaches it.
+    #[cfg_attr(not(all(feature = "auth", feature = "content")), allow(dead_code))]
+    pub(crate) fn set(name: &'static str) {
+        AT.with(|at| at.set(Some(name)));
+    }
+
+    /// Reached `name`: stop there if asked.
+    #[allow(clippy::panic)]
+    pub(crate) fn at(name: &'static str) {
+        if AT.with(|at| at.get()) == Some(name) {
+            AT.with(|at| at.set(None));
+            panic!("stopped at `{name}`");
+        }
+    }
+}
+
 /// Tests only: record the time from here to the end of the block as a
 /// span named `$name` (see `trace`). A release build has nothing here.
 macro_rules! span {
@@ -145,6 +210,7 @@ mod trace;
 #[cfg(feature = "auth")]
 mod auth;
 mod backup;
+mod backup_record;
 #[cfg(any(feature = "auth", feature = "content"))]
 mod budget;
 #[cfg(any(feature = "auth", feature = "content"))]
@@ -168,6 +234,8 @@ mod observe;
 mod replica;
 #[cfg(feature = "auth")]
 mod table;
+#[cfg(all(test, feature = "auth", feature = "content"))]
+mod tamper_tests;
 mod wheel;
 
 #[cfg(feature = "device")]
@@ -222,12 +290,12 @@ pub use crate::content::{
 #[doc(hidden)]
 pub use crate::core::keys::root_keys_loaded;
 pub use crate::{
-    backup::{BackupInfo, HoldSteps, RestorePoint, restore},
+    backup::{BackupInfo, HoldSteps, RestorePoint, restore, restore_unauthenticated},
     core::keys::Keys,
     core::log::{LogCut, preview_log_cut},
     db::{
-        Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database, Feature, Read,
-        Transaction, open,
+        AcceptedStore, Builder, CollectionInfo, CollectionKind, CommitOptions, Committed, Database,
+        Feature, Read, Reauthenticated, Transaction, open, reauthenticate,
     },
     error::{Error, Result},
     feed::{Change, Feed, Position},

@@ -1,0 +1,138 @@
+diff --git a/src/content/mod.rs b/src/content/mod.rs
+index e0c73ee..8e838f3 100644
+--- a/src/content/mod.rs
++++ b/src/content/mod.rs
+@@ -904,6 +904,11 @@ impl ContentEngine {
+             }
+             let at = std::mem::take(&mut sweep.at);
+             let (next, count) = self.store.reseal(&at, &self.writing)?;
++            // Fixture maker only: stop the process here, as a kill in the
++            // middle of a checkpoint would, once one batch is written.
++            if count > 0 && std::env::var_os("NEX_FIXTURE_EXIT_AFTER_RESEAL").is_some() {
++                std::process::exit(0);
++            }
+             if count > 0 {
+                 sweep.found = true;
+                 self.resealed.fetch_add(count as u64, Ordering::AcqRel);
+diff --git a/src/db.rs b/src/db.rs
+index b35dd35..1664f9a 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -3874,3 +3874,117 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
++
++// Fixture maker only: directories and backups a re-key of this version
++// left unfinished, for the upgrade tests of later versions. Run one step a
++// process (NEX_STEP), as `fixtures.sh` does.
++#[cfg(all(test, feature = "auth", feature = "content"))]
++mod zz_fixture_rekey {
++    fn key(k: u8) -> crate::Keys {
++        crate::Keys::secret(&mut [k; 32])
++    }
++    fn open(dir: &std::path::Path) -> crate::Database {
++        crate::Database::builder(dir)
++            .keys(key(2))
++            .checkpoint_every(1 << 40)
++            .open()
++            .unwrap()
++    }
++    fn report(db: &crate::Database, dir: &std::path::Path, pages: usize) {
++        let read = (0..pages)
++            .filter(|i| {
++                let c = db.content();
++                c.resolve_draft(crate::DEFAULT_SITE, &format!("/{}/{}", i / 500, i % 500))
++                    .ok()
++                    .flatten()
++                    .and_then(|r| c.draft(r.entity).ok().flatten())
++                    .is_some_and(|e| format!("{e:?}").contains("ok words"))
++            })
++            .count();
++        let ring = std::fs::metadata(dir.join("auth/keyring")).map_or(0, |m| m.len());
++        println!(
++            "{}: finishing {}, ring {ring}, pages read {read} of {pages}",
++            dir.display(),
++            db.key_status().unwrap().finishing()
++        );
++    }
++    #[test]
++    fn zz_fixture_step() {
++        let dir = std::path::PathBuf::from(std::env::var("NEX_DIR").unwrap());
++        let pages: usize = std::env::var("NEX_PAGES").unwrap().parse().unwrap();
++        match std::env::var("NEX_STEP").unwrap().as_str() {
++            // Ann, Bob and the pages under [1; 32], then a re-key to
++            // [2; 32] stopped right after its switch.
++            "switched" => {
++                let db = crate::Database::builder(&dir)
++                    .keys(key(1))
++                    .checkpoint_every(1 << 40)
++                    .open()
++                    .unwrap();
++                for who in ["ann@example.com", "bob@example.com"] {
++                    let _ = db.auth().sign_up(who, "the account's own password").unwrap();
++                }
++                for i in 0..pages.div_ceil(500) {
++                    db.commit(|tx| {
++                        for j in 0..500.min(pages - i * 500) {
++                            let _ = tx.content().create(
++                                crate::Entity::new("page")
++                                    .field("body", "ok words")
++                                    .path(format!("/{i}/{j}")),
++                            )?;
++                        }
++                        Ok(())
++                    })
++                    .unwrap();
++                }
++                db.checkpoint_now().unwrap();
++                db.inner.engines.rekey(&key(2)).unwrap();
++                std::process::exit(0);
++            }
++            // An existing directory under [1; 32], re-keyed to [2; 32]
++            // and stopped right after the switch.
++            "rekey" => {
++                let db = crate::Database::builder(&dir)
++                    .keys(key(1))
++                    .checkpoint_every(1 << 40)
++                    .open()
++                    .unwrap();
++                db.inner.engines.rekey(&key(2)).unwrap();
++                std::process::exit(0);
++            }
++            // Opened under the new key and checkpointed: with
++            // NEX_FIXTURE_EXIT_AFTER_RESEAL set the process stops once the
++            // pass has written its first batch.
++            "checkpoint" => {
++                let db = open(&dir);
++                db.checkpoint_now().unwrap();
++                panic!("the checkpoint did not stop");
++            }
++            // A backup, then the process stops.
++            "backup" => {
++                let db = open(&dir);
++                let to = std::path::PathBuf::from(std::env::var("NEX_TO").unwrap());
++                let _ = db.backup(&to).unwrap();
++                std::process::exit(0);
++            }
++            "restore" => {
++                let to = std::path::PathBuf::from(std::env::var("NEX_TO").unwrap());
++                let _ = crate::restore(&dir, &to, crate::RestorePoint::Latest).unwrap();
++            }
++            // Opened and checkpointed until the re-key has finished.
++            "finish" => {
++                let db = open(&dir);
++                let mut rounds = 0;
++                while db.key_status().unwrap().finishing() {
++                    db.checkpoint_now().unwrap();
++                    rounds += 1;
++                    assert!(rounds < 100);
++                }
++                println!("finished after {rounds} checkpoints");
++                report(&db, &dir, pages);
++            }
++            "report" => report(&open(&dir), &dir, pages),
++            other => panic!("no step {other}"),
++        }
++    }
++}

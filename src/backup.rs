@@ -35,6 +35,7 @@ use std::{
 };
 
 use crate::{
+    backup_record::{self as rec, PendingWriter, Record},
     core::{
         codec::{Reader, Writer},
         fs as nfs,
@@ -356,6 +357,7 @@ impl BackupInfo {
 pub struct HoldSteps {
     base: Duration,
     freeze: Duration,
+    in_flight: Duration,
     checks: Duration,
     log_tail: Duration,
     sync: Duration,
@@ -376,6 +378,15 @@ impl HoldSteps {
     #[must_use]
     pub const fn freeze(&self) -> Duration {
         self.freeze
+    }
+
+    /// Of [`base`](Self::base) and [`freeze`](Self::freeze), the wait for
+    /// the commits sequenced before the hold to be synced and applied: the
+    /// sync of a commit in flight, which takes as long with no backup
+    /// running. New commits are held meanwhile.
+    #[must_use]
+    pub const fn in_flight(&self) -> Duration {
+        self.in_flight
     }
 
     /// Checking that the key files, and for a first backup the seal, are
@@ -630,9 +641,15 @@ fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::storage(what, e)
 }
 
-/// Copy `from` to `to` and sync it; through a temporary file and a rename,
-/// so `to` is the old file or the new one.
-fn copy_synced(from: &Path, to: &Path) -> Result<()> {
+/// Write `bytes` to `to` and sync it; through a temporary file and a
+/// rename, so `to` is the old file or the new one. A file's digest is taken
+/// from the same bytes, so the copy is what was digested even if the source
+/// changes between two reads.
+fn write_synced(to: &Path, bytes: &[u8]) -> Result<()> {
+    put_synced(to, |tmp| fs::write(tmp, bytes))
+}
+
+fn put_synced(to: &Path, fill: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
     span!("bk.copy_file");
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
@@ -641,7 +658,7 @@ fn copy_synced(from: &Path, to: &Path) -> Result<()> {
     // or link that was there before.
     let tmp = nfs::temp_name(to).map_err(io("copying a file"))?;
     drop(nfs::create_new(&tmp).map_err(io("copying a file"))?);
-    if let Err(e) = fs::copy(from, &tmp) {
+    if let Err(e) = fill(&tmp) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::storage("copying a file", e));
     }
@@ -690,6 +707,19 @@ pub(crate) struct Sink<'a> {
     /// For a later backup: whether the database was sealed when it began.
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub(crate) began_sealed: Option<bool>,
+    /// Where a key file's new digest goes before the file is rewritten,
+    /// under a backup's record (0.9.57).
+    pub(crate) pending: Option<PendingWriter>,
+    /// The digest of each file and store dump, as written.
+    pub(crate) dumps: Vec<(String, [u8; 32])>,
+}
+
+impl Sink<'_> {
+    /// Keep the digest of what was just written at `rel`.
+    fn written(&mut self, rel: &str, digest: [u8; 32]) {
+        self.dumps.retain(|(r, _)| r != rel);
+        self.dumps.push((rel.to_owned(), digest));
+    }
 }
 
 /// Damaged key file slots a backup found: the file, the slot, and whether
@@ -715,6 +745,8 @@ impl<'a> Sink<'a> {
             damaged: Vec::new(),
             pass: crate::engine::KeysPass::Last,
             began_sealed: None,
+            pending: None,
+            dumps: Vec::new(),
         }
     }
 
@@ -754,6 +786,10 @@ impl BackupSink for Sink<'_> {
         self.began_sealed
     }
 
+    fn pending_pass(&self) -> Option<(u64, Seq, Seq)> {
+        self.pending.as_ref().map(|p| (p.pass, p.base, p.from))
+    }
+
     fn slot_damaged(&mut self, path: &Path, slot: u32, kept: bool) {
         // Each pass of a later backup finds it again: told once.
         if self
@@ -790,7 +826,11 @@ impl BackupSink for Sink<'_> {
             return Ok(());
         }
         let rel = relative(self.root, path)?;
-        copy_synced(path, &under(&self.base, &rel))?;
+        // Digested as written: the record vouches for these bytes, not for
+        // whatever the backup directory holds when it is written.
+        let bytes = fs::read(path).map_err(io("reading a file to back up"))?;
+        write_synced(&under(&self.base, &rel), &bytes)?;
+        self.written(&rel, rec::file_digest(&bytes));
         if !self.items.iter().any(|(_, r)| *r == rel) {
             self.items.push((ITEM_FILE, rel));
         }
@@ -813,11 +853,17 @@ impl BackupSink for Sink<'_> {
         // Written only when it changed: each pass of a later backup copies
         // the file before the part of the log it covers.
         if old.as_deref() != Some(bytes.as_slice()) {
+            // Under a record: the new digest first, so a stop here leaves
+            // a copy the record or this pass vouches for.
+            if let Some(pending) = &self.pending {
+                pending.add(&rel, rec::file_digest(&bytes))?;
+            }
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent).map_err(io("creating a backup directory"))?;
             }
             nfs::write_atomic(&to, &bytes)?;
         }
+        self.written(&rel, rec::file_digest(&bytes));
         if !self.items.iter().any(|(_, r)| *r == rel) {
             self.items.push((ITEM_KEYS, rel));
         }
@@ -834,12 +880,14 @@ impl BackupSink for Sink<'_> {
         }
         let rel = relative(self.root, dir)?;
         let dump = CommitLog::open(&under(&self.base, &format!("{rel}.dump")))?;
+        let mut digest = rec::DumpDigest::new();
         {
             span!("bk.dump.write");
             let mut pace = Pace::new(self.rate, self.kept.clone());
             for (key, value) in pairs {
                 let pair = encode_pair(&key, &value)?;
                 dump.append(&pair)?;
+                digest.add(&pair);
                 pace.wrote(pair.len() as u64);
             }
             #[cfg(test)]
@@ -849,12 +897,42 @@ impl BackupSink for Sink<'_> {
             span!("bk.dump.sync");
             dump.sync()?;
         }
+        self.written(&rel, digest.finish());
         self.items.push((ITEM_STORE, rel));
         Ok(())
     }
 }
 
 /// The sequence number of a log record (it follows the two-byte format).
+/// At the first open of a database restored to the latest point its
+/// backup's record covers: the log in `log_dir` holds the records the
+/// restore wrote, which end at the record's end and give its chain digest
+/// (checked under the key with `restored`). A log changed since (a record
+/// emptied, one added) is refused. A log that ends before the record's end
+/// is a restore to an earlier point, whose records the record does not
+/// cover one by one: not checked here.
+pub(crate) fn check_restored_log(restored: &rec::Restored, log_dir: &Path) -> Result<()> {
+    let log = CommitLog::open(log_dir)?;
+    let mut chain = [0u8; 32];
+    let mut last = None;
+    log.replay(|at, bytes| {
+        last = Some(seq_of(bytes, at)?);
+        chain = rec::chain(&chain, bytes);
+        Ok(())
+    })?;
+    let changed = || {
+        Error::corrupt(
+            "the restored database's log (not the one its backup's record names)",
+            last.unwrap_or(0),
+        )
+    };
+    match last {
+        Some(last) if last > restored.end => Err(changed()),
+        Some(last) if last == restored.end && chain != restored.chain => Err(changed()),
+        _ => Ok(()),
+    }
+}
+
 fn seq_of(bytes: &[u8], at: u64) -> Result<Seq> {
     bytes
         .get(2..10)
@@ -906,6 +984,9 @@ pub(crate) fn backup(
         ));
     }
     let key_check = root.join("auth").join(crate::core::keys::CHECK_FILE);
+    // The key of the backup's record: none in a build that keeps no state
+    // record (no engine holds a key).
+    let record_key = core.state_record().map(|r| r.backup_key());
     let Some(manifest) = existing else {
         let result = first_backup(core, engines, root, to, &key_check, report);
         if result.is_err() {
@@ -922,6 +1003,17 @@ pub(crate) fn backup(
     // leaves the directory as it was.
     let sealed = sealed_base(&manifest.items);
     let head = (manifest.base, manifest.from, manifest.holds_key);
+    // A backup of another database (or from before a re-key) is refused
+    // as before, ahead of its record, which this database's key does not
+    // check.
+    same_keys(to, &key_check)?;
+    // Under the backup's record, before anything is written: the record,
+    // the manifest, and every file the manifest names are ones a pass of
+    // this database wrote.
+    let mut prior = match &record_key {
+        Some(key) => Some(start_pass(to, key)?),
+        None => None,
+    };
     let mut sink = Sink {
         root,
         base: to.join(BASE),
@@ -933,6 +1025,8 @@ pub(crate) fn backup(
         damaged: Vec::new(),
         pass: crate::engine::KeysPass::Scan,
         began_sealed: Some(was_sealed),
+        pending: None,
+        dumps: Vec::new(),
     };
     let mut failed = None;
     engines.each(&mut |engine| {
@@ -949,6 +1043,27 @@ pub(crate) fn backup(
     // Nothing else writes to the archive while the lock is held.
     let archive = CommitLog::open(&to.join(ARCHIVE))?;
     let (seq, bytes) = last_record(&archive)?.ok_or_else(|| Error::corrupt("the backup log", 0))?;
+    if let (Some(prior), Some(key)) = (&prior, &record_key) {
+        // Records past the record's end: a pass that stopped, or one by a
+        // version before 0.9.57. Taken only as the live log's own.
+        match seq.cmp(&prior.end) {
+            std::cmp::Ordering::Greater => past_end_is_live(core, &archive, prior)?,
+            std::cmp::Ordering::Less => {
+                return Err(Error::corrupt(
+                    "the backup log (shorter than its record)",
+                    seq,
+                ));
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        sink.pending = Some(PendingWriter {
+            dir: to.to_path_buf(),
+            key: key.clone(),
+            base: manifest.base,
+            from: manifest.from,
+            pass: prior.pass + 1,
+        });
+    }
     // Keep the log from the archive's last record on: a checkpoint during
     // the passes below cannot cut what the backup continues from. Taken
     // with checkpoints held off; a log already past it fails below.
@@ -991,12 +1106,28 @@ pub(crate) fn backup(
         if moved() {
             return Err(sealed_changed());
         }
-        name_new_keys(to, head, &sink.items, &mut named)?;
+        name_new_keys(to, head, &sink.items, &mut named, sink.pending.as_ref())?;
         // A stop here leaves key files ahead of the log: they cover it.
         crash_point!();
         step(Step::AfterKeys(n))?;
         copy_durable(core, &archive, &mut tail, durable, sealed)?;
         archive.sync()?;
+        // Under a record: one for what this pass copied, so a backup that
+        // stops later restores to here. Cost: a small write and sync, and
+        // a read of the key files and of the records just copied.
+        if let (Some(prior), Some(key), Some(pending)) =
+            (prior.as_mut(), &record_key, sink.pending.as_mut())
+        {
+            record_pass(
+                to,
+                key,
+                prior,
+                head,
+                (&sink.items, &sink.dumps),
+                &archive,
+                pending,
+            )?;
+        }
         crash_point!();
         step(Step::AfterLog(n))?;
     }
@@ -1006,6 +1137,7 @@ pub(crate) fn backup(
     let mut steps = HoldSteps::default();
     let frozen = core.freeze()?;
     steps.freeze = lap.take();
+    steps.in_flight = frozen.in_flight();
     let last = frozen.last();
     step(Step::Frozen)?;
     same_keys(to, &key_check)?;
@@ -1020,7 +1152,7 @@ pub(crate) fn backup(
     copy_keys(engines, &mut sink)?;
     // A realm made since the last pass: named before the tail that holds
     // it, with writes held. Cost: one manifest write and sync, only then.
-    name_new_keys(to, head, &sink.items, &mut named)?;
+    name_new_keys(to, head, &sink.items, &mut named, sink.pending.as_ref())?;
     steps.keys = lap.take();
     crash_point!();
     step(Step::FrozenKeys)?;
@@ -1043,7 +1175,20 @@ pub(crate) fn backup(
     // Only this backup writes the archive (it holds the directory's
     // lock), so its end is checked after writes go on again.
     ends_at(&archive, last.max(tail.seq))?;
-    nfs::write_atomic(&to.join(MANIFEST), &next.encode()?)?;
+    match (prior.as_mut(), &record_key, sink.pending.as_mut()) {
+        (Some(prior), Some(key), Some(pending)) => {
+            record_pass(
+                to,
+                key,
+                prior,
+                head,
+                (&next.items, &sink.dumps),
+                &archive,
+                pending,
+            )?;
+        }
+        _ => nfs::write_atomic(&to.join(MANIFEST), &next.encode()?)?,
+    }
     Ok(BackupInfo {
         position: Position(last.max(tail.seq)),
         base: Position(manifest.base),
@@ -1064,6 +1209,7 @@ fn name_new_keys(
     head: (Seq, Seq, bool),
     items: &[(u8, String)],
     named: &mut usize,
+    pending: Option<&PendingWriter>,
 ) -> Result<()> {
     if items.len() == *named {
         return Ok(());
@@ -1075,9 +1221,260 @@ fn name_new_keys(
         holds_key,
         items: items.to_vec(),
     };
-    nfs::write_atomic(&to.join(MANIFEST), &now.encode()?)?;
+    let bytes = now.encode()?;
+    if let Some(pending) = pending {
+        pending.add(rec::MANIFEST_ITEM, rec::file_digest(&bytes))?;
+    }
+    nfs::write_atomic(&to.join(MANIFEST), &bytes)?;
     *named = items.len();
     Ok(())
+}
+
+/// What a restore names when the backup's copy of `rel` is not the one its
+/// record names: the file, and the way to restore the rest.
+fn changed_file(rel: &str) -> &'static str {
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    match name {
+        "account-keys" => {
+            "the backup's copy of an account-keys file (not the one its record names: \
+             one flipped bit is enough; restore_unauthenticated restores the rest, from a \
+             copy you trust)"
+        }
+        crate::core::keys::KEY_FILE => {
+            "the backup's copy of a keys file (not the one its record names; \
+             restore_unauthenticated restores the rest, from a copy you trust)"
+        }
+        crate::core::keys::CHECK_FILE => {
+            "the backup's copy of a key.check file (not the one its record names; \
+             restore_unauthenticated restores the rest, from a copy you trust)"
+        }
+        crate::core::keys::RING_FILE => {
+            "the backup's copy of a keyring file (not the one its record names; \
+             restore_unauthenticated restores the rest, from a copy you trust)"
+        }
+        crate::core::keys::ID_FILE => {
+            "the backup's copy of the database id (not the one its record names; \
+             restore_unauthenticated restores the rest, from a copy you trust)"
+        }
+        _ => {
+            "a backup file (not the one its record names; restore_unauthenticated \
+             restores the rest, from a copy you trust)"
+        }
+    }
+}
+
+/// Before a later pass under a backup's record writes anything: the record
+/// and the pending digests of the next pass pass their MACs, and the
+/// manifest and every file it names (but the dumps, which no pass
+/// rewrites) equal the record or a pending digest. A backup without a
+/// record was started before 0.9.57; one whose files differ was extended
+/// by a version before 0.9.57 (or changed without the key).
+fn start_pass(to: &Path, key: &[u8; 32]) -> Result<Record> {
+    let (record, bytes) = Record::read(to)?.ok_or(Error::BackupBeforeAuthentication)?;
+    Record::check(&bytes, key)?;
+    let (pending, _) = rec::read_pending(to)?;
+    rec::check_pending(key, &record, &pending)?;
+    let extended = || Error::BackupExtendedByOlderVersion {
+        position: Position(record.end),
+    };
+    let manifest = nfs::read_optional(&to.join(MANIFEST))?.ok_or_else(extended)?;
+    if !rec::accepts(
+        &record,
+        &pending,
+        rec::MANIFEST_ITEM,
+        &rec::file_digest(&manifest),
+    ) {
+        return Err(extended());
+    }
+    let manifest = Manifest::decode(&manifest)?;
+    if manifest.base != record.base || manifest.from != record.from {
+        return Err(extended());
+    }
+    let base = to.join(BASE);
+    for (kind, rel) in &manifest.items {
+        if *kind == ITEM_STORE {
+            if record.digest_of(rel).is_none() {
+                return Err(extended());
+            }
+            continue;
+        }
+        let bytes = nfs::read_optional(&under(&base, rel))?.ok_or_else(extended)?;
+        if !rec::accepts(&record, &pending, rel, &rec::file_digest(&bytes)) {
+            return Err(extended());
+        }
+    }
+    Ok(record)
+}
+
+/// The backup log's records past the end `record` covers, each equal to
+/// the live log's record of the same number: copied from this database by
+/// a pass that stopped, or by a version before 0.9.57. Cost: a read of
+/// those records and of the live log up to them, only when there are any.
+fn past_end_is_live(core: &Core, archive: &CommitLog, record: &Record) -> Result<()> {
+    let extended = || Error::BackupExtendedByOlderVersion {
+        position: Position(record.end),
+    };
+    let mut past: Vec<[u8; 32]> = Vec::new();
+    let mut next = record.end + 1;
+    archive.replay_from(record.end_at, |at, bytes| {
+        let seq = seq_of(bytes, at)?;
+        if seq <= record.end {
+            return Ok(());
+        }
+        if seq != next {
+            return Err(Error::corrupt("the backup log sequence", seq));
+        }
+        past.push(rec::file_digest(bytes));
+        next += 1;
+        Ok(())
+    })?;
+    let mut matched = 0usize;
+    let mut differs = false;
+    let mut stopped = false;
+    let read = core.records(|at, bytes| {
+        let seq = seq_of(bytes, at)?;
+        if seq > record.end {
+            match usize::try_from(seq - record.end - 1)
+                .ok()
+                .and_then(|i| past.get(i))
+            {
+                Some(digest) if *digest == rec::file_digest(bytes) => matched += 1,
+                Some(_) => {
+                    differs = true;
+                    return Err(extended());
+                }
+                None => {
+                    stopped = true;
+                    return Err(Error::invalid("backup", "stop"));
+                }
+            }
+        }
+        Ok(())
+    });
+    if differs {
+        return Err(extended());
+    }
+    // The live log not read to its end, for any other reason than having
+    // seen enough, answers for itself.
+    if !stopped {
+        read?;
+    }
+    if matched != past.len() {
+        return Err(extended());
+    }
+    Ok(())
+}
+
+/// Under a record, after a pass of a later backup synced its log: the
+/// manifest with `items` (under a pending digest when it changes), then a
+/// record for all of it, then the pending digests go and the next ones
+/// are for the pass after.
+// The items and the digests written for them go together.
+#[allow(clippy::type_complexity)]
+fn record_pass(
+    to: &Path,
+    key: &[u8; 32],
+    prior: &mut Record,
+    head: (Seq, Seq, bool),
+    (items, written): (&[(u8, String)], &[(String, [u8; 32])]),
+    archive: &CommitLog,
+    pending: &mut PendingWriter,
+) -> Result<()> {
+    let (base, from, holds_key) = head;
+    let manifest = Manifest {
+        base,
+        from,
+        holds_key,
+        items: items.to_vec(),
+    };
+    let bytes = manifest.encode()?;
+    if nfs::read_optional(&to.join(MANIFEST))?.as_deref() != Some(bytes.as_slice()) {
+        pending.add(rec::MANIFEST_ITEM, rec::file_digest(&bytes))?;
+        nfs::write_atomic(&to.join(MANIFEST), &bytes)?;
+    }
+    *prior = finish_record(to, key, Some(prior), &manifest, &bytes, archive, written)?;
+    pending.pass = prior.pass + 1;
+    rec::clear_pending(to)
+}
+
+/// Write the backup's record for the pass that just finished: the digest
+/// of the manifest's bytes, of every file it names as this process wrote
+/// it, or else as the backup holds it (a dump: as written, or as the
+/// record before had it), and the chain
+/// over the backup log from the record before (or its start) to its end.
+/// Cost: a read of the small files and of the log records this pass
+/// added; for a dump written by the auth process of split auth, a read of
+/// the dump.
+fn finish_record(
+    to: &Path,
+    key: &[u8; 32],
+    prior: Option<&Record>,
+    manifest: &Manifest,
+    manifest_bytes: &[u8],
+    archive: &CommitLog,
+    dumps: &[(String, [u8; 32])],
+) -> Result<Record> {
+    let base = to.join(BASE);
+    let mut items = Vec::with_capacity(manifest.items.len());
+    for (kind, rel) in &manifest.items {
+        let written = dumps.iter().find(|(r, _)| r == rel).map(|(_, d)| *d);
+        let digest = if let (Some(digest), false) = (written, *kind == ITEM_STORE) {
+            digest
+        } else if *kind == ITEM_STORE {
+            match written.or_else(|| prior.and_then(|p| p.digest_of(rel))) {
+                Some(digest) => digest,
+                None => {
+                    let dump =
+                        DumpLog::open(&under(&base, &format!("{rel}.dump")), dump_name(rel))?;
+                    let mut digest = rec::DumpDigest::new();
+                    dump.replay(|_, bytes| {
+                        digest.add(bytes);
+                        Ok(())
+                    })?;
+                    digest.finish()
+                }
+            }
+        } else {
+            let bytes = nfs::read_optional(&under(&base, rel))?
+                .ok_or_else(|| Error::corrupt("a backup file (missing)", 0))?;
+            rec::file_digest(&bytes)
+        };
+        items.push((*kind, rel.clone(), digest));
+    }
+    let (mut end, mut end_at, mut chain) =
+        prior.map_or((0, 0, [0; 32]), |p| (p.end, p.end_at, p.chain));
+    let mut started = prior.is_some();
+    let mut step = |at: u64, bytes: &[u8]| -> Result<()> {
+        let seq = seq_of(bytes, at)?;
+        if started && seq <= end {
+            return Ok(());
+        }
+        let expected = if started { end + 1 } else { manifest.from };
+        if seq != expected {
+            return Err(Error::corrupt("the backup log sequence", seq));
+        }
+        started = true;
+        chain = rec::chain(&chain, bytes);
+        end = seq;
+        end_at = at;
+        Ok(())
+    };
+    match prior {
+        Some(p) => archive.replay_from(p.end_at, &mut step)?,
+        None => archive.replay(&mut step)?,
+    }
+    let record = Record {
+        pass: prior.map_or(1, |p| p.pass + 1),
+        base: manifest.base,
+        from: manifest.from,
+        manifest: rec::file_digest(manifest_bytes),
+        end,
+        end_at,
+        chain,
+        items,
+    };
+    record.write(to, key)?;
+    Ok(record)
 }
 
 /// Copy every engine's key files into the backup.
@@ -1195,6 +1592,8 @@ fn first_backup(
         damaged: Vec::new(),
         pass: crate::engine::KeysPass::Last,
         began_sealed: None,
+        pending: None,
+        dumps: Vec::new(),
     };
     let key = root.join("auth").join(crate::core::keys::KEY_FILE);
     let holds_key = key.exists();
@@ -1218,6 +1617,8 @@ fn first_backup(
         sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
         sink.file(key_check)?;
         sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
+        // The database id, which the state record and the stores' state bind.
+        sink.file(&root.join("auth").join(crate::core::keys::ID_FILE))?;
         if engines.copies_root_key() {
             sink.file(&key)?;
         }
@@ -1235,7 +1636,7 @@ fn first_backup(
     crash_point!();
     // 2. The base.
     let mut whole: Vec<usize> = Vec::new();
-    let (base, mut held) = {
+    let (base, mut held, in_flight) = {
         span!("bk.2.base");
         let started = Instant::now();
         let frozen = core.freeze()?;
@@ -1245,11 +1646,13 @@ fn first_backup(
             }
         });
         let base = frozen.last();
+        let in_flight = frozen.in_flight();
         drop(frozen);
-        (base, started.elapsed())
+        (base, started.elapsed(), in_flight)
     };
     let mut steps = HoldSteps {
         base: held,
+        in_flight,
         ..HoldSteps::default()
     };
     let dumps = EndDumps { engines, token };
@@ -1309,6 +1712,7 @@ fn first_backup(
     let mut lap = Lap(started);
     let frozen = core.freeze()?;
     steps.freeze = lap.take();
+    steps.in_flight += frozen.in_flight();
     let last = frozen.last();
     same_keys(to, key_check)?;
     if engines.seal_turn() != turn || sealed_mark(root).is_some() != sealed.is_some() {
@@ -1355,7 +1759,13 @@ fn first_backup(
         holds_key,
         items: sink.items,
     };
-    nfs::write_atomic(&to.join(MANIFEST), &manifest.encode()?)?;
+    let bytes = manifest.encode()?;
+    // The record before the manifest: a directory with no manifest is no
+    // backup yet.
+    if let Some(key) = core.state_record().map(|r| r.backup_key()) {
+        let _ = finish_record(to, &key, None, &manifest, &bytes, &archive, &sink.dumps)?;
+    }
+    nfs::write_atomic(&to.join(MANIFEST), &bytes)?;
     Ok(BackupInfo {
         position: Position(last),
         base: Position(base),
@@ -1432,6 +1842,8 @@ fn frozen_first(
         damaged: Vec::new(),
         pass: crate::engine::KeysPass::Last,
         began_sealed: None,
+        pending: None,
+        dumps: Vec::new(),
     };
     // As in `first_backup`: a checkpoint while sealed leaves the session
     // checkpoint as the seal wrote it.
@@ -1441,6 +1853,8 @@ fn frozen_first(
     sink.file(&root.join("core").join(crate::core::catalog::CHECKPOINT))?;
     sink.file(key_check)?;
     sink.file(&root.join("auth").join(crate::core::keys::RING_FILE))?;
+    // The database id, which the state record and the stores' state bind.
+    sink.file(&root.join("auth").join(crate::core::keys::ID_FILE))?;
     let key = root.join("auth").join(crate::core::keys::KEY_FILE);
     let holds_key = key.exists();
     if engines.copies_root_key() {
@@ -1478,7 +1892,11 @@ fn frozen_first(
     // backups out: writes go on while it is written.
     drop(frozen);
     let held = started.elapsed();
-    nfs::write_atomic(&to.join(MANIFEST), &manifest.encode()?)?;
+    let bytes = manifest.encode()?;
+    if let Some(key) = core.state_record().map(|r| r.backup_key()) {
+        let _ = finish_record(to, &key, None, &manifest, &bytes, &archive, &sink.dumps)?;
+    }
+    nfs::write_atomic(&to.join(MANIFEST), &bytes)?;
     Ok(BackupInfo {
         position: Position(last),
         base: Position(last),
@@ -1834,12 +2252,42 @@ pub fn restore(
     into: impl AsRef<Path>,
     point: RestorePoint,
 ) -> Result<Position> {
-    restore_checked(backup.as_ref(), into.as_ref(), point).map_err(Error::at_open)
+    restore_checked(backup.as_ref(), into.as_ref(), point, false).map_err(Error::at_open)
+}
+
+/// Restore a backup with nothing authenticated (0.9.57): one started by a
+/// version before 0.9.57, which carries no record
+/// ([`Error::BackupBeforeAuthentication`]), or one such a version added to
+/// after going back ([`Error::BackupExtendedByOlderVersion`]), to any
+/// commit it holds. Its record, if any, is not read.
+///
+/// Restore only a copy you trust: someone who could write the backup's
+/// files may have changed anything in it that is not plaintext. The
+/// restored database opens with [`Error::BackupBeforeAuthentication`]
+/// until [`reauthenticate`](crate::reauthenticate) accepts it; plaintext
+/// is refused even then. Removing a 0.9.57 backup's record makes it look
+/// like a backup from before 0.9.57: an application that knows which
+/// backups it took after upgrading refuses this path for those.
+///
+/// # Errors
+///
+/// As [`restore`], without the record's checks.
+pub fn restore_unauthenticated(
+    backup: impl AsRef<Path>,
+    into: impl AsRef<Path>,
+    point: RestorePoint,
+) -> Result<Position> {
+    restore_checked(backup.as_ref(), into.as_ref(), point, true).map_err(Error::at_open)
 }
 
 /// [`restore`], where a backup that fails a check is still
 /// [`Error::Corrupt`].
-fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Position> {
+fn restore_checked(
+    backup: &Path,
+    into: &Path,
+    point: RestorePoint,
+    unauthenticated: bool,
+) -> Result<Position> {
     // Not a backup: refused before a lock file is made there.
     if Manifest::read(backup)?.is_none() {
         return Err(Error::invalid("backup", "no backup here"));
@@ -1849,8 +2297,40 @@ fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Po
     // may have written it.
     let _lock = lock_to_read(backup)?;
     restore_locked();
-    let manifest =
-        Manifest::read(backup)?.ok_or_else(|| Error::invalid("backup", "no backup here"))?;
+    let manifest_bytes = nfs::read_optional(&backup.join(MANIFEST))?
+        .ok_or_else(|| Error::invalid("backup", "no backup here"))?;
+    let manifest = Manifest::decode(&manifest_bytes)?;
+    // The backup's record (0.9.57), read without the key: what it vouches
+    // for is compared here, and its MAC checked at the first open.
+    let authenticated = match (Record::read(backup)?, unauthenticated) {
+        (_, true) => None,
+        (Some((record, bytes)), false) => {
+            let (pending, pending_bytes) = rec::read_pending(backup)?;
+            Some((record, bytes, pending, pending_bytes))
+        }
+        // A build that can run auth in its own process without the content
+        // engine keeps no record for such a database (its application
+        // process holds no key), so its backups have none either.
+        (None, false)
+            if cfg!(any(
+                feature = "content",
+                all(feature = "auth", not(feature = "split-auth"))
+            )) =>
+        {
+            return Err(Error::BackupBeforeAuthentication);
+        }
+        (None, false) => None,
+    };
+    let manifest_digest = rec::file_digest(&manifest_bytes);
+    // Answered once the log shows whether a later pass went past the
+    // record.
+    let manifest_named = authenticated
+        .as_ref()
+        .is_none_or(|(record, _, pending, _)| {
+            rec::accepts(record, pending, rec::MANIFEST_ITEM, &manifest_digest)
+                && record.base == manifest.base
+                && record.from == manifest.from
+        });
     if into.exists()
         && fs::read_dir(into)
             .map_err(io("reading the restore directory"))?
@@ -1873,15 +2353,24 @@ fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Po
     // Every archived record: its sequence number, time, and class.
     let archive = CommitLog::open(&backup.join(ARCHIVE))?;
     let mut records: Vec<(Seq, u64, Class)> = Vec::new();
+    // Under a record: the chain digest up to its end, and nothing past it.
+    let covered = authenticated.as_ref().map(|(r, _, _, _)| r.end);
+    let mut chain = [0u8; 32];
+    let mut previous: Option<Seq> = None;
     archive.replay(|at, bytes| {
         let view = record::decode(bytes, at)?;
-        if let Some((seq, _, _)) = records.last() {
+        if let Some(seq) = previous {
             if view.seq != seq + 1 {
                 return Err(Error::corrupt("the backup log sequence", view.seq));
             }
         } else if view.seq != manifest.from {
             return Err(Error::corrupt("the backup log start", view.seq));
         }
+        previous = Some(view.seq);
+        if covered.is_some_and(|end| view.seq > end) {
+            return Ok(());
+        }
+        chain = rec::chain(&chain, bytes);
         records.push((view.seq, view.time_ms, view.class));
         Ok(())
     })?;
@@ -1889,8 +2378,46 @@ fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Po
         .last()
         .map(|(s, _, _)| *s)
         .ok_or_else(|| Error::corrupt("the backup log", 0))?;
+    if let Some((record, _, _, _)) = &authenticated {
+        if last != record.end || chain != record.chain {
+            return Err(Error::corrupt(
+                "the backup log (not the one its record names)",
+                last,
+            ));
+        }
+    }
+    // A file the record does not name, in a backup whose log goes past the
+    // record: a later pass by a version before 0.9.57 (after going back)
+    // rewrote it, or someone made it look so. Refused either way; the
+    // error says which way out there is. Pending entries of the next pass
+    // show a pass of this version stopped there instead: `Corrupt`.
+    let stopped = authenticated
+        .as_ref()
+        .is_some_and(|(record, _, pending, _)| rec::pass_stopped(record, pending));
+    let past_record = !stopped && covered.is_some_and(|end| previous.is_some_and(|l| l > end));
+    let not_named = |what: &'static str| {
+        if past_record {
+            Error::BackupExtendedByOlderVersion {
+                position: Position(last),
+            }
+        } else {
+            Error::corrupt(what, 0)
+        }
+    };
+    if !manifest_named {
+        return Err(not_named(
+            "the backup manifest (not the one its record names)",
+        ));
+    }
     let target = match point {
         RestorePoint::Latest => last,
+        RestorePoint::Position(Position(p))
+            if covered.is_some_and(|end| p > end) && previous.is_some_and(|l| p <= l) =>
+        {
+            return Err(Error::BackupExtendedByOlderVersion {
+                position: Position(last),
+            });
+        }
         RestorePoint::Position(Position(p)) => {
             if p < manifest.base || p > last {
                 return Err(Error::invalid(
@@ -1928,22 +2455,39 @@ fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Po
     }
     nfs::create_dir(into)?;
     let mut dumps = dumps.iter();
+    let mut digests = Vec::with_capacity(manifest.items.len());
     for (kind, rel) in &manifest.items {
-        match *kind {
+        let digest = match *kind {
             ITEM_STORE => {
                 let dump = dumps
                     .next()
                     .ok_or_else(|| Error::corrupt("the backup manifest", 0))?;
-                restore_store(dump, &under(into, rel))?;
+                restore_store(dump, &under(into, rel))?
             }
-            _ => copy_synced(&settled(&under(&base, rel)), &under(into, rel))?,
+            _ => {
+                let from = settled(&under(&base, rel));
+                let bytes = fs::read(&from).map_err(io("reading a backup file"))?;
+                write_synced(&under(into, rel), &bytes)?;
+                rec::file_digest(&bytes)
+            }
+        };
+        if let Some((record, _, pending, _)) = &authenticated {
+            if !rec::accepts(record, pending, rel, &digest) {
+                // Nothing restored stays: the directory was empty.
+                let _ = fs::remove_dir_all(into);
+                return Err(not_named(changed_file(rel)));
+            }
         }
+        digests.push((rel.clone(), digest));
     }
     let log = CommitLog::open(&into.join("core").join("log"))?;
     let reapply_dir = into.join("core").join(REAPPLY);
     let mut reapply: Option<CommitLog> = None;
     archive.replay(|at, bytes| {
         let seq = seq_of(bytes, at)?;
+        if covered.is_some_and(|end| seq > end) {
+            return Ok(());
+        }
         if seq <= target {
             log.append(bytes)?;
         } else if record::decode(bytes, at)?.class == Class::Priority {
@@ -1959,6 +2503,30 @@ fn restore_checked(backup: &Path, into: &Path, point: RestorePoint) -> Result<Po
     log.sync()?;
     if let Some(r) = &reapply {
         r.sync()?;
+    }
+    // What the restore read, for the first open to check under the key;
+    // or the mark of a backup that carried nothing to check.
+    let auth = into.join("auth");
+    nfs::create_dir(&auth)?;
+    match authenticated {
+        Some((record, record_bytes, _, pending_bytes)) => {
+            let restored = rec::Restored {
+                record: record_bytes,
+                pending: pending_bytes,
+                manifest: manifest_digest,
+                items: digests,
+                end: record.end,
+                chain,
+            };
+            nfs::write_atomic(&auth.join(rec::RESTORED_FILE), &restored.encode()?)?;
+        }
+        None if unauthenticated => {
+            nfs::write_atomic(
+                &auth.join(rec::UNAUTHENTICATED_FILE),
+                b"restored unauthenticated",
+            )?;
+        }
+        None => {}
     }
     nfs::sync_names(&into.join("core"))?;
     nfs::sync_names(into)?;
@@ -2053,12 +2621,14 @@ fn reapply_records(
 
 /// Rebuild the store in `dir` from the dump in `dump`.
 #[cfg(any(feature = "auth", feature = "content"))]
-fn restore_store(dump: &DumpLog, dir: &Path) -> Result<()> {
+fn restore_store(dump: &DumpLog, dir: &Path) -> Result<[u8; 32]> {
     nfs::create_dir(dir)?;
     let store = nfs::open_store(dir, lsm_db::LsmConfig::new().secure_delete(true))?;
     let mut batch = lsm_db::Batch::new();
     let mut failed = None;
+    let mut digest = rec::DumpDigest::new();
     dump.replay(|at, bytes| {
+        digest.add(bytes);
         let mut r = Reader::new(bytes, "a store dump record", at);
         let key = r.bytes32()?;
         let value = r.bytes32()?;
@@ -2078,15 +2648,59 @@ fn restore_store(dump: &DumpLog, dir: &Path) -> Result<()> {
         store.write(batch)?;
     }
     store.flush()?;
-    Ok(())
+    Ok(digest.finish())
 }
 
 #[cfg(not(any(feature = "auth", feature = "content")))]
-fn restore_store(_dump: &DumpLog, _dir: &Path) -> Result<()> {
+fn restore_store(_dump: &DumpLog, _dir: &Path) -> Result<[u8; 32]> {
     Err(Error::invalid(
         "backup",
         "holds a store, and this build has no engine to read it",
     ))
+}
+
+/// The digests of every item the backup record in `restored` names, as
+/// they are now under `root` (0.9.57): a file whole, a store by its pairs
+/// in order, as its dump was digested. Read at the first open after a
+/// restore, before any store opens: a genuine restore leaves exactly what
+/// it read, so an `auth/restored` file planted beside other files does not
+/// vouch for them. A missing item gives a digest of zeros, which matches
+/// nothing.
+pub(crate) fn live_digests(
+    root: &Path,
+    restored: &rec::Restored,
+) -> Result<Vec<(String, [u8; 32])>> {
+    let record = Record::decode(&restored.record)?;
+    let mut out = Vec::with_capacity(record.items.len());
+    for (kind, rel, _) in &record.items {
+        let path = under(root, rel);
+        let digest = match *kind {
+            ITEM_STORE => store_digest(&path)?,
+            _ => nfs::read_optional(&path)?.map_or([0; 32], |b| rec::file_digest(&b)),
+        };
+        out.push((rel.clone(), digest));
+    }
+    Ok(out)
+}
+
+/// The digest of the store at `dir`, over its pairs in order as a dump
+/// writes them.
+#[cfg(any(feature = "auth", feature = "content"))]
+fn store_digest(dir: &Path) -> Result<[u8; 32]> {
+    if !dir.is_dir() {
+        return Ok([0; 32]);
+    }
+    let store = nfs::open_store(dir, lsm_db::LsmConfig::new().secure_delete(true))?;
+    let mut digest = rec::DumpDigest::new();
+    for (key, value) in store.scan(..)? {
+        digest.add(&encode_pair(&key, &value)?);
+    }
+    Ok(digest.finish())
+}
+
+#[cfg(not(any(feature = "auth", feature = "content")))]
+fn store_digest(_dir: &Path) -> Result<[u8; 32]> {
+    Ok([0; 32])
 }
 
 /// The name of the store a dump at `rel` holds, for an error.
@@ -2619,7 +3233,7 @@ mod tests {
             .put(crate::Entity::new("page").path("/since"))
             .unwrap();
         let since = db.position();
-        let (ask, asked) = mpsc::channel::<()>();
+        let (ask, asked) = std::sync::mpsc::channel::<()>();
         let (done, acked) = mpsc::channel::<()>();
         TEST_BEFORE_TAIL.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
@@ -2679,7 +3293,7 @@ mod tests {
         let (db, _) = seeded(&root, 300);
         for (n, to) in ["sealed-during", "unsealed-during"].into_iter().enumerate() {
             let to = root.join(to);
-            let (ask, asked) = mpsc::channel::<()>();
+            let (ask, asked) = std::sync::mpsc::channel::<()>();
             let (done, acked) = mpsc::channel::<()>();
             let mut fired = false;
             crate::engine::dump_hook::set(&root, move |_| {
@@ -2737,7 +3351,7 @@ mod tests {
         let (db, _) = seeded(&root, 100);
         let to = root.join("backup");
         for round in 0..2 {
-            let (ask, asked) = mpsc::channel::<()>();
+            let (ask, asked) = std::sync::mpsc::channel::<()>();
             let (done, acked) = mpsc::channel::<()>();
             TEST_BEFORE_TAIL.with(|cell| {
                 *cell.borrow_mut() = Some(Box::new(move || {
@@ -2980,7 +3594,7 @@ mod tests {
         let _ = db.backup(&to).unwrap();
         let mut more = Vec::new();
         job(&db, 1, &changes, &mut more);
-        let (ask, asked) = mpsc::channel::<()>();
+        let (ask, asked) = std::sync::mpsc::channel::<()>();
         let (done, acked) = mpsc::channel::<()>();
         TEST_BEFORE_TAIL.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
@@ -3204,8 +3818,16 @@ mod tests {
                 // slot whole.
                 let clean = case.join("clean");
                 copy_tree(&to, &clean);
+                // The record takes it (to its end, which a stop between the
+                // last log sync and the record leaves at the pass before).
+                let _ = restore(&clean, case.join("checked"), RestorePoint::Latest).unwrap();
+                // What the whole log holds, as the replay below reads it.
+                for file in [rec::RECORD_FILE, rec::PENDING_FILE] {
+                    rec::remove_synced(&clean.join(file)).unwrap();
+                }
                 let latest = case.join("latest");
-                let _ = restore(&clean, &latest, RestorePoint::Latest).unwrap();
+                let _ = restore_unauthenticated(&clean, &latest, RestorePoint::Latest).unwrap();
+                let _ = crate::reauthenticate(&latest, crate::Keys::default()).unwrap();
                 let (in_log, changed_in_log) = {
                     let db = crate::open(&latest).unwrap();
                     let changed_in_log = changed.is_none_or(|at| db.position() >= at);
@@ -3225,7 +3847,7 @@ mod tests {
                 bytes[16 + slot * 96 + 50] ^= 1;
                 fs::write(&copy, bytes).unwrap();
                 let back = case.join("back");
-                let _ = restore(&to, &back, RestorePoint::Position(point)).unwrap();
+                let opened = rec::open_changed_backup(&to, &back, RestorePoint::Position(point));
                 // A refusal is right when the log holds the ban, or holds the
                 // new password and not the erasure.
                 let must_refuse = if erase {
@@ -3233,7 +3855,7 @@ mod tests {
                 } else {
                     in_log
                 };
-                let right = match crate::open(&back) {
+                let right = match opened {
                     Err(Error::RestoreRefused { account, .. }) => {
                         refusals += 1;
                         account == ann && must_refuse
@@ -3913,5 +4535,72 @@ mod tests {
         assert!(next.incremental());
         drop(db);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A first backup that runs when a re-key starts: the re-key waits for
+    /// it, and the backup restores under the key it was taken with, never
+    /// the new one. The next backup into the same directory, after the
+    /// re-key, leaves a backup that restores under one key or the other.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_first_backup_running_when_a_rekey_starts_holds_it_until_it_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = temp_dir();
+        let (live, to) = (root.join("live"), root.join("backup"));
+        let key = |k: u8| crate::Keys::secret(&mut [k; 32]);
+        let db = crate::Database::builder(&live)
+            .keys(key(61))
+            .open()
+            .unwrap();
+        let _ = db
+            .auth()
+            .sign_up("ann@example.com", "the account's own password")
+            .unwrap();
+        let rekeyed = std::sync::Arc::new(AtomicBool::new(false));
+        let waited = std::sync::Arc::new(AtomicBool::new(false));
+        let (ask, asked) = std::sync::mpsc::channel::<()>();
+        {
+            let (rekeyed, waited) = (rekeyed.clone(), waited.clone());
+            TEST_BEFORE_TAIL.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    ask.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    waited.store(!rekeyed.load(Ordering::Acquire), Ordering::Release);
+                }));
+            });
+        }
+        let backed_up = std::thread::scope(|scope| {
+            let db = &db;
+            let rekeyed = &rekeyed;
+            let rekey = scope.spawn(move || {
+                asked.recv().unwrap();
+                db.rekey(key(62)).unwrap();
+                rekeyed.store(true, Ordering::Release);
+            });
+            let result = db.backup(&to);
+            TEST_BEFORE_TAIL.with(|cell| drop(cell.borrow_mut().take()));
+            rekey.join().unwrap();
+            result
+        });
+        assert!(backed_up.is_ok(), "{backed_up:?}");
+        assert!(waited.load(Ordering::Acquire), "the re-key did not wait");
+        assert_eq!(db.key_status().unwrap().generation(), 1);
+        let opens = |name: &str, k: u8| {
+            let into = root.join(name);
+            crate::restore(&to, &into, crate::RestorePoint::Latest).unwrap();
+            crate::Database::builder(&into).keys(key(k)).open().is_ok()
+        };
+        assert!(!opens("first-new", 62));
+        assert!(opens("first-old", 61));
+        let _ = db
+            .auth()
+            .sign_up("bob@example.com", "the account's own password")
+            .unwrap();
+        let again = db.backup(&to);
+        let (old, new) = (opens("next-old", 61), opens("next-new", 62));
+        assert!(old != new, "{again:?}: old {old}, new {new}");
+        assert_eq!(new, again.is_ok(), "{again:?}");
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
     }
 }

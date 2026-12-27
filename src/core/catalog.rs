@@ -13,13 +13,14 @@
 use std::{
     borrow::Cow,
     path::PathBuf,
-    sync::{PoisonError, RwLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
 };
 
 use super::{
     codec::{Reader, Writer},
     fs,
     record::{Section, Seq},
+    state::{StateRecord, catalog_digest},
 };
 use crate::{
     engine::{Conflict, Engine, EngineId, Staged},
@@ -185,6 +186,11 @@ pub(crate) struct SwitchBackup {
 pub(crate) struct Catalog {
     path: PathBuf,
     state: RwLock<State>,
+    /// The digest of the checkpoint on disk; `None` before the first.
+    digest: Mutex<Option<[u8; 32]>>,
+    /// The state record, told of each new checkpoint before and after it
+    /// replaces the old one.
+    record: OnceLock<Arc<StateRecord>>,
 }
 
 impl Catalog {
@@ -192,14 +198,26 @@ impl Catalog {
     /// file does not exist.
     pub(crate) fn open(core_dir: &std::path::Path) -> Result<Self> {
         let path = core_dir.join(CHECKPOINT);
-        let state = match fs::read_optional(&path)? {
-            Some(bytes) => decode_checkpoint(&bytes)?,
-            None => State::default(),
+        let (state, digest) = match fs::read_optional(&path)? {
+            Some(bytes) => (decode_checkpoint(&bytes)?, Some(catalog_digest(&bytes))),
+            None => (State::default(), None),
         };
         Ok(Catalog {
             path,
             state: RwLock::new(state),
+            digest: Mutex::new(digest),
+            record: OnceLock::new(),
         })
+    }
+
+    /// The digest of the checkpoint on disk; `None` before the first.
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        *self.digest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// From now on, tell `record` of each new checkpoint.
+    pub(crate) fn set_record(&self, record: Arc<StateRecord>) {
+        let _ = self.record.set(record);
     }
 
     /// True when no checkpoint was ever written.
@@ -462,8 +480,17 @@ impl Engine for Catalog {
             sealed_audit_from,
             value_files_backup.as_ref(),
         )?;
+        let digest = catalog_digest(&bytes);
+        if let Some(record) = self.record.get() {
+            record.catalog_next(digest)?;
+        }
         crash_point!();
         fs::write_atomic(&self.path, &bytes)?;
+        crash_point!();
+        if let Some(record) = self.record.get() {
+            record.catalog_written(digest)?;
+        }
+        *self.digest.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
         state.collections = next;
         state.features = features;
         state.sealed_audit_from = sealed_audit_from;

@@ -77,8 +77,19 @@ struct Host {
     /// The password-hashing slots every realm here shares.
     hashing: Arc<crate::auth::Hashing>,
     hosting: Mutex<()>,
+    /// A re-key prepared and not switched yet.
+    rekeying: Mutex<Option<crate::auth::rekey::Prepared>>,
+    /// A re-key made ready and not prepared yet.
+    ready: Mutex<Option<crate::auth::rekey::Ready>>,
     _lock: DirLock,
 }
+
+/// What preparing a re-key returns: the next generation's content keys.
+#[cfg(feature = "content")]
+type NextContent = crate::core::content_keys::ContentRoot;
+/// Without the content engine there are none.
+#[cfg(not(feature = "content"))]
+type NextContent = ();
 
 /// The largest audit export the auth process sends: one frame holds it.
 /// About 200,000 events of 80 bytes.
@@ -114,6 +125,22 @@ impl Host {
         fs::create_dir(&auth_dir)?;
         let lock = crate::auth::lock_auth(&auth_dir)?;
         let root = keys::root_key(&keys, &auth_dir, new_database)?;
+        // A re-key a version before 0.9.57 began and did not finish, as
+        // the application process checks it without split auth (see
+        // `KeyRing::begun_by_an_earlier_version`).
+        if !new_database
+            && root
+                .ring
+                .as_ref()
+                .is_some_and(keys::KeyRing::begun_by_an_earlier_version)
+        {
+            return Err(Error::RekeyUnfinished { replica: false });
+        }
+        // A replica's directory in its own re-key still holds the previous
+        // seal keys: the auth process never opens a replica, nor accepts.
+        if root.ring.as_ref().is_some_and(|ring| ring.replica) {
+            return Err(Error::RekeyUnfinished { replica: true });
+        }
         #[cfg(feature = "content")]
         let content = crate::core::content_keys::ContentRoot::of(&root);
         // Sealed: the key is checked above, then dropped.
@@ -143,6 +170,8 @@ impl Host {
             realms: [const { OnceLock::new() }; MAX_REALMS],
             hashing,
             hosting: Mutex::new(()),
+            rekeying: Mutex::new(None),
+            ready: Mutex::new(None),
             _lock: lock,
         })
     }
@@ -260,22 +289,85 @@ impl Host {
         Ok(())
     }
 
-    /// Re-key every realm under the root key from `keys`, with the
-    /// application process's `spaces` keys in the key ring beside the
-    /// realms'.
-    fn rekey(&self, keys: &Keys, spaces: Vec<(u32, crate::core::keys::Retiring)>) -> Result<()> {
+    /// Prepare a re-key of every realm under the root key from `keys`, with
+    /// the application process's `spaces` keys in the key ring beside the
+    /// realms', and `switched` as the switch position. Returns the next
+    /// generation's content keys.
+    fn rekey_ready(&self, keys: &Keys) -> Result<()> {
         let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         if self.sealed.load(Ordering::Acquire) {
             return Err(Error::Sealed);
         }
-        crate::auth::rekey::rekey(
+        let mut rekeying = self.rekeying.lock().unwrap_or_else(PoisonError::into_inner);
+        if rekeying.take().is_some() {
+            crate::auth::rekey::drop_prepared(&|f| self.each(f))?;
+        }
+        drop(rekeying);
+        let ready = crate::auth::rekey::ready(
             &self.dir.join("auth"),
             &self.root,
             &self.keys,
             keys,
             &|f| self.each(f),
+        )?;
+        *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(ready);
+        Ok(())
+    }
+
+    /// Prepare the re-key made ready, with the application process's
+    /// `spaces` keys in the key ring beside the realms', and `switched` as
+    /// the switch position. Returns the next generation's content keys.
+    fn rekey_prepare(
+        &self,
+        spaces: Vec<(u32, crate::core::keys::Retiring)>,
+        switched: crate::core::record::Seq,
+    ) -> Result<NextContent> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(Error::Sealed);
+        }
+        let mut rekeying = self.rekeying.lock().unwrap_or_else(PoisonError::into_inner);
+        if rekeying.take().is_some() {
+            crate::auth::rekey::drop_prepared(&|f| self.each(f))?;
+        }
+        let ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Error::invalid("keys", "no re-key ready"))?;
+        let prepared = crate::auth::rekey::prepare(
+            &self.root,
+            ready,
+            &|f| self.each(f),
             crate::replica::KEY_LABEL,
             spaces,
+            switched,
+        )?;
+        #[cfg(feature = "content")]
+        let content = crate::core::content_keys::ContentRoot::of(prepared.next());
+        #[cfg(not(feature = "content"))]
+        let content = ();
+        *rekeying = Some(prepared);
+        Ok(content)
+    }
+
+    /// The prepared re-key's switch: the key ring, every realm's next
+    /// generation's files in place, then a pass seals the stores again.
+    fn rekey_switch(&self) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        let prepared = self
+            .rekeying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| Error::invalid("keys", "no re-key prepared"))?;
+        crate::auth::rekey::switch(
+            &self.dir.join("auth"),
+            &self.root,
+            &self.keys,
+            prepared,
+            &|f| self.each(f),
         )?;
         #[cfg(feature = "content")]
         if let Some(root) = self
@@ -291,6 +383,24 @@ impl Host {
         crate::auth::rekey::reseal(&|f| self.each(f))
     }
 
+    /// The prepared re-key will not switch: what it prepared goes.
+    fn rekey_drop(&self) -> Result<()> {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        drop(
+            self.rekeying
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        crate::auth::rekey::drop_prepared(&|f| self.each(f))
+    }
+
     /// Retire the previous key generation when nothing is under it, in the
     /// realms and, as `spaces_ready` says, in the spaces. True when it did.
     fn retire(&self, floor: crate::core::record::Seq, spaces_ready: bool) -> Result<bool> {
@@ -302,6 +412,8 @@ impl Host {
             false,
             &|f| self.each(f),
             spaces_ready,
+            // The application process counted its spaces before it asked.
+            &|| Ok(false),
         )?;
         #[cfg(feature = "content")]
         if retired {
@@ -488,23 +600,34 @@ impl<'h> State<'h> {
             op::SEAL_BEGIN => return self.host.seal_begin(),
             op::SEAL_FINISH => return self.host.seal_finish(),
             op::UNSEAL => return self.host.unseal(),
-            op::REKEY => {
+            op::REKEY_READY => {
                 let kind = r.u8()?;
                 let name = if kind == 1 { None } else { Some(get_str(r)?) };
                 let keys = Keys::from_wire(kind, name)?;
+                r.finish()?;
+                return self.host.rekey_ready(&keys);
+            }
+            op::REKEY => {
                 #[cfg(feature = "content")]
                 let spaces = crate::core::content_keys::get_retiring(r)?;
                 #[cfg(not(feature = "content"))]
                 let spaces = Vec::new();
+                let switched = r.u64()?;
                 r.finish()?;
-                self.host.rekey(&keys, spaces)?;
+                let next = self.host.rekey_prepare(spaces, switched)?;
                 #[cfg(feature = "content")]
-                self.host
-                    .content
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .put(w)?;
+                next.put(w)?;
+                #[cfg(not(feature = "content"))]
+                let () = next;
                 return Ok(());
+            }
+            op::REKEY_SWITCH => {
+                r.finish()?;
+                return self.host.rekey_switch();
+            }
+            op::REKEY_DROP => {
+                r.finish()?;
+                return self.host.rekey_drop();
             }
             op::RETIRE => {
                 let floor = r.u64()?;
@@ -549,6 +672,7 @@ impl<'h> State<'h> {
                 }
             }
             op::DURABLE => w.u64(engine.durable_through()),
+            op::STATE_FACT => w.u64(engine.state_fact().map_or(0, |(_, fact)| fact.floor)),
             op::CHECKPOINT => w.u64(engine.checkpoint(r.u64()?)?),
             op::RECLAIM => engine.reclaim(r.u64()?),
             op::COMPACT => engine.compact()?,
@@ -556,6 +680,7 @@ impl<'h> State<'h> {
                 let root = PathBuf::from(get_str(r)?);
                 let base = PathBuf::from(get_str(r)?);
                 let keys_only = get_bool(r)?;
+                let dir = base.parent().map(std::path::Path::to_path_buf);
                 let mut sink = crate::backup::Sink::new(&root, base, keys_only);
                 sink.pass = crate::engine::KeysPass::from_byte(r.u8()?)?;
                 sink.began_sealed = match r.u8()? {
@@ -564,6 +689,33 @@ impl<'h> State<'h> {
                     2 => Some(true),
                     _ => return Err(Error::corrupt("a backup message", 0)),
                 };
+                // Protocol 6: under the backup's record, a key file's new
+                // digest goes ahead of it, under the key this process
+                // holds.
+                let (pass, base_seq, from) = (r.u64()?, r.u64()?, r.u64()?);
+                #[cfg(not(feature = "content"))]
+                let _ = (pass, base_seq, from);
+                #[cfg(feature = "content")]
+                if pass > 0 {
+                    let dir = dir
+                        .clone()
+                        .ok_or_else(|| Error::corrupt("a backup message", 0))?;
+                    let id = keys::read_id(&root.join("auth"))?;
+                    let key = self
+                        .host
+                        .content
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .state_keys(&id)
+                        .current;
+                    sink.pending = Some(crate::backup_record::PendingWriter {
+                        dir,
+                        key: crate::backup_record::backup_key(&key),
+                        base: base_seq,
+                        from,
+                        pass,
+                    });
+                }
                 engine.backup(&mut sink)?;
                 if collection == DEFAULT_REALM.id {
                     // The root key file, when it lives in the directory:

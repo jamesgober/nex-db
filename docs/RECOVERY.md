@@ -363,6 +363,221 @@ takes every account and page back to the backup's time.
   choice to make at a time you pick, on a copy first, knowing what it takes
   back.
 
+## The files are not authenticated (NEX-1021, NEX-1022)
+
+```text
+NEX-1021: the database has no authenticated state: the database was made before 0.9.57, ...
+NEX-1022: the account store changed since the last authenticated point, by a version before 0.9.57 or by someone without the key. ...
+```
+
+`Error::Unauthenticated { what }` and `Error::WrittenByOlderVersion { what }`
+(0.9.57). Since 0.9.57 the database keeps an authenticated record of its
+state: a digest of each account store's rows inside the store, and a state
+record (`auth/state`) with each store's floor and the catalog's digest. An
+open that finds the files differ from it, in a way a crash cannot explain,
+stays closed.
+
+### What can cause it
+
+- **The first open by 0.9.57 of a database an earlier version wrote**
+  (`Unauthenticated`). Expected once per database.
+- **Going back to 0.9.56 and forward again** (`WrittenByOlderVersion`):
+  0.9.56 writes without the record. A re-key run by 0.9.56 leaves the
+  record under a key that no longer counts, with the same answer; while
+  that re-key has not finished, `reauthenticate` refuses it with NEX-1026
+  (see the next section).
+- **A change made to the files without the key**: a row put back at an
+  older value, removed, or planted; a store copied back from an older copy;
+  the state record removed from a database whose account store has a state
+  row (`WrittenByOlderVersion`, naming the state record as missing).
+- **A change made with a key the database no longer uses** (after a
+  re-key): the same answer. The message cannot tell an older version from
+  a change made without the key, and names both.
+
+`Corrupt` with "a store behind its last checkpoint" is not this case: no
+version moves a store back. Treat it as damage to the files.
+
+### What is not detected
+
+An open that passes does not prove the files were not changed. These
+changes made without the key still open (`docs/API.md`, "What the checks
+do not detect", says more):
+
+- **the whole directory put back from an older copy:** it opens as it stood
+  then, and every change since is gone;
+- **one recent change undone,** such as a ban, a revoked session or a
+  changed password, with every later change kept;
+- **files from another copy of the same database** (a restored backup, a
+  staging copy): changes made in that copy count here, so re-key every copy
+  that is used apart;
+- **a restored directory's log shortened before its first open:** it opens
+  as a restore to that earlier point;
+- **an older data key file:** the accounts created since cannot be read;
+- **content put back at an older value,** one value or a whole content
+  store.
+
+If you think someone wrote to the files, do not trust an open that passes:
+restore a backup taken before, into a new directory, and re-key it if they
+may also have read the files.
+
+### Steps
+
+1. If you know the directory is intact (the first open after an upgrade,
+   or after going back on purpose), run once:
+
+   ```rust
+   let accepted = nex_db::reauthenticate("data/site", keys)?;
+   ```
+
+   It accepts the files as they are, reports each store it accepted, and
+   raises `SecurityEvent::Reauthenticated`. The database then opens as
+   usual. It still refuses plaintext (`Corrupt`). It checks the whole
+   directory before it writes anything, and writes the state record last:
+   if it is stopped part way, run it again. A refused run changes no data;
+   like any open, it first finishes what a stop left in the log (a torn
+   tail cut, unsynced bytes written again, its synced mark) and removes
+   temporary files and a stale lock file, and it can complete
+   `auth/key.check` when a stop left it unfinished.
+   There is no dry run in 0.9.57; to see what it would answer, run it on a
+   copy of the directory first.
+2. If you do not know that, do not run it: it would accept a change made
+   by someone else. Restore a backup taken before the change instead.
+
+### Content from before 0.9.18
+
+A content store holding plaintext keeps the database closed (`Corrupt`,
+"a content store holding plaintext"), under `reauthenticate` too, as such
+values cannot be told from values written without the key; so does a
+content section in plaintext in the log ("a content section in
+plaintext"). Open the database once with 0.9.56, run `encrypt_content` and
+`compact`, close it, then open it here and run `reauthenticate`. Before you
+upgrade, `db.key_status().unwrap().content_sealing()` is `false` on 0.9.56
+once nothing is left to seal. A database 0.8.1 wrote takes this path.
+
+## A re-key that has not finished (NEX-1026)
+
+```text
+NEX-1026: the key ring holds the previous keys of a re-key a version before 0.9.57 began, which has not finished. ...
+NEX-1026: the directory is a replica's whose re-key has not finished. ...
+```
+
+`Error::RekeyUnfinished { replica }` (0.9.57). `open` and
+`reauthenticate` give it before any store is opened. Such an open changes
+no data; like any open, it first finishes what a stop left in the log (a
+torn tail cut, unsynced bytes written again, its synced mark) and removes
+temporary files and a stale lock file, and it can complete
+`auth/key.check` when a stop left it unfinished.
+
+### What can cause it
+
+0.9.57 tells whose re-key it is from the key ring: on a primary, 0.9.57
+drops the previous keys that open the log when it switches to the new key,
+and versions before it keep them.
+
+- **A re-key run by 0.9.56 or earlier that had not finished** when the
+  database was opened with 0.9.57 (`replica: false`). This includes a
+  re-key run after going back to 0.9.56 from 0.9.57 and stopped part way
+  (`reauthenticate` then answers this, not `WrittenByOlderVersion`). The
+  previous keys may still seal values that version had not sealed again,
+  and this version does not take such a re-key over.
+- **A backup 0.9.56 or earlier took while such a re-key ran, restored**
+  (`replica: false`). `restore` refuses an older backup
+  (`BackupBeforeAuthentication`); a directory restored from it, by
+  `restore_unauthenticated` or by the version that took the backup, gets
+  this answer from `reauthenticate` (from `open` too, after the earlier
+  version's restore). The backup itself is never written to.
+- **A directory 0.9.57 restored, then opened first by 0.9.56 or earlier,
+  re-keyed there and stopped** (`replica: false`), whatever its restore
+  marker says.
+- **A read replica's directory during its own re-key, opened as a
+  primary** (`replica: true`): the replica had not yet received a commit
+  under the new keys, so it still holds the previous keys that open the
+  log.
+
+A re-key 0.9.57 began is never refused this way, also when its state
+record is missing (a backup of it restored with `restore_unauthenticated`,
+or `auth/state` lost): `reauthenticate` takes it, and the re-key finishes.
+
+### Steps
+
+For `replica: false`:
+
+1. In a program built against the version that began the re-key (0.9.56
+   or 0.9.55, with the features you use), open the database under the new
+   key, the one the re-key was given, and call `encrypt_content` once. It
+   seals again every value still under the previous keys, then runs the
+   checkpoint that ends the re-key:
+
+   ```rust
+   let db = nex_db::Database::builder("data/site").keys(new_keys).open()?;
+   db.encrypt_content()?;
+   assert!(!db.key_status().unwrap().finishing());
+   ```
+
+   Opening and closing the database is not enough when it holds much
+   content: each open seals again only a few thousand values. Without the
+   `content` feature, call `db.compact()?` in place of `encrypt_content`;
+   there opening and closing does not finish the re-key at all.
+   With split auth (`AuthMode::separate_process`), `key_status` reports
+   nothing: once `encrypt_content` has returned `Ok`, open the database
+   once with that version without split auth, under the same keys, and
+   check `finishing()` there.
+2. Close it, open it with this version, and run `reauthenticate` as for
+   any upgrade (above). A re-key that has not finished is refused again
+   with NEX-1026, and no data is changed.
+
+For a backup taken during such a re-key:
+
+1. Restore it with the version that took it, into a new directory
+   (`nex_db::restore(backup, into, nex_db::RestorePoint::Latest)`), then
+   take step 1 above on that directory. A directory this version restored
+   with `restore_unauthenticated` can take step 1 the same way.
+2. Then step 2 above.
+
+For `replica: true`:
+
+- To keep it a replica, open it with `open_replica` and go on receiving
+  from the primary: it finishes the re-key after the first commit under
+  the new keys it receives.
+- To make it the primary before then (a failover), run
+  `nex_db::reauthenticate(path, new_keys)` on it, only when its files are
+  known to be intact. It drops the previous keys that open the log, so
+  commits the old primary made before its switch that this replica had
+  not received are never read here. Then open it as usual.
+
+## A backup that cannot be checked (NEX-1023, NEX-1025)
+
+`Error::BackupBeforeAuthentication`: the backup holds no record (`AUTH`)
+to check it by. Backups made before 0.9.57 have none. Start new backups in
+an empty directory. To restore an old one, use a copy you trust:
+
+```rust
+nex_db::restore_unauthenticated(backup, "data/restored", nex_db::RestorePoint::Latest)?;
+nex_db::reauthenticate("data/restored", keys)?;
+```
+
+Until `reauthenticate` runs, every open of the restored directory answers
+the same error. A backup made by 0.9.57 or later whose record was removed
+looks the same; one whose record or files fail their checks is `Corrupt`,
+and the message names the file. One flipped bit in a backup's copy of a key
+file refuses the whole restore: restore it with `restore_unauthenticated`
+into a new directory, from a copy you trust, then `reauthenticate` that
+directory, then follow "A damaged slot in the data key file" above for the
+account whose slot held the bit.
+
+A restored directory's first open checks the files against what the
+restore wrote: open it right after the restore, before anything else
+touches it.
+
+`Error::BackupExtendedByOlderVersion { position }`: an earlier version
+added to the backup after going back, or its files were changed. A pass of
+this version that stopped part way can look the same: one that stopped
+before it rewrote a file, and one that stopped after it added log records
+when a checkpoint has since removed those records from the database's own
+log. A later backup refuses it: start a new one in an empty directory. A
+restore reaches `position` at most; for later commits use
+`restore_unauthenticated` on a copy you trust.
+
 ## Other errors that keep the database closed
 
 | Error | What to do |

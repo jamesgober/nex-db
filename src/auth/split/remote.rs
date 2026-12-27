@@ -433,6 +433,15 @@ impl Engine for RemoteAuth {
         self.call(op::DURABLE, |_| Ok(()), |r| r.u64()).unwrap_or(0)
     }
 
+    /// A mark of 0 when the auth process cannot be asked: below any mark
+    /// the record holds, so the open stays closed.
+    fn state_fact(&self) -> Option<(u32, crate::core::state::Fact)> {
+        let floor = self
+            .call(op::STATE_FACT, |_| Ok(()), |r| r.u64())
+            .unwrap_or(0);
+        Some((self.collection, crate::core::state::Fact::of(floor, false)))
+    }
+
     fn compact(&self) -> Result<()> {
         self.call(op::COMPACT, |_| Ok(()), |_| Ok(()))
     }
@@ -494,6 +503,12 @@ impl Engine for RemoteAuth {
                     Some(false) => 1,
                     Some(true) => 2,
                 });
+                // Protocol 6: the pass under the backup's record (0: none),
+                // its base and log start.
+                let (pass, base_seq, from) = out.pending_pass().unwrap_or((0, 0, 0));
+                w.u64(pass);
+                w.u64(base_seq);
+                w.u64(from);
                 Ok(())
             },
             |r| {

@@ -11,6 +11,15 @@
 //!
 //! The figures are printed on every run, with the hold split by step
 //! (`BackupInfo::held_steps`, 0.9.54).
+//!
+//! The comparison leaves out the wait for a commit in flight
+//! (`HoldSteps::in_flight`, 0.9.57): writes wait for that commit's sync
+//! with no backup running. On an Ubuntu runner one such sync took about
+//! 190 ms and made the whole hold at 10x 185 ms, its copy 0 ms. It
+//! compares only the steps a larger store could stretch: the base, the
+//! freeze, the log tail, and a copy. The checks, the log's sync, and the
+//! key copies do not grow with size and wait on the disk; at 1x they
+//! varied from 4 to 100 ms between rounds on one machine.
 
 use std::path::{Path, PathBuf};
 
@@ -146,10 +155,11 @@ fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
     );
     for (size, steps) in [("1x", steps_1), ("10x", steps_10)] {
         println!(
-            "held at {size}: base {:?}, freeze {:?}, checks {:?}, log tail {:?}, sync {:?}, \
-             keys {:?}, copy {:?}",
+            "held at {size}: base {:?}, freeze {:?} (in flight {:?}), checks {:?}, log tail \
+             {:?}, sync {:?}, keys {:?}, copy {:?}",
             steps.base(),
             steps.freeze(),
+            steps.in_flight(),
             steps.checks(),
             steps.log_tail(),
             steps.sync(),
@@ -166,10 +176,28 @@ fn test_a_first_backup_holds_writes_the_same_at_ten_times_the_size() {
             + steps.keys()
             + steps.copy();
         assert!(sum <= held, "{steps:?} {held:?}");
+        assert!(
+            steps.in_flight() <= steps.base() + steps.freeze(),
+            "{steps:?}"
+        );
         assert_eq!(steps.copy(), std::time::Duration::ZERO, "{steps:?}");
     }
-    let slack = std::time::Duration::from_millis(150);
-    assert!(held_10 <= held_1 * 3 + slack, "{held_1:?} {held_10:?}");
+    // The steps a larger store could stretch (the base, the freeze, the
+    // log tail, a copy), the wait for a commit in flight left out. The
+    // checks, the log's sync, and the key copies do not grow with the
+    // store and wait on the disk: across rounds on one machine they took
+    // 4 to 100 ms at 1x, which lifted a limit scaled from the whole hold
+    // above a planted 190 ms hold.
+    let own = |steps: nex_db::HoldSteps| {
+        (steps.base() + steps.freeze() + steps.log_tail() + steps.copy())
+            .saturating_sub(steps.in_flight())
+    };
+    let (own_1, own_10) = (own(steps_1), own(steps_10));
+    let slack = std::time::Duration::from_millis(100);
+    assert!(
+        own_10 <= own_1 * 3 + slack,
+        "{own_1:?} {own_10:?} (held {held_1:?} {held_10:?})"
+    );
     assert!(held_10 < took_10 / 2, "{held_10:?} {took_10:?}");
     // No commit waits for the copy: with writes held for the whole copy
     // the longest wait is close to the copy's whole time.

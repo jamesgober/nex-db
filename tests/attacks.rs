@@ -673,6 +673,13 @@ fn test_an_identifier_row_pointed_at_another_account_is_refused() {
         }
         store.flush().unwrap();
     }
+    // The store's state row keeps the database closed (0.9.57). Accepted as
+    // it is, the rows are still checked on every lookup.
+    assert!(matches!(
+        Database::builder(&db_dir).keys(keys()).open(),
+        Err(Error::WrittenByOlderVersion { .. })
+    ));
+    let _ = nex_db::reauthenticate(&db_dir, keys()).unwrap();
     let db = open();
     let refused = |result: Result<String, Error>| match result {
         Err(Error::Unreadable { .. }) => {}
@@ -727,5 +734,49 @@ impl nex_db::Observer for Mismatches {
         if matches!(event, nex_db::SecurityEvent::IdentifierMismatch) {
             let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+/// A copy of the directory tree `from` at `to`, replacing what is there.
+fn put_tree(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            put_tree(&entry.path(), &to);
+        } else {
+            let _ = std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_an_older_account_store_and_log_put_back_keep_the_database_closed() {
+    let dir = TempDir::new("older-store");
+    let saved = TempDir::new("older-store-saved");
+    let password = "correct horse battery staple";
+    {
+        let db = Database::open(&dir.0).unwrap();
+        let hash = db.auth().hash_password(password).unwrap();
+        let _ = db.auth().create_account("ann@example.com", &hash).unwrap();
+    }
+    for part in ["auth/accounts", "core/log"] {
+        put_tree(&dir.0.join(part), &saved.0.join(part));
+    }
+    {
+        let db = Database::open(&dir.0).unwrap();
+        let hash = db.auth().hash_password(password).unwrap();
+        let bob = db.auth().create_account("bob@example.com", &hash).unwrap();
+        db.auth().erase_account(bob).unwrap();
+    }
+    for part in ["auth/accounts", "core/log"] {
+        put_tree(&saved.0.join(part), &dir.0.join(part));
+    }
+    match Database::open(&dir.0) {
+        Err(Error::Corrupt { what, .. }) => assert!(what.contains("behind"), "{what}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("opened with the older account store"),
     }
 }

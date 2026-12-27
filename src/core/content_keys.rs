@@ -8,12 +8,10 @@ use crypt_io::Zeroizing;
 
 #[cfg(feature = "split-auth")]
 use crate::core::codec::{Reader, Writer};
-use crate::core::keys::{RealmKeys, Retiring, Root, RootKey};
+use crate::core::keys::{DbId, RealmKeys, Retiring, Root, RootKey, StateKeys};
 #[cfg(feature = "split-auth")]
 use crate::error::{Error, Result};
 
-/// Label of the content root key, derived from the database's root key.
-const CONTENT_ROOT_LABEL: &[u8] = b"nex-db 2026 content root";
 /// Label of a space's root key, followed by its collection id.
 const SPACE_ROOT_LABEL: &[u8] = b"nex-db 2026 content space ";
 pub(crate) use crate::core::keys::INDEX_LABEL;
@@ -50,7 +48,7 @@ impl ContentRoot {
     /// The content root of the database's root key and key ring.
     pub(crate) fn of(root: &Root) -> ContentRoot {
         ContentRoot {
-            key: root.key.sub(CONTENT_ROOT_LABEL),
+            key: root.content_root_key(),
             index: RootKey::from_derived(root.index_key(INDEX_LABEL)),
             generation: root.generation(),
             retiring: root
@@ -65,6 +63,13 @@ impl ContentRoot {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    /// The state keys of database `id` ([`StateKeys::of`]): this
+    /// generation's, from the content root key both processes of split
+    /// auth hold.
+    pub(crate) fn state_keys(&self, id: &DbId) -> StateKeys {
+        StateKeys::of(&self.key, id, self.generation)
     }
 
     /// The content root key itself, for tests.
@@ -91,6 +96,7 @@ impl ContentRoot {
         label.extend_from_slice(&collection.to_be_bytes());
         RealmKeys {
             root: self.key.sub(&label),
+            id: DbId::default(),
             generation: self.generation,
             lasting: None,
             retiring: self
@@ -191,6 +197,7 @@ mod tests {
     fn test_the_content_root_holds_no_realm_key() {
         let root = Root {
             key: RootKey::from_bytes([3; 32]),
+            id: DbId::default(),
             ring: Some(KeyRing {
                 generation: 1,
                 ship: Zeroizing::new([0; 32]),
@@ -198,6 +205,7 @@ mod tests {
                 lasting: Vec::new(),
                 // Realm 1 and space 3 share the list.
                 retiring: vec![(1, retiring(1)), (3 | SPACE_TAG, retiring(3))],
+                replica: false,
             }),
         };
         let content = ContentRoot::of(&root);
@@ -223,12 +231,14 @@ mod tests {
     fn test_content_keys_cross_the_channel_and_refuse_a_realm_key() {
         let root = Root {
             key: RootKey::from_bytes([4; 32]),
+            id: DbId::default(),
             ring: Some(KeyRing {
                 generation: 2,
                 ship: Zeroizing::new([0; 32]),
                 index: Some(Zeroizing::new([9; 32])),
                 lasting: Vec::new(),
                 retiring: vec![(5 | SPACE_TAG, retiring(5))],
+                replica: false,
             }),
         };
         let content = ContentRoot::of(&root);

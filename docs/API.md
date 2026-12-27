@@ -887,22 +887,59 @@ The steps, each one safe to crash after:
    file over the live one. Since 0.9.56 `repair_data_key_slot(account,
    backup)` puts back one damaged slot from a backup, and `erase_account`
    erases an account whose key is lost, by its id.
-2. The key ring `auth/keyring` is written, sealed under the new key. It
+2. (0.9.57) A checkpoint. While writes go on, each realm's data key file
+   is written again under the next key generation beside the current one,
+   and each account store is counted from a snapshot under the next
+   generation's row key and under the current one. A count under the
+   current key that differs from the one the database holds means the
+   store was changed while the database ran: the re-key is refused
+   (`Unreadable`) before anything is written. Then writes are held while
+   every store is written to disk up to the last commit (a failure refuses
+   the re-key and stops writes, as any failed flush does), only what
+   changed since the snapshot is counted again, and the switch position,
+   the next generation's state record, each account store's state row,
+   and each realm's session checkpoint and data key file are written
+   under the new keys beside the current ones. A stop here opens with the
+   previous key, as if the re-key had not started.
+3. The key ring `auth/keyring` is written, sealed under the new key. It
    holds what the new key does not give: the keys that do not change and,
-   for now, the previous encryption keys. From here only the new key opens
+   until the re-key finishes, the previous keys of values at rest (the
+   stores' values and the data key file). Since 0.9.57 it does not hold
+   the previous keys that seal the session checkpoint or the records that
+   authenticate the files, nor, on a primary, those that seal the log (a
+   replica keeps those until it learns the switch, below). From here only the new key opens
    the database.
-3. Every realm takes its new keys. A key file inside the directory
-   (`Keys::in_directory`) that is no longer the source is overwritten with
-   zeros, synced, and deleted.
-4. One commit adds a `keys.rekeyed` event to every realm's audit chain.
-5. The account store's values are sealed again under the new keys, a
+4. The next generation's files take the place of the current ones, every
+   realm takes its new keys, and writes go on. A key file inside the
+   directory (`Keys::in_directory`) that is no longer the source is
+   overwritten with zeros, synced, and deleted.
+5. One commit adds a `keys.rekeyed` event to every realm's audit chain
+   and marks every realm and space as under the new keys. A stop before
+   it: the next open makes it for each realm and space with no commit
+   under the new keys since that open, so a realm can hold the event
+   twice when the stop came after the commit and before a checkpoint
+   (0.9.57).
+6. The account store's values are sealed again under the new keys, a
    page of 256 at a time, and the data key file is written again whole
    beside the old one and renamed over it; so are the content stores'
-   values (0.9.18); then a checkpoint.
-6. Once nothing the database may read again is under the previous keys
-   (usually at that checkpoint), the ring is written without them.
+   values (0.9.18); then a checkpoint. Since 0.9.57 a content store's
+   sealed mark is written under the new keys only by a pass that went
+   through the whole store and found nothing left to seal; a missing
+   mark never counts as done, and none is written or believed while the
+   previous keys are held.
+7. Once nothing the database may read again is under the previous keys
+   (usually at that checkpoint), the ring is written without them. Since
+   0.9.57 this is counted from the stores, not taken from the passes'
+   marks: every value of every account store and content store is read
+   once more, and one still under the previous keys keeps them, and the
+   pass runs again at the next checkpoint. Cost: one read of every store
+   at the checkpoint that ends a re-key, with writes going on (an
+   estimate: about as long as the open's own read of the account store,
+   0.1 to 0.2 s at 100,000 accounts). Each account store's state row and
+   then the state record note that the re-key finished; a stop between
+   the two is completed at the next open.
 
-`rekey` returns when step 5 is done; another thread can follow it with
+`rekey` returns when step 6 is done; another thread can follow it with
 `key_status`. After a crash or a restart the database opens with the new
 key and finishes at its next checkpoint: the pass skips what is already
 under the new keys. The keys a re-key retires are dropped from memory
@@ -925,6 +962,44 @@ A read replica refuses the first commit under keys it does not hold with
 `Error::KeyUnavailable`, after committing the ones before it; re-key it with
 the primary's new key and receive again. A replica re-keyed before its
 primary keeps following too. Both need the same keys in the same order.
+Since 0.9.57 a replica re-keyed first takes the switch position from the
+first commit it receives with a part under the new keys, in any realm or
+space: it counts for every realm and space, and is written to disk (a
+checkpoint) before the next commit is applied. From then on it refuses a
+part under the previous keys past it, as the primary does, after a restart
+too. Until then it keeps the previous keys that open the log, as it may
+still receive commits made under them, and its key ring says so (format
+3): such a directory opens only as a replica (`open_replica`), and a
+normal open answers `Error::RekeyUnfinished { replica: true }` (NEX-1026)
+before any store is opened (no data is changed; see the error's entry).
+
+**Failover during a re-key.** To make such a replica the primary before
+it has received a commit under the new keys, run
+`nex_db::reauthenticate(path, new_keys)` on it, only when its files are
+known to be intact (as for any use of `reauthenticate`). It drops the
+previous keys that open the log, so commits the old primary made before
+its switch and the replica had not received are never read; then open it
+as usual, and the re-key finishes at its next checkpoints. A primary
+stopped after its switch, before the commit of step 5, makes that commit
+when it next opens, so its replicas learn the switch in every realm.
+
+**Re-keys an earlier version began.** On a primary, 0.9.57 drops the
+previous keys that open the log at the switch; versions before it keep
+them in the key ring. Since 0.9.57 a database whose key ring holds such a
+re-key, not finished (one 0.9.56 or earlier began, also after going back
+to one), is refused by `open` and by `reauthenticate` with
+`Error::RekeyUnfinished { replica: false }` (NEX-1026), before any store is
+opened. Finish it with the version that began it: open the database under
+the new key and call `encrypt_content` once (`compact` without the
+`content` feature), then upgrade (`docs/RECOVERY.md`). A re-key 0.9.57
+began is taken over also without its state record.
+
+Upgrade the primary and every replica before a re-key: a 0.9.57 replica
+of a 0.9.56 primary can stop at the primary's re-key, when a content
+commit under the previous keys follows one under the new keys
+(`Unreadable`, "past the re-key's switch"), and must then be seeded again
+from a new backup. A 0.9.57 primary holds writes during its switch, so its
+replicas are not affected.
 
 What it does not do:
 
@@ -933,7 +1008,49 @@ What it does not do:
   held until the disk reuses them.
 - A backup taken before a re-key still opens with the previous key, and an
   incremental backup into its directory is refused: back up into a new one.
-- The digest keys, audit keys, and shipment key stay as they were.
+  Whoever holds the previous key can still read such a backup.
+- Since 0.9.57 the records that authenticate the files (the state record,
+  each account store's state row, the session checkpoint, and a backup's
+  record) are keyed from the current key generation only, and a re-key
+  writes the next generation's before its switch. On a primary, from the
+  switch on, the previous keys open only values already at rest, never
+  anything that adds or changes state: a state record, state row, or
+  session checkpoint under them is not read, and a part of the log under
+  them past the switch position keeps the database closed (`Corrupt`). A
+  replica keeps the previous keys that open the log until it learns the
+  switch (above). Once the re-key has
+  finished, a key ring that still holds the previous keys keeps the
+  database closed too (`WrittenByOlderVersion`), and `reauthenticate`
+  refuses it as well. Those records are keyed from the generation number
+  too, so a re-key back to a secret used before does not make files from
+  that time count again.
+- Until the content pass of step 6 has sealed them again, content values
+  under the previous keys are still read as stored: someone who holds the
+  previous key and can write the files can change them in that time.
+- Someone who holds the previous key, can write the files, and saved
+  copies of them during a re-key can still put back the key ring, the
+  state record, and every realm's account store from that time together.
+  The database then opens as it stood then: account changes made since,
+  beyond what the log still holds, are lost, and content values they
+  sealed under the previous key are read until the content pass seals
+  them again. Every database with auth has at least the default realm's
+  account store, so this needs those three always. Versions before 0.9.57
+  have the same limit, with fewer files to put back.
+- A replica's own directory saved before it learned the switch still
+  holds the previous keys that open the log. Put back as that replica's
+  directory, it accepts parts of the log under them from someone who holds
+  the previous key and can write its files, until it next learns the
+  switch from its primary.
+- The shipment key does not change at a re-key: someone between primary
+  and replica who holds the previous root key can send a replica that has
+  not learned the switch yet commits under the previous keys.
+- The digest keys, audit keys, and shipment key stay as they were. So
+  does the audit export signing key: whoever holds a previous root key can
+  still derive it and sign an export that verifies with the same public
+  key. Treat exports signed after a root key may have leaked as
+  unverified. An audit chain they write again from its start is refused
+  when it is read (`Unreadable`), as its end is kept in the session
+  checkpoint under the current keys.
 - Overwriting the old key file with zeros does not reliably erase it on
   SSDs (wear levelling), copy-on-write filesystems, or disks with
   snapshots, and backups of the machine may hold copies of it.
@@ -958,7 +1075,11 @@ they can also change them.
 6. Keep every later copy of the files as secret as the key itself.
 
 The cost on the hot paths: an auth commit reads one more atomic value, and a
-replica reads one key id per auth part of a shipped commit. The re-key
+replica reads one key id per auth part of a shipped commit. Since 0.9.57
+writes wait while step 2 holds them: on a store of 100,000 accounts,
+measured on Windows with a release build, the longest commit during a
+re-key was 153 to 257 ms over five runs (26 to 35 ms before the re-key),
+and a re-key took 1.2 to 1.4 s. The re-key
 itself runs beside other calls: its pass holds the lock that applies
 account changes for at most 256 values at a time, and the data key file's
 lock only to seal again the slots written while it was copied and to swap
@@ -1256,6 +1377,18 @@ over the channel. Running the auth process as another user, with its key file
 readable by that user only, would add protection against a compromised
 application; nex-db does not do that itself.
 
+The application process writes the state record (since 0.9.57; see
+`reauthenticate`) under a key derived from the content keys. A build with
+`split-auth` and without `content` gives it none, so a database run with
+split auth in such a build has no state record, and its backups no record
+(`AUTH`): its restores take a backup without one as earlier versions did.
+Each account store still checks its own rows against its state row, which
+the auth process writes. What such a build does not detect: a catalog
+checkpoint put back from an older copy, a whole store put back from an
+older copy at a consistent point, the state record removed, and a backup's
+files changed without the key. Builds with `content` (the default, and
+every set CI tests with split auth) keep both records.
+
 A core dump of the auth process holds its keys, password hashes, and
 decrypted records. Turn core dumps off for the service that runs it: on
 Linux `LimitCORE=0` in the systemd unit (or `ulimit -c 0` before it starts)
@@ -1337,6 +1470,7 @@ process is the running program itself, so the two always match.
 | 3 | 0.9.54 | a session issued with its id (one new message) |
 | 4 | 0.9.55 | a password check's reply carries its mark and the identifier's own failure count; a session or challenge issued only while a mark stands (two new messages); an API key check can answer `Blocked` |
 | 5 | 0.9.56 | a later backup's key check before it writes anything (one new message), and each of its key copies says which pass it is and the damaged slots come back with the reply; the reply to a restore's removals names the accounts whose change could not be read, each with the last commit holding one and whether it is there at the restore point (`RestoreRefused`); a short message fetches the auth process's storage events (`UnreadableRecord`, `CompactionFailed`) for the application's observer, at most once a second, after a checkpoint or at `health`; a record found damaged on a running database is reported as `Unreadable` (the same tag as `Corrupt` before, which a protocol 4 side reads as `Corrupt`) |
+| 6 | 0.9.57 | a backup pass carries its pass number and base, and the auth process announces each key file it rewrites in the backup's `AUTH.pending` before it writes it; the tags of `Unauthenticated`, `WrittenByOlderVersion`, `BackupBeforeAuthentication`, `AlreadyAuthenticated`, `BackupExtendedByOlderVersion`, and `RekeyUnfinished`; a re-key is prepared with the switch position and switched or dropped later (two new messages) |
 
 When the number changes, an auth program deployed apart from the
 application (`AuthMode::separate_process_program`) is upgraded with it, as
@@ -2045,6 +2179,25 @@ slow work to another thread. `Recovering` is not seen through this API in
 |---|---|---|
 | `db.backup(to_dir) -> Result<BackupInfo>` | 0.5 | P1 |
 | `nex_db::restore(backup_dir, into_dir, RestorePoint::Latest \| At(SystemTime) \| Position(p)) -> Result<Position>` | 0.5 | P1 |
+| `nex_db::restore_unauthenticated(backup_dir, into_dir, point) -> Result<Position>` | 0.9.57 | P1 |
+
+Since 0.9.57 each backup holds a record, `AUTH`, authenticated under a key
+derived from the database's keys: the digest of every file the backup
+wrote and of its log up to the last finished pass. A later backup checks it
+before it writes anything, and `restore` checks every file it reads
+against it, restores up to the last commit it covers, and leaves what it
+found for the restored database's first open, which checks it before it
+opens. A file changed without the key is `Corrupt` at the restore, or at
+that first open. A backup that cannot be checked, made before 0.9.57 or
+with its record removed, is `BackupBeforeAuthentication`: start new
+backups in an empty directory, and restore such a backup only from a copy
+you trust, with `restore_unauthenticated`, then `reauthenticate` the
+restored directory. A backup an earlier version added to after going back
+is `BackupExtendedByOlderVersion`. Open a restored database right after
+restoring it: until that first open the directory holds nothing that
+authenticates changes made to it. A single damaged byte in a backup's copy
+of a key file refuses the whole restore (0.9.56 refused only the account
+whose slot held it).
 
 A backup is taken while the database runs. Since 0.9.52 the first one into
 an empty directory also copies while writes go on: it copies the files the
@@ -2095,7 +2248,10 @@ key and seal checks, adding the last log records, syncing the backup's log,
 copying the engines' key files, and, for a first backup that copied every
 store with writes held, that copy. On a busy disk the sync is the step that
 stretches: it waits for the disk like any write. The steps are for finding
-out where the hold goes; how it is split may change between versions. A first backup 0.9.52 writes has manifest format 2 (its log
+out where the hold goes; how it is split may change between versions.
+Since 0.9.57 `HoldSteps::in_flight()` gives the part of the base and
+freeze steps spent waiting for a commit in flight to be synced, which
+writes wait for with no backup running. A first backup 0.9.52 writes has manifest format 2 (its log
 starts below its base): earlier versions refuse to restore it or add to it.
 Backups earlier versions wrote restore and take later backups as before.
 
@@ -2310,6 +2466,54 @@ The steps for each error that keeps a database closed are in
 | `LogCut::kept_records() -> u64` | 0.9.40 | records the cut log keeps |
 | `LogCut::last_kept() -> Option<Position>` | 0.9.40 | the last commit the cut log keeps; compare it with the last position known to be saved |
 | `LogCut::cut_bytes() -> u64` | 0.9.40 | bytes of log the cut removes |
+| `nex_db::reauthenticate(path, keys) -> Result<Reauthenticated>` | 0.9.57 | accepts the directory as it stands, once: for a database an earlier version wrote (`Unauthenticated`), one an earlier version changed after going back (`WrittenByOlderVersion`), or one `restore_unauthenticated` restored (`BackupBeforeAuthentication`). It accepts any change made to the files without the key that is not plaintext, so run it only on a directory known to be intact; otherwise restore a backup. It answers `AlreadyAuthenticated` when the directory opens without it (nothing written), `Sealed` for a sealed database, `Corrupt` for plaintext, which it never accepts, and `RekeyUnfinished` for a re-key 0.9.56 or earlier began and did not finish (nothing written). On a read replica's directory during a re-key it makes the directory a primary's and drops the previous keys that open the log (see "Failover during a re-key"). It raises `SecurityEvent::Reauthenticated` |
+| `Reauthenticated::stores -> Vec<AcceptedStore>` | 0.9.57 | each store accepted: `engine`, `collection`, `position` (the commit its files hold), `sealed` |
+
+### What the checks do not detect
+
+Since 0.9.57 an open checks the files against records kept under the key.
+These changes, made by someone who can write the files but does not hold
+the key, are not detected:
+
+- **The whole directory put back from an older copy.** The database cannot
+  tell an older copy of itself from the current one: it opens as it stood
+  then, and every change since is gone, bans, revoked sessions and changed
+  passwords among them. What you can do: keep the directory writable only
+  by the application's account.
+- **Content put back at an older value.** One content value, or a whole
+  content store, put back from an older copy opens: content values are
+  sealed one by one, with nothing over the whole store. What you can do:
+  keep the directory writable only by the application's account, and keep
+  backups outside it.
+- **One recent change undone.** A single change, such as a ban, a revoked
+  session or a changed password, can be made to disappear while every
+  change after it stays. Records of the log are not yet tied to the one
+  before them. What you can do: keep the directory writable only by the
+  application's account.
+- **Files from another copy of the same database.** A restored backup, a
+  staging copy, or any other copy of the directory shares this database's
+  id and key, so its account files count as this database's own: a
+  password set in that copy works here once its files are put in. What you
+  can do: re-key every copy that is used apart from the database; a re-key
+  gives it keys of its own.
+- **A restored directory's log shortened before its first open.** It opens
+  as a restore to that earlier point, without the later changes; any other
+  change to that log is refused at the first open. What you can do: open a
+  restored database right after restoring it.
+- **An older data key file.** The database opens, and the accounts created
+  since cannot be read (their checks fail). What you can do: keep backups
+  outside the database's directory, so you can restore.
+- **Catalog changes in the recent log.** A catalog change, such as a
+  realm's policy, added to the log since the last checkpoint opens. What
+  you can do: keep the directory writable only by the application's
+  account.
+
+During a re-key, more is possible for someone who also holds the previous
+key; see Re-keying, "What it does not do".
+
+A change made with the current key is not detected either: whoever holds
+it can write anything the database can. What you can do: keep the key
+outside the database's directory, and re-key if it may have leaked.
 
 ## File permissions
 
@@ -2370,6 +2574,12 @@ ever contains a token, password, hash, or key.
 | `StoreDamaged { store, reason }` | NEX-1018 | 0.9.41 | a store failed a check when it was opened: a run or its manifest is missing or damaged (from 0.9.42 every such check; in 0.9.41 only when another run file may hold the same data). A power cut can leave this after lsm-db 1.12 to 1.13.0 wiped runs an older manifest named; nothing was removed | copy the whole directory first, then follow `docs/RECOVERY.md` on the copy: move out the damaged runs and rebuild that store's manifest, or restore a backup |
 | `Unreadable { what, at }` | NEX-1019 | 0.9.56 | stored data failed a check on an open database: a record, a data key slot, or a backup directory it read (before 0.9.56, `Corrupt`) | the database keeps running: answer that call as failed, and other calls go on (`health()` says whether writes do); do not restore a backup or copy files over the database because of this; `docs/RECOVERY.md` has the steps for each case |
 | `RestoreRefused { account, position }` | NEX-1020 | 0.9.56 | a restored database, at its first open (or the unseal of one opened sealed), cannot apply a change made to `account` after the restore point: its data key slot in the backup's copy is damaged or missing, and the change may have been a ban, a new password, or a role taken away. `position` is the last commit holding such a change, of any account. Nothing was applied and the backup is not changed; opening again gives the same answer; a database opened sealed is sealed again. An account erased after the point causes it only when the backup's log does not hold the erasure but its key file copy already has the slot cleared: a later backup into the directory stopped after copying the key file and before adding the log. A later backup into it that finishes ends that | restore again into a new directory, to `RestorePoint::Position(position)` or later (`RestorePoint::Latest` is never refused), or from another backup with that slot whole (`docs/RECOVERY.md`) |
+| `Unauthenticated { what }` | NEX-1021 | 0.9.57 | the directory holds no authenticated state this version can check: written by 0.9.56 or earlier, or its state record or an account store's digest is gone | if the directory is known to be intact, run `nex_db::reauthenticate` once; otherwise restore a backup |
+| `WrittenByOlderVersion { what }` | NEX-1022 | 0.9.57 | files changed in a way only a write without the key explains: by an earlier version after going back, or by someone else (a row of an account store, a store behind its last checkpoint, the catalog checkpoint) | as for `Unauthenticated`: `reauthenticate` only a directory known to be intact |
+| `BackupBeforeAuthentication` | NEX-1023 | 0.9.57 | a backup with no record to check it by (made before 0.9.57, or the record removed), or a directory `restore_unauthenticated` restored, until `reauthenticate` | back up into an empty directory; restore such a backup only from a copy you trust, with `restore_unauthenticated` |
+| `AlreadyAuthenticated` | NEX-1024 | 0.9.57 | `reauthenticate` on a directory that opens without it; it was opened and closed, as by an open, and nothing was accepted | open it |
+| `RekeyUnfinished { replica }` | NEX-1026 | 0.9.57 | the key ring holds the previous keys of a re-key this version does not take over: one 0.9.56 or earlier began and did not finish (`replica: false`), or a read replica's that has not learned where its primary switched, opened as a primary (`replica: true`); given before any store is opened: no data was changed; like any open, it first finished what a stop left in the log (a torn tail cut, unsynced bytes written again, its synced mark), removed temporary files and a stale lock file, and can have completed a key check a stop left unfinished | with the version that began the re-key, open the database under the new key and call `encrypt_content` once (`compact` without the `content` feature), then open with this one; a replica's: open it as a replica, or run `reauthenticate` on it to make it a primary (`docs/RECOVERY.md`) |
+| `BackupExtendedByOlderVersion { position }` | NEX-1025 | 0.9.57 | a backup's files go past what its record covers: an earlier version added to it after going back, or it was changed without the key | back up into an empty directory; a restore reaches `position` at most |
 | `LogDamaged { at }` | NEX-1016 | 0.9.40 | the commit log stops at a damaged record with whole records after it: a power cut during a group of commits (nothing acknowledged lost) or damage to the files (saved commits after it) | follow `docs/RECOVERY.md`: preview the cut on a copy, compare positions, then cut or restore a backup |
 
 `error.code()` returns the code. `Display` gives the message; `source()` gives

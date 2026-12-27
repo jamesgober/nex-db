@@ -7070,11 +7070,21 @@ impl AuthTx<'_, '_> {
     /// device's key that holds carries over.
     ///
     /// Since 0.9.35 a session keeps the two tokens it replaced last, for a
-    /// day at most: rotating as often as every request costs it at most two
-    /// more table entries. An older replaced token reads as `Unknown`. A
-    /// kept one presented after its successor was used (more than a minute
-    /// after its rotation, or the one before the last) revokes the session:
-    /// see [`Auth::validate`].
+    /// day at most, and since 0.9.55 every other token it replaced in the
+    /// last hour, up to 64 (a sixty-fifth rotation within the hour fails
+    /// with [`Error::Busy`]). Since 0.9.58 a session bound to a device
+    /// keeps those past the last two for an hour after their rotation, and
+    /// a session that ends keeps only the two it replaced last. An older
+    /// replaced token reads as `Unknown`. A kept one presented after its
+    /// successor was used (more than a minute after its rotation, or any
+    /// one before the last) revokes the session: see [`Auth::validate`].
+    ///
+    /// A bound session is rotated only while a proof of its device holds,
+    /// and the proof carries over to the new token. Rotate a bound session
+    /// right after a proof: rotated at other times, a copy of its token
+    /// taken while that proof holds can be rotated as well, and such a
+    /// copy presented more than an hour after its token was replaced is no
+    /// longer found.
     ///
     /// # Errors
     ///
@@ -9971,8 +9981,10 @@ impl Auth<'_> {
     /// minute after its rotation (a request still in flight gets that
     /// minute), it also revokes the session it was rotated into, in a commit
     /// of its own, and raises [`SecurityEvent::RotatedTokenReused`]: two
-    /// parties hold the session. The two tokens a session replaced last are
-    /// kept for this, for a day at most; an older one reads as `Unknown`.
+    /// parties hold the session. The tokens kept for this are those
+    /// [`AuthTx::rotate`] lists; one no longer kept reads as `Unknown`. Once
+    /// the session has ended only the two it replaced last are kept, and
+    /// none of them leads to a session to revoke.
     ///
     /// # Errors
     ///

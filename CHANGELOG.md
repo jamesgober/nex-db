@@ -6,6 +6,15 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- **Fewer session table entries for bound sessions and ended sessions (D-341).** A session bound to a device now keeps a token its rotations replaced, past the last two, for an hour after its rotation instead of a day. A session that ends (revoked, signed out everywhere, evicted for a newer one, or past its expiry or idle limit) now keeps only the two tokens it replaced last. A page that proves its device every four minutes holds 16 entries while it proves and 3 an hour after it stops, where 0.9.55 to 0.9.57 kept the 16 for a day; a visitor who signs out leaves 3. On those versions the default table of 1,000,000 entries filled at about 55,000 such visitors a day, and a full table refuses new sign-ins.
+- **No longer reported.** These tokens now read as `Validation::Unknown` instead of `Revoked { reason: Rotated }`, and raise no `SecurityEvent::RevokedSessionPresented`:
+  - for a session bound to a device, a copy of a token presented more than an hour after it was replaced, past the last two. A bound session is rotated only while a proof of its device holds, so such a copy gives nobody the session. This holds when the application rotates a bound session only right after a proof (see `AuthTx::rotate`);
+  - for any session that has ended, a copy of a token older than the two it replaced last. With no live session, such a copy was never counted as reuse.
+  - Unbound sessions that are still live keep the rule of 0.9.55, so every reuse found before is still found for them.
+- A database written by 0.9.55 to 0.9.57 may hold many day-long entries of replaced tokens. They are not shortened at the upgrade: the links between a session's tokens are not saved in a checkpoint, so these entries run out within a day of their rotation. Nothing to do. The file format did not change.
+
 ## [0.9.57] - 2026-12-27
 
 - A security release: the database now notices many changes made to its files, or to a backup's files, by someone who can write them but does not hold the key, and stays closed.

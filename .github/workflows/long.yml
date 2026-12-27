@@ -4,8 +4,10 @@ name: Long tests
 # Linux and macOS, power cuts on a real file system with the checkpoint
 # thread racing commits, and two planted checkpoint bugs that those tests
 # must catch. Also split auth under a crowd of long requests for ten
-# minutes on Linux and macOS. Runs on pull requests that touch what those tests run, weekly,
-# and by hand. A release tags only a commit they passed on.
+# minutes on Linux and macOS, and the whole test suite with TOTP and split
+# auth and without passkeys, which ci.yml runs only in part. Runs on pull
+# requests that touch what those tests run, weekly, and by hand. A release
+# tags only a commit they passed on.
 on:
   pull_request:
     branches: [main, dev]
@@ -69,6 +71,30 @@ jobs:
             grep -E "^kill test: (stopped|[0-9]+ iterations)" "$RUNNER_TEMP/kill.log" || true
             exit 1
           fi
+
+  # Every test with split auth and TOTP and without passkeys (pure Rust, no
+  # AWS-LC). ci.yml runs the unit tests and the integration tests whose file
+  # has a `passkey` or `totp` cfg in this set; here it runs whole.
+  totp:
+    name: TOTP only, every test (${{ matrix.os }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        rust: [stable, "1.85"]
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (TOTP only, every test)
+        run: cargo test --no-default-features --features split-auth,totp,content
+        timeout-minutes: 60
 
   # Split auth for ten minutes under a crowd of threads sending the longest
   # requests allowed and reading replies longer than a pipe holds

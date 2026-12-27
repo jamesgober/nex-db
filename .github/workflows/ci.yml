@@ -18,9 +18,7 @@ jobs:
     name: Test (${{ matrix.os }} / ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
     # A hung test fails the job in about an hour, not at GitHub's six; the
-    # slowest platform (Windows on 1.85) takes about 50 minutes. On Windows
-    # and macOS the two slowest groups of the library's unit tests run in the
-    # `slow-unit-tests` job below instead, beside this one.
+    # slowest platform (Windows on 1.85) takes about 50 minutes.
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -40,12 +38,6 @@ jobs:
             all-features: --all-features
           - rust: "1.85"
             all-features: --features auth,content,split-auth,metrics,audit-export,totp,passkey,mfa,vault
-          - os: macos-15-intel
-            skip: "-- --skip backup::tests:: --skip tamper_tests::"
-          - os: windows-latest
-            skip: "-- --skip backup::tests:: --skip tamper_tests::"
-          - os: windows-11-arm
-            skip: "-- --skip backup::tests:: --skip tamper_tests::"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -94,19 +86,19 @@ jobs:
       - name: Clippy (no default features)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Test (default features)
-        run: cargo test ${{ matrix.skip }}
+        run: cargo test
         timeout-minutes: 30
       - name: Test (all features)
-        run: cargo test ${{ matrix.all-features }} ${{ matrix.skip }}
+        run: cargo test ${{ matrix.all-features }}
         timeout-minutes: 30
       - name: Test (no default features)
-        run: cargo test --no-default-features ${{ matrix.skip }}
+        run: cargo test --no-default-features
         timeout-minutes: 30
       # TOTP without passkeys: pure Rust, no AWS-LC.
       - name: Clippy (TOTP only)
         run: cargo clippy --all-targets --no-default-features --features split-auth,totp,content -- -D warnings
       - name: Test (TOTP only)
-        run: cargo test --no-default-features --features split-auth,totp,content ${{ matrix.skip }}
+        run: cargo test --no-default-features --features split-auth,totp,content
         timeout-minutes: 30
       - name: Build examples
         run: cargo build --examples
@@ -129,43 +121,6 @@ jobs:
         run: cargo doc --no-deps ${{ matrix.all-features }}
         env:
           RUSTDOCFLAGS: "-D warnings"
-
-  # On Windows and macOS, the library's two slowest groups of unit tests
-  # (`backup::tests`, `tamper_tests`) for every feature set the `test` job
-  # runs, beside it: one job running both took longer than a step may. The
-  # `test` job skips exactly these.
-  slow-unit-tests:
-    name: Slow unit tests (${{ matrix.os }} / ${{ matrix.rust }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel, windows-latest, windows-11-arm]
-        rust: [stable, "1.85"]
-        include:
-          - rust: stable
-            all-features: --all-features
-          - rust: "1.85"
-            all-features: --features auth,content,split-auth,metrics,audit-export,totp,passkey,mfa,vault
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Slow unit tests (default features)
-        run: "cargo test --lib -- backup::tests:: tamper_tests::"
-        timeout-minutes: 30
-      - name: Slow unit tests (all features)
-        run: "cargo test --lib ${{ matrix.all-features }} -- backup::tests:: tamper_tests::"
-        timeout-minutes: 30
-      - name: Slow unit tests (no default features)
-        run: "cargo test --lib --no-default-features -- backup::tests:: tamper_tests::"
-        timeout-minutes: 30
-      - name: Slow unit tests (TOTP only)
-        run: "cargo test --lib --no-default-features --features split-auth,totp,content -- backup::tests:: tamper_tests::"
-        timeout-minutes: 30
 
   # Every supported feature set on its own: a `cfg` that names one engine
   # where the code needs the other breaks only the build without that

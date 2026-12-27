@@ -7074,7 +7074,8 @@ impl AuthTx<'_, '_> {
     /// last hour, up to 64 (a sixty-fifth rotation within the hour fails
     /// with [`Error::Busy`]). Since 0.9.58 a session bound to a device
     /// keeps those past the last two for an hour after their rotation, or
-    /// as long as a proof of it holds if that is longer, and
+    /// as long as a proof of it holds if that is longer (at most 64; past
+    /// that the oldest goes), and
     /// a session that ends keeps only the two it replaced last. An older
     /// replaced token reads as `Unknown`. A kept one presented after its
     /// successor was used (more than a minute after its rotation, or any

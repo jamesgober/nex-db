@@ -72,8 +72,9 @@ pub(crate) const ROTATED_KEPT: usize = 2;
 /// A token a rotation replaced less than this long ago is kept whatever
 /// [`ROTATED_KEPT`] says, so rotating a stolen token quickly never makes the
 /// owner's token read as never issued: presenting it is still found as
-/// reuse. A session bound to a device keeps such a token only until it is
-/// this old (see [`SessionTable::link`]), and a session that ends keeps only
+/// reuse. A session bound to a device keeps such a token for this long, or
+/// as long as a proof of it holds if that is longer (see
+/// [`SessionTable::link`]), and a session that ends keeps only
 /// the last [`ROTATED_KEPT`] (see [`SessionTable::trim_ended`]).
 pub(crate) const ROTATED_RECENT_MS: u64 = 60 * 60 * 1000;
 /// The most replaced tokens one session keeps, recent ones included: a
@@ -479,7 +480,9 @@ impl SessionTable {
     /// [`ROTATED_RECENT_MS`] after its rotation, or as long as a proof of the
     /// session holds if that is longer, not a day: its tombstone's time is
     /// brought forward once, by the rotation that takes it past the last
-    /// [`ROTATED_KEPT`]. A bound session rotates only while a proof of its
+    /// [`ROTATED_KEPT`], and later rotations keep it until then, up to
+    /// [`MAX_ROTATED_KEPT`] (past that the oldest goes, as for any session).
+    /// A bound session rotates only while a proof of its
     /// device holds, and a copy rotated under that proof works until the
     /// proof ends, so until then the token it replaced must find it; after
     /// that a copy of an old token can do nothing. A page that proves every
@@ -518,23 +521,29 @@ impl SessionTable {
         let mut shorten = Vec::new();
         while let Some(prev) = links.prev.get(&kept).copied() {
             let replaced_ms = links.next.get(&prev).map_or(0, |(_, at)| *at);
-            let recent = at_ms.saturating_sub(replaced_ms) < ROTATED_RECENT_MS;
+            // How long `prev` is kept past the last two: for a token replaced
+            // while bound, the time set when it passed them (or set now, for
+            // the one this rotation takes past them); else an hour.
+            let keep = match links.bound.get(&prev) {
+                Some(&set) if bound && count == ROTATED_KEPT => set.max(kept_ms),
+                Some(&set) if bound => set,
+                _ => ROTATED_RECENT_MS,
+            };
+            let recent = at_ms.saturating_sub(replaced_ms) < keep;
             if count >= MAX_ROTATED_KEPT || (count >= ROTATED_KEPT && !recent) {
                 break;
             }
             // The token this rotation takes past the last two; those before
             // it were brought forward by the rotations that took them past.
-            if count == ROTATED_KEPT && bound {
-                if let Some(when_replaced) = links.bound.get(&prev) {
-                    let keep = kept_ms.max(*when_replaced);
-                    shorten.push((prev, replaced_ms.saturating_add(keep)));
-                }
+            if count == ROTATED_KEPT && bound && links.bound.contains_key(&prev) {
+                shorten.push((prev, keep, replaced_ms.saturating_add(keep)));
             }
             kept = prev;
             count += 1;
         }
         self.drop_before(&mut w, &mut links, kept);
-        for (digest, until_ms) in shorten {
+        for (digest, keep, until_ms) in shorten {
+            let _ = links.bound.insert(digest, keep);
             self.shorten(&mut w, &digest, until_ms);
         }
     }
@@ -1857,6 +1866,73 @@ mod tests {
         let _ = table.reclaim(5 * 60 * MINUTE + 1000 + TICK_MS);
         assert_eq!(table.get(&digest(1)), None);
         assert_eq!(table.len(), 1 + ROTATED_KEPT);
+    }
+
+    /// A rotation after the hour, still under a five-hour proof, keeps the
+    /// tokens replaced before it: a thief who rotates a copy three times,
+    /// waits 61 minutes and rotates once more is still found by the owner's
+    /// token.
+    #[test]
+    fn test_a_rotation_after_the_hour_keeps_tokens_within_a_long_proof() {
+        let table = table();
+        let kind = proving_every(5 * 60 * MINUTE);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=3u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        rotate_as(&table, kind, 4, 5, 61 * MINUTE);
+        assert_eq!(table.len(), 5);
+        assert_eq!(kept_until(&table, 1), Some(1000 + 5 * 60 * MINUTE));
+        assert_eq!(
+            table.reuse_of(&digest(1), 62 * MINUTE).map(|r| r.current),
+            Some(digest(5))
+        );
+        // An hour-long proof: the same rotation drops them, as before.
+        let table = SessionTable::new(10_000, 0);
+        let kind = proving_every(10 * MINUTE);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=3u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        rotate_as(&table, kind, 4, 5, 61 * MINUTE);
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+        assert_eq!(table.reuse_of(&digest(1), 62 * MINUTE), None);
+    }
+
+    /// A session with 24-hour proofs that rotates every 14 minutes and 24
+    /// seconds, 100 times in a day, never waits: the hour holds about four
+    /// rotations, far from the limit. It keeps the newest
+    /// [`MAX_ROTATED_KEPT`] replaced tokens, all within their proof time;
+    /// each rotation past that drops the oldest, as for any session.
+    #[test]
+    fn test_a_day_of_rotations_under_24_hour_proofs_keeps_the_newest_64() {
+        let table = SessionTable::new(10_000, 0);
+        let kind = proving_every(24 * 60 * MINUTE);
+        let step = 24 * 60 * MINUTE / 100;
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=100u8 {
+            let at = u64::from(n) * step;
+            assert!(
+                table.recent_rotations(&digest(n), at) < MAX_ROTATED_KEPT,
+                "rotation {n} would wait"
+            );
+            rotate_as(&table, kind, n, n + 1, at);
+            assert_eq!(
+                table.len(),
+                1 + usize::from(n).min(MAX_ROTATED_KEPT),
+                "after rotation {n}"
+            );
+        }
+        let now = 100 * step;
+        assert_eq!(table.links_len(), MAX_ROTATED_KEPT);
+        assert_eq!(table.bound_links_len(), MAX_ROTATED_KEPT);
+        // Tokens 37 to 100 are kept and lead to the session; 1 to 36 went.
+        let oldest = 101 - MAX_ROTATED_KEPT as u8;
+        for n in 1..=100u8 {
+            let found = table.reuse_of(&digest(n), now).map(|r| r.current);
+            let want = (n >= oldest).then_some(digest(101));
+            assert_eq!(found, want, "token {n}");
+        }
     }
 
     /// A token's time is set once, when it passes the last two, from the

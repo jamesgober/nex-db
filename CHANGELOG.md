@@ -15,6 +15,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
   - Unbound sessions that are still live keep the rule of 0.9.55, so every reuse found before is still found for them.
 - A database written by 0.9.55 to 0.9.57 may hold many day-long entries of replaced tokens. They are not shortened at the upgrade: the links between a session's tokens are not saved in a checkpoint, so these entries run out within a day of their rotation. Nothing to do. The file format did not change.
 
+### Fixed
+
+- **On Unix, a database reopened at once could be refused as locked (D-342).** The lock on a database directory belongs to the open lock file, and a child process holds a copy of every open file from its start until it runs its program. A program that starts other processes (split auth does) and opened a database right after closing it could get `Error::Locked` (NEX-1006) for a moment: up to 348 of 2,000 opens in a test beside a thread starting processes. The lock is now released before the file is closed, which lets go for every copy at once; none of the 2,000 opens is refused. Windows, and builds with Rust older than 1.89 (which lock with a process id file), were not affected.
+
 ## [0.9.57] - 2026-12-27
 
 - A security release: the database now notices many changes made to its files, or to a backup's files, by someone who can write them but does not hold the key, and stays closed.

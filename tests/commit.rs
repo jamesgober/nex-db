@@ -611,6 +611,88 @@ fn test_rotations_keep_a_constant_entry_count_and_catch_reuse() {
     );
 }
 
+/// A session that ends keeps only the last two tokens its rotations
+/// replaced: older ones read as never issued at once, not a day later. The
+/// same after a reopen, and after a replay of the log (a first backup copies
+/// the session checkpoint from before the rotations, and the log after it).
+#[test]
+fn test_an_ended_session_keeps_its_last_two_replaced_tokens() {
+    let dir = TempDir::new("ended-chain");
+    let events = Events::default();
+    let open = |path: &std::path::Path| {
+        Database::builder(path)
+            .observer(events.clone())
+            .open()
+            .unwrap()
+    };
+    let db = open(&dir.0);
+    let password = db.auth().hash_password("pw").unwrap();
+    let ann = db
+        .auth()
+        .create_account("ann@example.com", &password)
+        .unwrap();
+    let base = db.memory().sessions();
+    let rotated_ten_times = |db: &Database| {
+        let mut tokens = vec![db.auth().issue_session(ann, SessionSpec::web()).unwrap()];
+        for _ in 0..10 {
+            let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
+            tokens.push(next);
+        }
+        tokens
+    };
+    // One session revoked, one ended by a sign-out everywhere.
+    let first = rotated_ten_times(&db);
+    assert_eq!(db.memory().sessions(), base + 11);
+    assert!(db.auth().revoke(&first[10]).unwrap());
+    assert_eq!(db.memory().sessions(), base + 3);
+    let second = rotated_ten_times(&db);
+    assert_eq!(db.auth().revoke_all(ann).unwrap(), 1);
+    assert_eq!(db.memory().sessions(), base + 6);
+    let backup = dir.0.with_extension("backup");
+    let _ = db.backup(&backup).unwrap();
+    drop(db);
+
+    let rotated = Validation::Revoked {
+        reason: RevokeReason::Rotated,
+    };
+    let check = |db: &Database| {
+        assert_eq!(db.memory().sessions(), base + 6);
+        for tokens in [&first, &second] {
+            for old in &tokens[..8] {
+                assert_eq!(db.auth().validate(old).unwrap(), Validation::Unknown);
+            }
+            for kept in &tokens[8..10] {
+                assert_eq!(db.auth().validate(kept).unwrap(), rotated);
+            }
+            assert!(matches!(
+                db.auth().validate(&tokens[10]).unwrap(),
+                Validation::Revoked { .. }
+            ));
+        }
+    };
+    // Reopened: from the session checkpoint the close wrote.
+    let db = open(&dir.0);
+    check(&db);
+    drop(db);
+    // Restored: the log replayed over the older checkpoint.
+    let restored = dir.0.with_extension("restored");
+    let _ = nex_db::restore(&backup, &restored, nex_db::RestorePoint::Latest).unwrap();
+    let db = open(&restored);
+    check(&db);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&backup);
+    let _ = std::fs::remove_dir_all(&restored);
+    // No session was left to revoke for any token presented.
+    assert!(
+        !events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SecurityEvent::RotatedTokenReused { .. }))
+    );
+}
+
 #[test]
 fn test_ban_ends_sessions_and_blocks_sign_in_for_any_password() {
     let dir = TempDir::new("ban");

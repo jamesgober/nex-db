@@ -6,8 +6,9 @@ name: Long tests
 # must catch. Also split auth under a crowd of long requests for ten
 # minutes on Linux and macOS, and the whole test suite with TOTP and split
 # auth and without passkeys, which ci.yml runs only in part. Runs on pull
-# requests that touch what those tests run, weekly, and by hand. A release
-# tags only a commit they passed on.
+# requests that touch what those tests run (the whole TOTP set not), weekly,
+# and by hand. A release tags only a commit they passed on, started by hand
+# on that commit.
 on:
   pull_request:
     branches: [main, dev]
@@ -74,9 +75,12 @@ jobs:
 
   # Every test with split auth and TOTP and without passkeys (pure Rust, no
   # AWS-LC). ci.yml runs the unit tests and the integration tests whose file
-  # has a `passkey` or `totp` cfg in this set; here it runs whole.
+  # has a `passkey` or `totp` cfg in this set; here it runs whole. Weekly
+  # and by hand only, not on pull requests: six jobs on nearly every pull
+  # request would cost more than the shorter step in ci.yml saves.
   totp:
     name: TOTP only, every test (${{ matrix.os }} / ${{ matrix.rust }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:

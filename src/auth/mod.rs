@@ -7073,7 +7073,8 @@ impl AuthTx<'_, '_> {
     /// day at most, and since 0.9.55 every other token it replaced in the
     /// last hour, up to 64 (a sixty-fifth rotation within the hour fails
     /// with [`Error::Busy`]). Since 0.9.58 a session bound to a device
-    /// keeps those past the last two for an hour after their rotation, and
+    /// keeps those past the last two for an hour after their rotation, or
+    /// as long as a proof of it holds if that is longer, and
     /// a session that ends keeps only the two it replaced last. An older
     /// replaced token reads as `Unknown`. A kept one presented after its
     /// successor was used (more than a minute after its rotation, or any
@@ -7083,8 +7084,10 @@ impl AuthTx<'_, '_> {
     /// and the proof carries over to the new token. Rotate a bound session
     /// right after a proof: rotated at other times, a copy of its token
     /// taken while that proof holds can be rotated as well, and such a
-    /// copy presented more than an hour after its token was replaced is no
-    /// longer found.
+    /// copy presented after that time, once that proof has ended, is no
+    /// longer found. If the application changes a session kind's proof
+    /// time between opens, a token already replaced keeps the longer of the
+    /// time it was replaced under and the time when it passes the last two.
     ///
     /// # Errors
     ///

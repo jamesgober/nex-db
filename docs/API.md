@@ -560,7 +560,7 @@ opaque to nex-db.
 | `issue_session(account, spec) -> Result<Token>` | 0.1 | P0 | durable; since 0.9 refused (`Invalid`, `reason = "may not sign in"`) for an account whose standing blocks sign-in now (locked out, suspended, banned), a standing changed earlier in the same transaction included |
 | `revoke(token) -> Result<bool>` | 0.1 | P0 | takes effect ahead of ordinary commits; `false` when the token names no session or one already revoked; on a decoy (0.8), `false`, `SecurityEvent::DecoyPresented`, and the decoy stays planted |
 | `retire_decoy(token) -> Result<bool>` | 0.8 | defence | removes a planted decoy; `false` when the token is not one; also in a transaction |
-| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below); since 0.9.55 it also keeps every token it replaced in the last hour, up to 64, and a sixty-fifth rotation within the hour fails with `Busy { what: "session rotation" }`, leaving the token it was given working, so go on with that one; since 0.9.55 a full table fails it with `Busy`, as for an issue; since 0.9.58 a session bound to a device keeps the tokens past the last two for an hour after their rotation, and a session that ends keeps only the two it replaced last (see below) |
+| `rotate(token) -> Result<Token>` | 0.3 | P0 | the old token becomes `Revoked { Rotated }`; since 0.9.35 a session keeps only the two tokens it replaced last (for a day at most), and one presented after its successor was used revokes the session (see below); since 0.9.55 it also keeps every token it replaced in the last hour, up to 64, and a sixty-fifth rotation within the hour fails with `Busy { what: "session rotation" }`, leaving the token it was given working, so go on with that one; since 0.9.55 a full table fails it with `Busy`, as for an issue; since 0.9.58 a session bound to a device keeps the tokens past the last two for an hour after their rotation, or as long as a proof of it holds if that is longer, and a session that ends keeps only the two it replaced last (see below) |
 | `revoke_all(account) -> Result<u32>` | 0.3 | P0 | signs the account out everywhere; returns how many sessions ended |
 | `sessions(account) -> Result<Vec<SessionInfo>>` | 0.4 | P2 | newest first; `SessionInfo`: `id()`, `created_at()`, `expires_at()`, `last_used_at()`, `idle_limit()`; never tokens or digests; single-use tokens are not listed |
 | `revoke_session(account, SessionId) -> Result<bool>` | 0.4 | P2 | for "sign out that device"; a `SessionId` (32 hex digits as text) is a keyed digest of the session's digest: random to anyone without the keys and no way to the token; also in a transaction |
@@ -1277,7 +1277,8 @@ binding and the proof, and refuses a bound session with no fresh proof.
 Rotating after every proof (0.9.35, 0.9.55, 0.9.58): a session keeps
 itself, the two tokens it replaced last, and every other token it replaced
 in the last hour, up to 64. A bound session's tokens past the last two end
-an hour after their rotation; an unbound session's go at its next rotation
+an hour after their rotation, or as long as a proof of the session holds
+if that is longer; an unbound session's go at its next rotation
 an hour or more after their own, or after a day. When a session ends
 (revoked, signed out everywhere, evicted for a newer one, or past its expiry
 or idle limit) only the two tokens it replaced last stay, for a day at most.
@@ -1291,10 +1292,15 @@ used revokes the session (`Revoked { Revoked }`) and raises
 gets a minute after its rotation for a request already in flight, the one
 before it gets none, because its successor was presented to rotate.
 
-For a bound session, a copy of a token presented more than an hour after it
-was replaced (past the last two) is not found: a bound session is rotated
-only while a proof of its device holds, so a copy without the device key
-cannot use the session past that proof. This rests on rotating a bound
+For a bound session, a copy of a token presented after that time (past the
+last two) is not found: a bound session is rotated only while a proof of
+its device holds, and a copy rotated under that proof works only until the
+proof ends, so a copy without the device key cannot use the session past
+that time. A token already replaced keeps the longer of the proof time it
+was replaced under and the one when it passes the last two, so a proof time
+changed between opens never shortens it. When a session ends, a thief who
+rotated a stolen token three times and then signed out leaves the owner's
+copy reading `Unknown`, with no event. This rests on rotating a bound
 session only right after a proof. A proof holds for its `every` time and
 carries over to the new token, so an application that rotates at other
 times lets a copy taken while the proof holds be rotated as well. The links

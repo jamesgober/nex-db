@@ -2736,6 +2736,7 @@ mod tests {
     /// limit of that many cases running at once, so tests run together
     /// never ask for more. A case that panics fails the test (once the
     /// other cases have finished).
+    #[cfg(feature = "auth")]
     fn side_by_side<T: Send>(n: usize, case: impl Fn(usize) -> T + Sync) -> Vec<T> {
         use std::sync::{
             Condvar, Mutex, PoisonError,

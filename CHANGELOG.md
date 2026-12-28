@@ -6,6 +6,12 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.58] - 2026-12-27
+
+- Sessions keep fewer entries in the session table: a session bound to a device keeps the tokens it replaced for an hour, or as long as a proof of it holds if that is longer, instead of a day, and a session that ends keeps only the two it replaced last.
+- On Unix, a database reopened at once by a program that starts other processes is no longer refused as locked.
+- Upgrade at any time; nothing to do. The file format did not change, and going back to 0.9.57 works.
+
 ### Changed
 
 - **Fewer session table entries for bound sessions and ended sessions (D-341).** A session bound to a device now keeps a token its rotations replaced, past the last two, for an hour after its rotation, or as long as a proof of the session holds if that is longer, instead of a day; rotations within that time keep it too. A session keeps at most 64 replaced tokens, as before: past that the oldest goes, even within its time. A session that ends (revoked, signed out everywhere, evicted for a newer one, or past its expiry or idle limit) now keeps only the two tokens it replaced last. A page that proves its device every four minutes holds 16 entries while it proves and 3 an hour after it stops, where 0.9.55 to 0.9.57 kept the 16 for a day; a visitor who signs out leaves 3. On those versions the default table of 1,000,000 entries filled at about 55,000 such visitors a day, and a full table refuses new sign-ins.
@@ -1623,7 +1629,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.57...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.58...HEAD
+[0.9.58]: https://github.com/jamesgober/nex-db/compare/v0.9.57...v0.9.58
 [0.9.57]: https://github.com/jamesgober/nex-db/compare/v0.9.56...v0.9.57
 [0.9.56]: https://github.com/jamesgober/nex-db/compare/v0.9.55...v0.9.56
 [0.9.55]: https://github.com/jamesgober/nex-db/compare/v0.9.54...v0.9.55

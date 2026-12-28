@@ -72,7 +72,10 @@ pub(crate) const ROTATED_KEPT: usize = 2;
 /// A token a rotation replaced less than this long ago is kept whatever
 /// [`ROTATED_KEPT`] says, so rotating a stolen token quickly never makes the
 /// owner's token read as never issued: presenting it is still found as
-/// reuse.
+/// reuse. A session bound to a device keeps such a token for this long, or
+/// as long as a proof of it holds if that is longer (see
+/// [`SessionTable::link`]), and a session that ends keeps only
+/// the last [`ROTATED_KEPT`] (see [`SessionTable::trim_ended`]).
 pub(crate) const ROTATED_RECENT_MS: u64 = 60 * 60 * 1000;
 /// The most replaced tokens one session keeps, recent ones included: a
 /// rotation that would go past it while they are all recent is refused.
@@ -357,11 +360,16 @@ struct Links {
     next: HashMap<[u8; 32], ([u8; 32], u64)>,
     /// A token's predecessor.
     prev: HashMap<[u8; 32], [u8; 32]>,
+    /// Replaced tokens whose session was bound to a device when the
+    /// rotation that replaced them applied, each with how long a proof of
+    /// that session held then: see [`SessionTable::link`].
+    bound: HashMap<[u8; 32], u64>,
 }
 
 impl Links {
     /// Forget `digest`, whose slot is gone.
     fn unlink(&mut self, digest: &[u8; 32]) {
+        let _ = self.bound.remove(digest);
         if let Some((next, _)) = self.next.remove(digest) {
             if self.prev.get(&next) == Some(digest) {
                 let _ = self.prev.remove(&next);
@@ -466,26 +474,101 @@ impl SessionTable {
     /// [`MAX_ROTATED_KEPT`] in all). An older one's tombstone is removed, so
     /// its token reads as never issued. Decided by the rotations' own times,
     /// so a replay keeps the same ones.
+    ///
+    /// For a session bound to a device, a token kept only because it is
+    /// recent (past the last [`ROTATED_KEPT`]) is kept for
+    /// [`ROTATED_RECENT_MS`] after its rotation, or as long as a proof of the
+    /// session holds if that is longer, not a day: its tombstone's time is
+    /// brought forward once, by the rotation that takes it past the last
+    /// [`ROTATED_KEPT`], and later rotations keep it until then, up to
+    /// [`MAX_ROTATED_KEPT`] (past that the oldest goes, as for any session).
+    /// A bound session rotates only while a proof of its
+    /// device holds, and a copy rotated under that proof works until the
+    /// proof ends, so until then the token it replaced must find it; after
+    /// that a copy of an old token can do nothing. A page that proves every
+    /// few minutes would otherwise leave a tombstone per proof for a day
+    /// after it closed.
+    ///
+    /// Only a token replaced while its session was bound, by a rotation that
+    /// finds the session still bound, is brought forward, and its time uses
+    /// the longer of the proof's time when it was replaced and when it is
+    /// brought forward. A session's binding and its proof's time are set at
+    /// its issue, a rotation keeps both, and removing the device ends the
+    /// session, so these always agree; checking both keeps the rule from
+    /// shortening a token replaced while its session was unbound, or by a
+    /// shorter proof time than the one it was replaced under.
     pub(crate) fn link(&self, old: [u8; 32], new: [u8; 32], at_ms: u64) {
         let mut w = self.writer();
+        let bound = self.table.get(&new).is_some_and(|found| {
+            kind(&found.words) == KIND_LIVE && found.words[6] & FLAG_BOUND != 0
+        });
+        // How long a token past the last two is kept: an hour, or as long
+        // as a proof of the session holds if that is longer.
+        let kept_ms = self
+            .bindings()
+            .get(&new)
+            .map_or(0, |binding| binding.bound.every_ms)
+            .max(ROTATED_RECENT_MS);
         let mut links = self.links();
         let _ = links.next.insert(old, (new, at_ms));
         let _ = links.prev.insert(new, old);
+        if bound {
+            let _ = links.bound.insert(old, kept_ms);
+        }
         // Walk back past the kept ones; drop the rest of the chain.
         let mut kept = new;
         let mut count = 0;
+        let mut shorten = Vec::new();
         while let Some(prev) = links.prev.get(&kept).copied() {
             let replaced_ms = links.next.get(&prev).map_or(0, |(_, at)| *at);
-            let recent = at_ms.saturating_sub(replaced_ms) < ROTATED_RECENT_MS;
+            // How long `prev` is kept past the last two: for a token replaced
+            // while bound, the time set when it passed them (or set now, for
+            // the one this rotation takes past them); else an hour.
+            let keep = match links.bound.get(&prev) {
+                Some(&set) if bound && count == ROTATED_KEPT => set.max(kept_ms),
+                Some(&set) if bound => set,
+                _ => ROTATED_RECENT_MS,
+            };
+            let recent = at_ms.saturating_sub(replaced_ms) < keep;
             if count >= MAX_ROTATED_KEPT || (count >= ROTATED_KEPT && !recent) {
                 break;
+            }
+            // The token this rotation takes past the last two; those before
+            // it were brought forward by the rotations that took them past.
+            if count == ROTATED_KEPT && bound && links.bound.contains_key(&prev) {
+                shorten.push((prev, keep, replaced_ms.saturating_add(keep)));
             }
             kept = prev;
             count += 1;
         }
+        self.drop_before(&mut w, &mut links, kept);
+        for (digest, keep, until_ms) in shorten {
+            let _ = links.bound.insert(digest, keep);
+            self.shorten(&mut w, &digest, until_ms);
+        }
+    }
+
+    /// Bring the tombstone of `digest` forward to `until_ms`, when it would
+    /// be kept longer. Called under the writer's lock.
+    fn shorten(&self, w: &mut Writer, digest: &[u8; 32], until_ms: u64) {
+        if let Some(found) = self.table.get(digest) {
+            if kind(&found.words) == KIND_REVOKED && found.words[3] > until_ms {
+                let mut words = found.words;
+                words[3] = until_ms;
+                let _ = self.table.update(found.at, &words, None);
+                let _ = w.wheel.insert(until_ms, found.at.to_u64());
+            }
+        }
+    }
+
+    /// Remove the rotations before `kept` in its chain: their links, and the
+    /// tombstones of the tokens they replaced, which then read as never
+    /// issued. Called under the writer's lock.
+    fn drop_before(&self, w: &mut Writer, links: &mut Links, kept: [u8; 32]) {
         let mut gone = links.prev.remove(&kept);
         while let Some(digest) = gone {
             let _ = links.next.remove(&digest);
+            let _ = links.bound.remove(&digest);
             gone = links.prev.remove(&digest);
             if let Some(found) = self.table.get(&digest) {
                 if kind(&found.words) == KIND_REVOKED {
@@ -494,6 +577,25 @@ impl SessionTable {
                 }
             }
         }
+    }
+
+    /// The session whose last token is `end` has ended: of the tokens its
+    /// rotations replaced, only the last [`ROTATED_KEPT`] stay. With no live
+    /// session left, [`reuse_of`](Self::reuse_of) finds nothing for any of
+    /// them, so the older ones would only make a token read as revoked
+    /// rather than unknown, each holding an entry for up to a day. The last
+    /// two stay so a request the browser sent just before still reads as
+    /// replaced. Called under the writer's lock.
+    fn trim_ended(&self, w: &mut Writer, end: [u8; 32]) {
+        let mut links = self.links();
+        let mut kept = end;
+        for _ in 0..ROTATED_KEPT {
+            match links.prev.get(&kept) {
+                Some(prev) => kept = *prev,
+                None => return,
+            }
+        }
+        self.drop_before(w, &mut links, kept);
     }
 
     /// For a rotated token's `digest`: the live session its rotations lead
@@ -533,6 +635,16 @@ impl SessionTable {
             count += 1;
         }
         count
+    }
+
+    /// How many replaced tokens are marked as replaced while bound.
+    #[cfg(test)]
+    pub(crate) fn bound_links_len(&self) -> usize {
+        self.links
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bound
+            .len()
     }
 
     /// How many rotations are linked: at most [`MAX_ROTATED_KEPT`] per live
@@ -794,6 +906,11 @@ impl SessionTable {
                 let _ = self.table.update(found.at, &words, None);
                 if was_live {
                     self.note_ended(&mut w, account, found.at, digest);
+                    // A rotation's chain goes on in `link`; any other end
+                    // is the session's.
+                    if reason != RevokeReason::Rotated {
+                        self.trim_ended(&mut w, digest);
+                    }
                 }
                 Ok(())
             }
@@ -823,6 +940,7 @@ impl SessionTable {
                     let _ = w.wheel.insert(until, place);
                     self.unbind(&digest, &found.words);
                     self.note_ended(&mut w, account, at, digest);
+                    self.trim_ended(&mut w, digest);
                 }
                 Some(Slot::Live(_)) => kept.push(place),
                 _ => {}
@@ -877,7 +995,10 @@ impl SessionTable {
             let when = deadline(&found.words, seen);
             if when <= now_ms {
                 match kind(&found.words) {
-                    KIND_LIVE => w.unindex(account_of(&found.words), at),
+                    KIND_LIVE => {
+                        w.unindex(account_of(&found.words), at);
+                        self.trim_ended(&mut w, digest);
+                    }
                     KIND_REVOKED => w.forget_ended(account_of(&found.words), at),
                     _ => {}
                 }
@@ -934,6 +1055,7 @@ impl SessionTable {
         if let Some(found) = self.table.get(&digest) {
             if kind(&found.words) == KIND_LIVE {
                 w.unindex(account_of(&found.words), found.at);
+                self.trim_ended(&mut w, digest);
                 let _ = self.table.remove(found.at);
                 self.unbind(&digest, &found.words);
                 self.links().unlink(&digest);
@@ -1016,7 +1138,7 @@ impl SessionTable {
         let bindings = map(&self.bindings());
         let links = {
             let links = self.links.read().unwrap_or_else(PoisonError::into_inner);
-            map(&links.next) + map(&links.prev)
+            map(&links.next) + map(&links.prev) + map(&links.bound)
         };
         table + writer + bindings + links
     }
@@ -1533,6 +1655,477 @@ mod tests {
             .revoke(digest(3), RevokeReason::Revoked, 6_000)
             .unwrap();
         assert_eq!(table.reuse_of(&digest(1), 7_000), None);
+    }
+
+    /// Rotate a session ten times a second apart, so every replaced token
+    /// is recent and kept: the table holds the session and ten tombstones.
+    fn ten_rotations(table: &SessionTable, first: u8) {
+        ten_rotations_of(table, first, session());
+    }
+
+    fn ten_rotations_of(table: &SessionTable, first: u8, session: Session) {
+        table.insert(digest(first), session, 0).unwrap();
+        for n in first..first + 10 {
+            table
+                .revoke(
+                    digest(n),
+                    RevokeReason::Rotated,
+                    1_000 + u64::from(n) * 1000,
+                )
+                .unwrap();
+            table.insert(digest(n + 1), session, 0).unwrap();
+            table.link(digest(n), digest(n + 1), 1_000 + u64::from(n) * 1000);
+        }
+    }
+
+    /// The tokens `first..first + 11` of a session [`ten_rotations`] made,
+    /// after the session ended: the last two replaced read as rotated, the
+    /// older ones as never issued, and none leads to a session.
+    fn kept_after_the_end(table: &SessionTable, first: u8) {
+        for n in first..first + 8 {
+            assert_eq!(table.get(&digest(n)), None, "token {n}");
+        }
+        for n in [first + 8, first + 9] {
+            assert_eq!(
+                table.get(&digest(n)),
+                Some(Slot::Revoked(RevokeReason::Rotated))
+            );
+            assert_eq!(table.reuse_of(&digest(n), 20_000), None);
+        }
+    }
+
+    /// When a session ends, only the last two tokens its rotations replaced
+    /// stay, whichever way it ends: revoked, signed out everywhere, evicted,
+    /// or expired.
+    #[test]
+    fn test_an_ended_session_keeps_only_its_last_two_replaced_tokens() {
+        // Revoked.
+        let table = table();
+        ten_rotations(&table, 1);
+        assert_eq!(table.len(), 11);
+        table
+            .revoke(digest(11), RevokeReason::Revoked, 15_000)
+            .unwrap();
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+        assert_eq!(table.links_len(), ROTATED_KEPT);
+        kept_after_the_end(&table, 1);
+        assert_eq!(
+            table.get(&digest(11)),
+            Some(Slot::Revoked(RevokeReason::Revoked))
+        );
+
+        // Signed out everywhere.
+        let table = SessionTable::new(10_000, 0);
+        ten_rotations(&table, 1);
+        table.raise(AccountId::from_bytes([7; 16]), 1, 15_000);
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+        kept_after_the_end(&table, 1);
+
+        // Evicted for a newer session: its own token reads as never issued.
+        let table = SessionTable::new(10_000, 0);
+        ten_rotations(&table, 1);
+        table.evict(digest(11));
+        assert_eq!(table.len(), ROTATED_KEPT);
+        kept_after_the_end(&table, 1);
+        assert_eq!(table.get(&digest(11)), None);
+
+        // Ended by its idle limit, at 5 s, long before its expiry, which is
+        // when its tombstones would end.
+        let table = SessionTable::new(10_000, 0);
+        let idle = Session {
+            expires_ms: 1_000_000,
+            idle_ms: 5_000,
+            ..session()
+        };
+        ten_rotations_of(&table, 1, idle);
+        assert_eq!(table.reclaim(1 + 5_000 + TICK_MS), 1);
+        assert_eq!(table.len(), ROTATED_KEPT);
+        kept_after_the_end(&table, 1);
+    }
+
+    /// A rotation is not an end: the chain goes on, and every recent token
+    /// still leads to the session.
+    #[test]
+    fn test_a_rotation_does_not_trim_the_chain() {
+        let table = table();
+        ten_rotations(&table, 1);
+        assert_eq!(table.len(), 11);
+        assert_eq!(
+            table.reuse_of(&digest(1), 12_000).map(|r| r.current),
+            Some(digest(11))
+        );
+    }
+
+    const MINUTE: u64 = 60 * 1000;
+
+    /// A session for thirty days, bound to a device or not.
+    fn month(bound: bool) -> Session {
+        Session {
+            expires_ms: 30 * TOMBSTONE_MS,
+            bound: bound.then_some(Bound {
+                device: [1; 16],
+                every_ms: 5 * MINUTE,
+            }),
+            ..session()
+        }
+    }
+
+    /// Rotate `digest(from)` into `digest(to)` at `at`, the new token
+    /// keeping `kind`'s session, as a commit applies a rotation.
+    fn rotate_as(table: &SessionTable, kind: Session, from: u8, to: u8, at: u64) {
+        table
+            .revoke(digest(from), RevokeReason::Rotated, at)
+            .unwrap();
+        table.insert(digest(to), kind, 0).unwrap();
+        table.link(digest(from), digest(to), at);
+    }
+
+    /// A token replaced more than two rotations ago, presented 59 minutes
+    /// after its rotation, still leads to the session in both kinds; at 61
+    /// minutes a bound session's has gone, an unbound one's has not (it
+    /// goes at the next rotation an hour after its own, or after a day).
+    #[test]
+    fn test_reuse_at_59_and_61_minutes_bound_and_not() {
+        for bound in [true, false] {
+            let table = table();
+            let kind = month(bound);
+            table.insert(digest(1), kind, 0).unwrap();
+            for n in 1..=3u8 {
+                rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+            }
+            assert_eq!(table.len(), 4);
+            let at = |minutes: u64| 1000 + minutes * MINUTE;
+            let _ = table.reclaim(at(59));
+            assert_eq!(
+                table.reuse_of(&digest(1), at(59)).map(|r| r.current),
+                Some(digest(4)),
+                "bound {bound}"
+            );
+            let _ = table.reclaim(at(61));
+            let found = table.reuse_of(&digest(1), at(61)).map(|r| r.current);
+            if bound {
+                assert_eq!(found, None);
+                assert_eq!(table.get(&digest(1)), None);
+                assert_eq!(table.len(), 1 + ROTATED_KEPT);
+            } else {
+                assert_eq!(found, Some(digest(4)));
+                assert_eq!(table.len(), 4);
+            }
+            // The last two replaced stay a day in both.
+            for n in [2, 3] {
+                assert_eq!(
+                    table.get(&digest(n)),
+                    Some(Slot::Revoked(RevokeReason::Rotated))
+                );
+                assert!(table.reuse_of(&digest(n), at(61)).is_some());
+            }
+        }
+    }
+
+    /// A bound session with this proof time, for thirty days.
+    fn proving_every(every_ms: u64) -> Session {
+        Session {
+            bound: Some(Bound {
+                device: [1; 16],
+                every_ms,
+            }),
+            ..month(true)
+        }
+    }
+
+    /// The time a tombstone is kept until, as a checkpoint saves it.
+    fn kept_until(table: &SessionTable, n: u8) -> Option<u64> {
+        table
+            .snapshot()
+            .into_iter()
+            .find(|(d, ..)| *d == digest(n))
+            .map(|(.., time)| time)
+    }
+
+    /// A bound session whose proofs hold for longer than an hour keeps a
+    /// replaced token as long as a proof can hold: a copy rotated under the
+    /// owner's proof works until that proof ends, and the owner's token
+    /// must find it until then.
+    #[test]
+    fn test_a_long_proof_keeps_the_replaced_tokens_as_long() {
+        let table = table();
+        let kind = proving_every(5 * 60 * MINUTE);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=3u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        assert_eq!(kept_until(&table, 1), Some(1000 + 5 * 60 * MINUTE));
+        // Past the hour, within the proof's time: still found.
+        let _ = table.reclaim(61 * MINUTE);
+        assert_eq!(
+            table.reuse_of(&digest(1), 61 * MINUTE).map(|r| r.current),
+            Some(digest(4))
+        );
+        let _ = table.reclaim(5 * 60 * MINUTE);
+        assert!(table.reuse_of(&digest(1), 5 * 60 * MINUTE).is_some());
+        let _ = table.reclaim(5 * 60 * MINUTE + 1000 + TICK_MS);
+        assert_eq!(table.get(&digest(1)), None);
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+    }
+
+    /// A rotation after the hour, still under a five-hour proof, keeps the
+    /// tokens replaced before it: a thief who rotates a copy three times,
+    /// waits 61 minutes and rotates once more is still found by the owner's
+    /// token.
+    #[test]
+    fn test_a_rotation_after_the_hour_keeps_tokens_within_a_long_proof() {
+        let table = table();
+        let kind = proving_every(5 * 60 * MINUTE);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=3u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        rotate_as(&table, kind, 4, 5, 61 * MINUTE);
+        assert_eq!(table.len(), 5);
+        assert_eq!(kept_until(&table, 1), Some(1000 + 5 * 60 * MINUTE));
+        assert_eq!(
+            table.reuse_of(&digest(1), 62 * MINUTE).map(|r| r.current),
+            Some(digest(5))
+        );
+        // An hour-long proof: the same rotation drops them, as before.
+        let table = SessionTable::new(10_000, 0);
+        let kind = proving_every(10 * MINUTE);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=3u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        rotate_as(&table, kind, 4, 5, 61 * MINUTE);
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+        assert_eq!(table.reuse_of(&digest(1), 62 * MINUTE), None);
+    }
+
+    /// A session with 24-hour proofs that rotates every 14 minutes and 24
+    /// seconds, 100 times in a day, never waits: the hour holds about four
+    /// rotations, far from the limit. It keeps the newest
+    /// [`MAX_ROTATED_KEPT`] replaced tokens, all within their proof time;
+    /// each rotation past that drops the oldest, as for any session.
+    #[test]
+    fn test_a_day_of_rotations_under_24_hour_proofs_keeps_the_newest_64() {
+        let table = SessionTable::new(10_000, 0);
+        let kind = proving_every(24 * 60 * MINUTE);
+        let step = 24 * 60 * MINUTE / 100;
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=100u8 {
+            let at = u64::from(n) * step;
+            assert!(
+                table.recent_rotations(&digest(n), at) < MAX_ROTATED_KEPT,
+                "rotation {n} would wait"
+            );
+            rotate_as(&table, kind, n, n + 1, at);
+            assert_eq!(
+                table.len(),
+                1 + usize::from(n).min(MAX_ROTATED_KEPT),
+                "after rotation {n}"
+            );
+        }
+        let now = 100 * step;
+        assert_eq!(table.links_len(), MAX_ROTATED_KEPT);
+        assert_eq!(table.bound_links_len(), MAX_ROTATED_KEPT);
+        // Tokens 37 to 100 are kept and lead to the session; 1 to 36 went.
+        let oldest = 101 - MAX_ROTATED_KEPT as u8;
+        for n in 1..=100u8 {
+            let found = table.reuse_of(&digest(n), now).map(|r| r.current);
+            let want = (n >= oldest).then_some(digest(101));
+            assert_eq!(found, want, "token {n}");
+        }
+    }
+
+    /// A token's time is set once, when it passes the last two, from the
+    /// longer of the proof time it was replaced under and the one then.
+    /// A later rotation with a shorter proof time never brings it forward
+    /// again, and a time is never made longer than it was.
+    #[test]
+    fn test_a_replaced_token_keeps_the_longer_proof_time() {
+        let table = table();
+        let long = proving_every(5 * 60 * MINUTE);
+        let short = proving_every(5 * MINUTE);
+        table.insert(digest(1), long, 0).unwrap();
+        // Tokens 1 and 2 replaced under the long proof time, 3 and later
+        // under the short one.
+        rotate_as(&table, long, 1, 2, 1000);
+        rotate_as(&table, long, 2, 3, 2000);
+        for n in 3..=6u8 {
+            rotate_as(&table, short, n, n + 1, u64::from(n) * 1000);
+        }
+        assert_eq!(kept_until(&table, 1), Some(1000 + 5 * 60 * MINUTE));
+        assert_eq!(kept_until(&table, 2), Some(2000 + 5 * 60 * MINUTE));
+        assert_eq!(kept_until(&table, 3), Some(3000 + ROTATED_RECENT_MS));
+        assert_eq!(kept_until(&table, 4), Some(4000 + ROTATED_RECENT_MS));
+        // The last two keep their day.
+        assert_eq!(kept_until(&table, 5), Some(5000 + TOMBSTONE_MS));
+        // A session that expires in half an hour: its tokens end then, and
+        // bringing them forward to an hour would make them longer.
+        let table = SessionTable::new(10_000, 0);
+        let soon = Session {
+            expires_ms: 30 * MINUTE,
+            ..proving_every(5 * MINUTE)
+        };
+        table.insert(digest(1), soon, 0).unwrap();
+        for n in 1..=3u8 {
+            rotate_as(&table, soon, n, n + 1, u64::from(n) * 1000);
+        }
+        assert_eq!(kept_until(&table, 1), Some(30 * MINUTE));
+    }
+
+    /// The marks of tokens replaced while bound go with their tokens: at a
+    /// session's end past the last two, and with the last two a day later.
+    #[test]
+    fn test_the_marks_of_bound_replacements_empty() {
+        let table = table();
+        let kind = month(true);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=10u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        assert_eq!(table.bound_links_len(), 10);
+        let _ = table.reclaim(11 * 1000 + ROTATED_RECENT_MS + TICK_MS);
+        assert_eq!(table.bound_links_len(), ROTATED_KEPT);
+        table
+            .revoke(digest(11), RevokeReason::Revoked, 2 * ROTATED_RECENT_MS)
+            .unwrap();
+        assert_eq!(table.bound_links_len(), ROTATED_KEPT);
+        let _ = table.reclaim(3 * TOMBSTONE_MS);
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.links_len(), 0);
+        assert_eq!(table.bound_links_len(), 0);
+        // Ended early: the trim takes the marks of what it removes.
+        let table = SessionTable::new(10_000, 0);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=10u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        table.raise(AccountId::from_bytes([7; 16]), 1, 12_000);
+        assert_eq!(table.bound_links_len(), ROTATED_KEPT);
+    }
+
+    /// Sixty-four rotations of a bound session within the hour keep every
+    /// token they replaced, and the sixty-fifth waits, as for any session;
+    /// an hour after each rotation its token goes without another rotation.
+    #[test]
+    fn test_a_bound_session_keeps_64_within_the_hour_then_its_last_two() {
+        let table = table();
+        let kind = month(true);
+        table.insert(digest(1), kind, 0).unwrap();
+        for n in 1..=MAX_ROTATED_KEPT as u8 {
+            rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+        }
+        let current = digest(MAX_ROTATED_KEPT as u8 + 1);
+        let now = (MAX_ROTATED_KEPT as u64 + 1) * 1000;
+        assert_eq!(table.len(), 1 + MAX_ROTATED_KEPT);
+        assert_eq!(table.recent_rotations(&current, now), MAX_ROTATED_KEPT);
+        assert_eq!(
+            table.reuse_of(&digest(1), now).map(|r| r.current),
+            Some(current)
+        );
+        let _ = table.reclaim(now + ROTATED_RECENT_MS + TICK_MS);
+        assert_eq!(table.len(), 1 + ROTATED_KEPT);
+        assert_eq!(table.links_len(), ROTATED_KEPT);
+    }
+
+    /// The figures of a page proving its device every four minutes: 16
+    /// entries while it proves (the session, the two replaced last, and the
+    /// 13 others replaced in the last hour), and 3 an hour after it stopped. The same rotations of an unbound
+    /// session keep their 16 after that hour.
+    #[test]
+    fn test_a_page_proving_every_four_minutes_holds_16_then_3() {
+        for bound in [true, false] {
+            let table = table();
+            let kind = month(bound);
+            table.insert(digest(1), kind, 0).unwrap();
+            let mut most = 0;
+            let mut at = 0;
+            // Two hours of proofs.
+            for n in 1..=30u8 {
+                at = u64::from(n) * 4 * MINUTE;
+                let _ = table.reclaim(at);
+                rotate_as(&table, kind, n, n + 1, at);
+                most = most.max(table.len());
+            }
+            assert_eq!(most, 16, "bound {bound}");
+            assert_eq!(table.len(), 16);
+            let _ = table.reclaim(at + ROTATED_RECENT_MS + TICK_MS);
+            assert_eq!(table.len(), if bound { 3 } else { 16 });
+        }
+    }
+
+    /// A simulated day of the weekly soak: a bound visitor signs in, proves
+    /// every four minutes, and signs out after 30 minutes, 48 times. Each
+    /// ended session keeps three entries for a day (its own tombstone and
+    /// the two tokens replaced last), as before 0.9.55.
+    #[test]
+    fn test_a_day_of_sign_outs_every_30_minutes_keeps_three_per_session() {
+        // More tokens than `digest` has: two bytes of the number.
+        let token = |n: u16| {
+            let mut d = digest((n % 251) as u8);
+            d[30..].copy_from_slice(&n.to_le_bytes());
+            d
+        };
+        let table = table();
+        let kind = month(true);
+        let mut n = 0u16;
+        for session in 0..48u64 {
+            let start = session * 30 * MINUTE;
+            table.insert(token(n), kind, 0).unwrap();
+            for proof in 1..=7u64 {
+                let at = start + proof * 4 * MINUTE;
+                let _ = table.reclaim(at);
+                table.revoke(token(n), RevokeReason::Rotated, at).unwrap();
+                table.insert(token(n + 1), kind, 0).unwrap();
+                table.link(token(n), token(n + 1), at);
+                n += 1;
+            }
+            let end = start + 30 * MINUTE;
+            let _ = table.reclaim(end);
+            table.revoke(token(n), RevokeReason::Revoked, end).unwrap();
+            n += 1;
+            assert_eq!(table.len(), 3 * (session as usize + 1), "session {session}");
+        }
+        // At the end of the day nothing has reached its day yet.
+        let _ = table.reclaim(24 * 60 * MINUTE);
+        assert_eq!(table.len(), 3 * 48);
+    }
+
+    /// A checkpoint keeps the earlier time of a bound session's recent
+    /// token, and a replay of the same rotations, at any later time, gives
+    /// the same entries: the times come from the rotations alone.
+    #[test]
+    fn test_the_shorter_time_survives_a_checkpoint_and_a_replay() {
+        let kind = month(true);
+        let build = || {
+            let table = table();
+            table.insert(digest(1), kind, 0).unwrap();
+            for n in 1..=3u8 {
+                rotate_as(&table, kind, n, n + 1, u64::from(n) * 1000);
+            }
+            table
+        };
+        let first = build();
+        let replayed = build();
+        let mut a = first.snapshot();
+        let mut b = replayed.snapshot();
+        a.sort_by_key(|(d, ..)| *d);
+        b.sort_by_key(|(d, ..)| *d);
+        assert_eq!(a, b);
+        let time_of = |snapshot: &[([u8; 32], Slot, u64)], n: u8| {
+            snapshot.iter().find(|(d, ..)| *d == digest(n)).map(|e| e.2)
+        };
+        assert_eq!(time_of(&a, 1), Some(1000 + ROTATED_RECENT_MS));
+        assert_eq!(time_of(&a, 2), Some(2000 + TOMBSTONE_MS));
+        // Restored from the checkpoint: the earlier time holds, with no
+        // rotation links (they are not saved).
+        let restored = table();
+        for (digest, slot, time) in a {
+            restored.restore(digest, slot, time, 0, 4000).unwrap();
+        }
+        assert_eq!(restored.len(), 4);
+        let _ = restored.reclaim(1000 + ROTATED_RECENT_MS + TICK_MS);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.get(&digest(1)), None);
     }
 
     #[test]

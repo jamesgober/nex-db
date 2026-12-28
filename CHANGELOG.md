@@ -6,6 +6,25 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.58] - 2026-12-27
+
+- Sessions keep fewer entries in the session table: a session bound to a device keeps the tokens it replaced for an hour, or as long as a proof of it holds if that is longer, instead of a day, and a session that ends keeps only the two it replaced last.
+- On Unix, a database reopened at once by a program that starts other processes is no longer refused as locked.
+- Upgrade at any time; nothing to do. The file format did not change, and going back to 0.9.57 works.
+
+### Changed
+
+- **Fewer session table entries for bound sessions and ended sessions (D-341).** A session bound to a device now keeps a token its rotations replaced, past the last two, for an hour after its rotation, or as long as a proof of the session holds if that is longer, instead of a day; rotations within that time keep it too. A session keeps at most 64 replaced tokens, as before: past that the oldest goes, even within its time. A session that ends (revoked, signed out everywhere, evicted for a newer one, or past its expiry or idle limit) now keeps only the two tokens it replaced last. A page that proves its device every four minutes holds 16 entries while it proves and 3 an hour after it stops, where 0.9.55 to 0.9.57 kept the 16 for a day; a visitor who signs out leaves 3. On those versions the default table of 1,000,000 entries filled at about 55,000 such visitors a day, and a full table refuses new sign-ins.
+- **No longer reported.** These tokens now read as `Validation::Unknown` instead of `Revoked { reason: Rotated }`, and raise no `SecurityEvent::RevokedSessionPresented`:
+  - for a session bound to a device, a copy of a token presented after that time, past the last two. A bound session is rotated only while a proof of its device holds, and a copy rotated under that proof works only until the proof ends, so after that time such a copy gives nobody the session. This holds when the application rotates a bound session only right after a proof (see `AuthTx::rotate`);
+  - for any session that has ended, a copy of a token older than the two it replaced last. So a thief who rotates a stolen token three times and then signs out leaves the owner's copy reading `Unknown`, with no event: the thief can choose to end the session. The session is still ended, and a copy of a token the owner holds can no longer use it.
+  - Unbound sessions that are still live keep the rule of 0.9.55, so every reuse found before is still found for them.
+- A database written by 0.9.55 to 0.9.57 may hold many day-long entries of replaced tokens. They are not shortened at the upgrade: the links between a session's tokens are not saved in a checkpoint, so these entries run out within a day of their rotation. Nothing to do. The file format did not change.
+
+### Fixed
+
+- **On Unix, a database reopened at once could be refused as locked (D-342).** The lock on a database directory belongs to the open lock file, and a child process holds a copy of every open file from its start until it runs its program. A program that starts other processes (split auth does) and opened a database right after closing it could get `Error::Locked` (NEX-1006) for a moment: up to 348 of 2,000 opens in a test beside a thread starting processes. The lock is now released before the file is closed, which lets go for every copy at once; none of the 2,000 opens is refused. Windows, and builds with Rust older than 1.89 (which lock with a process id file), were not affected.
+
 ## [0.9.57] - 2026-12-27
 
 - A security release: the database now notices many changes made to its files, or to a backup's files, by someone who can write them but does not hold the key, and stays closed.
@@ -1610,7 +1629,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.57...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.58...HEAD
+[0.9.58]: https://github.com/jamesgober/nex-db/compare/v0.9.57...v0.9.58
 [0.9.57]: https://github.com/jamesgober/nex-db/compare/v0.9.56...v0.9.57
 [0.9.56]: https://github.com/jamesgober/nex-db/compare/v0.9.55...v0.9.56
 [0.9.55]: https://github.com/jamesgober/nex-db/compare/v0.9.54...v0.9.55

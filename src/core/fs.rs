@@ -635,6 +635,21 @@ fn ps_finds(pid: u32) -> bool {
         .map_or(true, |status| status.success())
 }
 
+#[cfg(nex_file_lock)]
+impl Drop for DirLock {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        // Closing the file is not enough. On Unix the lock belongs to the
+        // open file, and a child process the program starts holds a copy of
+        // every open file from its start until it runs its program, so a
+        // reopen right after this one closed could find the directory still
+        // held (`Error::Locked`). Unlocking lets go for every copy at once.
+        // If it fails, the close that follows still lets go once the copies
+        // are gone.
+        let _ = self._file.unlock();
+    }
+}
+
 #[cfg(all(not(nex_file_lock), unix))]
 impl Drop for DirLock {
     fn drop(&mut self) {
@@ -1089,6 +1104,23 @@ mod tests {
         let pid = child.id();
         let _ = child.wait().unwrap();
         assert!(!ps_finds(pid));
+    }
+
+    /// A copy of the lock file still open, as a child process holds one
+    /// from its start until it runs its program, does not keep the
+    /// directory held once its owner has let go: a reopen at once succeeds.
+    #[cfg(all(nex_file_lock, unix))]
+    #[test]
+    fn test_a_copy_of_the_lock_file_does_not_hold_the_directory() {
+        let dir = temp_dir("lock-copy");
+        let first = DirLock::acquire(&dir).unwrap();
+        let copy = first._file.try_clone().unwrap();
+        drop(first);
+        let again = DirLock::acquire(&dir);
+        assert!(again.is_ok(), "{again:?}");
+        drop(copy);
+        drop(again);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

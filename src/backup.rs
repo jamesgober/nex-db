@@ -2730,6 +2730,63 @@ pub(crate) fn fuzz(data: &[u8]) {
 mod tests {
     use super::*;
 
+    /// Run the cases `0..n` of `case` side by side and return their results
+    /// in case order. Each test's cases run on at most as many threads as
+    /// the machine has cores, and every test that uses this shares one
+    /// limit of that many cases running at once, so tests run together
+    /// never ask for more. A case that panics fails the test (once the
+    /// other cases have finished).
+    #[cfg(feature = "auth")]
+    fn side_by_side<T: Send>(n: usize, case: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        use std::sync::{
+            Condvar, Mutex, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+        };
+        static RUNNING: Mutex<usize> = Mutex::new(0);
+        static FREED: Condvar = Condvar::new();
+        /// A place among the running cases, given back on drop, a panic
+        /// included.
+        struct Place;
+        impl Drop for Place {
+            fn drop(&mut self) {
+                *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+                FREED.notify_one();
+            }
+        }
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let place = || {
+            let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+            while *running >= cores {
+                running = FREED.wait(running).unwrap_or_else(PoisonError::into_inner);
+            }
+            *running += 1;
+            Place
+        };
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<T>>> = Mutex::new((0..n).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..cores.min(n) {
+                let _ = scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let _place = place();
+                        let result = case(i);
+                        results.lock().unwrap_or_else(PoisonError::into_inner)[i] = Some(result);
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_iter()
+            .map(|r| r.expect("every case ran"))
+            .collect()
+    }
+
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!(
             "nex-db-backup-{}-{}",
@@ -3769,115 +3826,119 @@ mod tests {
             order.extend([Step::BeforeKeys(n), Step::AfterKeys(n), Step::AfterLog(n)]);
         }
         order.extend([Step::Frozen, Step::FrozenKeys, Step::BeforeManifest]);
-        let mut bad = Vec::new();
-        let mut refusals = 0;
+        let mut cases = Vec::new();
         for at in 0..9 {
-            let stops = order[at..].iter().copied().map(Some).chain([None]);
-            for stop in stops {
-                let at = order[at];
-                let case = root.join("case");
-                let (db_dir, to) = (case.join("db"), case.join("to"));
-                copy_tree(&live, &db_dir);
-                copy_tree(&first, &to);
-                let db = crate::open(&db_dir).unwrap();
-                // Made with the database open: a close lets the log go.
-                let changed = if erase {
-                    let hash = db.auth().hash_password("a later password").unwrap();
-                    db.auth().set_password(ann, &hash).unwrap();
-                    Some(db.position())
-                } else {
-                    None
-                };
-                let result = backup_stepping(
-                    &db,
-                    &to,
-                    move |db, step| {
-                        if step == at {
-                            if erase {
-                                db.auth().erase_account(ann).unwrap();
-                            } else {
-                                db.auth()
-                                    .set_standing(ann, crate::Standing::Banned { reason: 7 }, None)
-                                    .unwrap();
-                            }
-                        }
-                    },
-                    stop,
-                );
-                // An erasure lets the log go past the directory's last step,
-                // so a backup it runs across can fail with no stop as well.
-                if !erase || stop.is_some() {
-                    assert_eq!(
-                        result.is_ok(),
-                        stop.is_none(),
-                        "{at:?} {stop:?}: {result:?}"
-                    );
-                }
-                drop(db);
-                // What the directory's log holds, read from a copy with the
-                // slot whole.
-                let clean = case.join("clean");
-                copy_tree(&to, &clean);
-                // The record takes it (to its end, which a stop between the
-                // last log sync and the record leaves at the pass before).
-                let _ = restore(&clean, case.join("checked"), RestorePoint::Latest).unwrap();
-                // What the whole log holds, as the replay below reads it.
-                for file in [rec::RECORD_FILE, rec::PENDING_FILE] {
-                    rec::remove_synced(&clean.join(file)).unwrap();
-                }
-                let latest = case.join("latest");
-                let _ = restore_unauthenticated(&clean, &latest, RestorePoint::Latest).unwrap();
-                let _ = crate::reauthenticate(&latest, crate::Keys::default()).unwrap();
-                let (in_log, changed_in_log) = {
-                    let db = crate::open(&latest).unwrap();
-                    let changed_in_log = changed.is_none_or(|at| db.position() >= at);
-                    let in_log = if erase {
-                        // Still stored, its slot cleared, when the key file
-                        // was copied after the erasure and the log not.
-                        matches!(db.auth().account(ann), Ok(None))
-                    } else {
-                        db.auth().standing(ann).unwrap()
-                            == Some(crate::Standing::Banned { reason: 7 })
-                    };
-                    (in_log, changed_in_log)
-                };
-                let copy = to.join("base").join("auth").join("account-keys");
-                let mut bytes = fs::read(&copy).unwrap();
-                bytes[16 + slot * 96..32 + slot * 96].copy_from_slice(ann.as_bytes());
-                bytes[16 + slot * 96 + 50] ^= 1;
-                fs::write(&copy, bytes).unwrap();
-                let back = case.join("back");
-                let opened = rec::open_changed_backup(&to, &back, RestorePoint::Position(point));
-                // A refusal is right when the log holds the ban, or holds the
-                // new password and not the erasure.
-                let must_refuse = if erase {
-                    changed_in_log && !in_log
-                } else {
-                    in_log
-                };
-                let right = match opened {
-                    Err(Error::RestoreRefused { account, .. }) => {
-                        refusals += 1;
-                        account == ann && must_refuse
-                    }
-                    Ok(db) if !must_refuse && erase && in_log => {
-                        db.auth().account(ann).unwrap().is_none()
-                    }
-                    Ok(db) if !must_refuse => {
-                        let _ = db.auth().repair_data_key_slot(ann, &whole).unwrap();
-                        signs_in(&db, "ann@example.com", STEP_PASSWORD) == Some(true)
-                            && db.auth().standing(ann).unwrap() == Some(crate::Standing::Active)
-                    }
-                    Ok(_) => false,
-                    Err(err) => panic!("{at:?} {stop:?}: {err}"),
-                };
-                if !right {
-                    bad.push((at, stop, in_log));
-                }
-                fs::remove_dir_all(&case).unwrap();
+            for stop in order[at..].iter().copied().map(Some).chain([None]) {
+                cases.push((order[at], stop));
             }
         }
+        assert_eq!(cases.len(), 81);
+        let outcomes = side_by_side(cases.len(), |i| {
+            let (at, stop) = cases[i];
+            let case = root.join(format!("case-{i}"));
+            let (db_dir, to) = (case.join("db"), case.join("to"));
+            copy_tree(&live, &db_dir);
+            copy_tree(&first, &to);
+            let db = crate::open(&db_dir).unwrap();
+            // Made with the database open: a close lets the log go.
+            let changed = if erase {
+                let hash = db.auth().hash_password("a later password").unwrap();
+                db.auth().set_password(ann, &hash).unwrap();
+                Some(db.position())
+            } else {
+                None
+            };
+            let result = backup_stepping(
+                &db,
+                &to,
+                move |db, step| {
+                    if step == at {
+                        if erase {
+                            db.auth().erase_account(ann).unwrap();
+                        } else {
+                            db.auth()
+                                .set_standing(ann, crate::Standing::Banned { reason: 7 }, None)
+                                .unwrap();
+                        }
+                    }
+                },
+                stop,
+            );
+            // An erasure lets the log go past the directory's last step,
+            // so a backup it runs across can fail with no stop as well.
+            if !erase || stop.is_some() {
+                assert_eq!(
+                    result.is_ok(),
+                    stop.is_none(),
+                    "{at:?} {stop:?}: {result:?}"
+                );
+            }
+            drop(db);
+            // What the directory's log holds, read from a copy with the
+            // slot whole.
+            let clean = case.join("clean");
+            copy_tree(&to, &clean);
+            // The record takes it (to its end, which a stop between the
+            // last log sync and the record leaves at the pass before).
+            let _ = restore(&clean, case.join("checked"), RestorePoint::Latest).unwrap();
+            // What the whole log holds, as the replay below reads it.
+            for file in [rec::RECORD_FILE, rec::PENDING_FILE] {
+                rec::remove_synced(&clean.join(file)).unwrap();
+            }
+            let latest = case.join("latest");
+            let _ = restore_unauthenticated(&clean, &latest, RestorePoint::Latest).unwrap();
+            let _ = crate::reauthenticate(&latest, crate::Keys::default()).unwrap();
+            let (in_log, changed_in_log) = {
+                let db = crate::open(&latest).unwrap();
+                let changed_in_log = changed.is_none_or(|at| db.position() >= at);
+                let in_log = if erase {
+                    // Still stored, its slot cleared, when the key file
+                    // was copied after the erasure and the log not.
+                    matches!(db.auth().account(ann), Ok(None))
+                } else {
+                    db.auth().standing(ann).unwrap() == Some(crate::Standing::Banned { reason: 7 })
+                };
+                (in_log, changed_in_log)
+            };
+            let copy = to.join("base").join("auth").join("account-keys");
+            let mut bytes = fs::read(&copy).unwrap();
+            bytes[16 + slot * 96..32 + slot * 96].copy_from_slice(ann.as_bytes());
+            bytes[16 + slot * 96 + 50] ^= 1;
+            fs::write(&copy, bytes).unwrap();
+            let back = case.join("back");
+            let opened = rec::open_changed_backup(&to, &back, RestorePoint::Position(point));
+            // A refusal is right when the log holds the ban, or holds the
+            // new password and not the erasure.
+            let must_refuse = if erase {
+                changed_in_log && !in_log
+            } else {
+                in_log
+            };
+            let refused = matches!(opened, Err(Error::RestoreRefused { .. }));
+            let right = match opened {
+                Err(Error::RestoreRefused { account, .. }) => account == ann && must_refuse,
+                Ok(db) if !must_refuse && erase && in_log => {
+                    db.auth().account(ann).unwrap().is_none()
+                }
+                Ok(db) if !must_refuse => {
+                    let _ = db.auth().repair_data_key_slot(ann, &whole).unwrap();
+                    signs_in(&db, "ann@example.com", STEP_PASSWORD) == Some(true)
+                        && db.auth().standing(ann).unwrap() == Some(crate::Standing::Active)
+                }
+                Ok(_) => false,
+                Err(err) => panic!("{at:?} {stop:?}: {err}"),
+            };
+            fs::remove_dir_all(&case).unwrap();
+            (right, refused, at, stop, in_log)
+        });
         let _ = fs::remove_dir_all(root);
+        assert_eq!(outcomes.len(), 81);
+        let bad: Vec<_> = outcomes
+            .iter()
+            .filter(|o| !o.0)
+            .map(|&(_, _, at, stop, in_log)| (at, stop, in_log))
+            .collect();
+        let refusals = outcomes.iter().filter(|o| o.1).count();
         assert!(bad.is_empty(), "{} wrong of 81: {bad:?}", bad.len());
         // Both answers occur in the table.
         assert!(refusals > 0 && refusals < 81, "{refusals} refusals of 81");
@@ -4047,7 +4108,9 @@ mod tests {
             steps.extend([Step::BeforeKeys(n), Step::AfterKeys(n), Step::AfterLog(n)]);
         }
         steps.extend([Step::Frozen, Step::FrozenKeys, Step::BeforeManifest]);
-        for stop in steps {
+        assert_eq!(steps.len(), 12);
+        let done = side_by_side(steps.len(), |i| {
+            let stop = steps[i];
             let root = temp_dir();
             let (dir, to) = (root.join("db"), root.join("backup"));
             let db = crate::Database::open(&dir).unwrap();
@@ -4147,7 +4210,8 @@ mod tests {
             }
             drop(db);
             let _ = fs::remove_dir_all(root);
-        }
+        });
+        assert_eq!(done.len(), 12);
     }
 
     /// A damaged slot found by a later backup that then fails is still

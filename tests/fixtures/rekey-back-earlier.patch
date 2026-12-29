@@ -1,0 +1,54 @@
+diff --git a/src/db.rs b/src/db.rs
+index b35dd35..e29d96b 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -3874,3 +3874,49 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
++
++// Fixture maker only: an earlier version opens a directory a later version
++// left in the middle of its re-key. One step a process (NEX_STEP).
++#[cfg(all(test, feature = "auth", feature = "content"))]
++mod zz_fixture_back {
++    #[test]
++    fn zz_fixture_step() {
++        let dir = std::path::PathBuf::from(std::env::var("NEX_DIR").unwrap());
++        assert_eq!(std::env::var("NEX_STEP").unwrap(), "back");
++        // Under the new key [2; 32]; Cy and a third page, then checkpoints
++        // until the re-key has finished, or as far as it goes.
++        let opened = crate::Database::builder(&dir)
++            .keys(crate::Keys::secret(&mut [2; 32]))
++            .checkpoint_every(1 << 40)
++            .open();
++        let db = match opened {
++            Ok(db) => db,
++            Err(e) => {
++                println!("open under the new key: {e}");
++                let old = crate::Database::builder(&dir)
++                    .keys(crate::Keys::secret(&mut [1; 32]))
++                    .open();
++                println!("open under the old key: {:?}", old.err().map(|e| e.to_string()));
++                return;
++            }
++        };
++        println!("opened: finishing {}", db.key_status().unwrap().finishing());
++        for who in ["ann@example.com", "bob@example.com"] {
++            println!("{who}: {:?}", db.auth().verify_password(who, "the account's own password").map(|c| format!("{c:?}")));
++        }
++        println!("sign up cy: {:?}", db.auth().sign_up("cy@example.com", "the account's own password").map(|_| ()));
++        println!("page: {:?}", db.commit(|tx| tx.content().create(
++            crate::Entity::new("page").field("body", "ok words").path("/0/2"),
++        )).map(|_| ()));
++        let mut rounds = 0;
++        while db.key_status().unwrap().finishing() && rounds < 20 {
++            if let Err(e) = db.checkpoint_now() {
++                println!("checkpoint: {e}");
++                break;
++            }
++            rounds += 1;
++        }
++        println!("after {rounds} checkpoints: finishing {}", db.key_status().unwrap().finishing());
++        println!("compact: {:?}", db.compact().map_err(|e| e.to_string()));
++    }
++}

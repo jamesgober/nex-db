@@ -1012,7 +1012,7 @@ impl ContentEngine {
         let mut batch = Batch::new();
         match &position {
             Some(bytes) => batch.put(META_RESEAL, bytes),
-            None => batch.delete(META_RESEAL.to_vec()),
+            None => batch.delete(META_RESEAL),
         }
         self.store.write(batch)?;
         sweep.saved = position;

@@ -870,7 +870,14 @@ content parts of the log and the content stores' values. What does not: the keye
 recovery codes, passkey credential ids, and identifiers (nex-db keeps only
 the digests, so it cannot compute them again under a new key), the audit
 chain's keys and the audit export signing key (an auditor's public key stays
-valid), and the shipment key of read replicas.
+valid). The shipment key of read replicas changes since 0.9.59, to one
+derived from the new root key; before, it stayed. A replica not re-keyed
+yet answers `KeyUnavailable` at the first shipment after the primary's
+re-key. One re-keyed with the same key takes both its previous shipment
+key and the new one, and the first shipment under the new one makes it
+the only one: a replica can be re-keyed before or after its primary. A
+replica follows a primary of an earlier version, which keeps the shipment
+key at a re-key, with the key that primary keeps.
 
 The steps, each one safe to crash after:
 
@@ -1041,10 +1048,13 @@ What it does not do:
   directory, it accepts parts of the log under them from someone who holds
   the previous key and can write its files, until it next learns the
   switch from its primary.
-- The shipment key does not change at a re-key: someone between primary
-  and replica who holds the previous root key can send a replica that has
-  not learned the switch yet commits under the previous keys.
-- The digest keys, audit keys, and shipment key stay as they were. So
+- A re-keyed replica takes the previous shipment key until the first
+  shipment under its primary's new one arrives (and for good when its
+  primary is of a version before 0.9.59, which keeps the key): until then
+  someone between primary and replica who holds the previous root key can
+  send it commits under the previous keys, if it has not learned the switch
+  yet. Up to 0.9.58 the shipment key did not change at a re-key at all.
+- The digest keys and audit keys stay as they were. So
   does the audit export signing key: whoever holds a previous root key can
   still derive it and sign an export that verifies with the same public
   key. Treat exports signed after a root key may have leaked as

@@ -3041,6 +3041,94 @@ fn test_each_file_saved_during_a_rekey_put_back_alone_after_it_finished() {
     assert!(!db.key_status().unwrap().finishing());
 }
 
+/// A primary of a version before 0.9.59 keeps its shipment key at a
+/// re-key. A replica re-keyed with it keeps that key too, takes the one a
+/// later primary would take beside it, and goes on following: through the
+/// end of its re-key and a restart. (The primary is this version with its
+/// key ring as such a version writes it.)
+#[test]
+fn test_a_replica_keeps_the_shipment_key_of_a_primary_that_kept_it() {
+    use crate::core::keys::{RootKey, SHIP_LABEL_NEXT, read_ring};
+    let d = dir("kept-ship-key");
+    let (a, b) = ([81u8; 32], [82u8; 32]);
+    let key = |k: [u8; 32]| crate::Keys::secret(&mut k.clone());
+    let ship = |primary: &Database, replica: &crate::Replica| {
+        let mut shipment = Vec::new();
+        let _ = primary.ship(replica.position(), &mut shipment).unwrap();
+        replica.receive(&mut shipment.as_slice())
+    };
+    let backup = Dir(d.0.with_extension("backup"));
+    let at = Dir(d.0.with_extension("replica"));
+    let open_replica = |k: [u8; 32]| {
+        Database::builder(&at.0)
+            .keys(key(k))
+            .open_replica()
+            .unwrap()
+    };
+    let first = RootKey::from_bytes(a).derive(crate::replica::KEY_LABEL);
+    let db = Database::builder(&d.0)
+        .keys(key(a))
+        .checkpoint_every(1 << 40)
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up(BOB, PASSWORD).unwrap();
+    let _ = db.backup(&backup.0).unwrap();
+    let _ = crate::restore(&backup.0, &at.0, crate::RestorePoint::Latest).unwrap();
+    let replica = open_replica(a);
+    // The primary keeps what it commits from the first shipment on.
+    let _ = ship(&db, &replica).unwrap();
+    let _ = db.auth().sign_up(ANN, PASSWORD).unwrap();
+    let _ = ship(&db, &replica).unwrap();
+    db.rekey(key(b)).unwrap();
+    // This version took a new shipment key.
+    let keys = db.ship_keys().unwrap();
+    assert!(keys.taken_at_rekey && keys.next.is_none());
+    assert_eq!(
+        keys.current[..],
+        RootKey::from_bytes(b).derive(SHIP_LABEL_NEXT)[..]
+    );
+    // As a version before it leaves the ring: the first key kept.
+    db.set_ship_key_for_test(first.clone());
+    let keys = db.ship_keys().unwrap();
+    assert!(!keys.taken_at_rekey);
+    assert_eq!(keys.current[..], first[..]);
+    let ring = read_ring(&d.0.join("auth"), &RootKey::from_bytes(b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ring.ship[..], first[..]);
+    replica.rekey(key(b)).unwrap();
+    let follow = |replica: &crate::Replica| {
+        let _ = db
+            .auth()
+            .sign_up(&format!("{}@example.com", db.position().get()), PASSWORD)
+            .unwrap();
+        assert_eq!(ship(&db, replica).unwrap(), db.position());
+        let keys = replica.database().ship_keys().unwrap();
+        assert_eq!(keys.current[..], first[..]);
+        assert!(keys.next.is_some());
+    };
+    for _ in 0..3 {
+        follow(&replica);
+    }
+    let mut rounds = 0;
+    while replica.database().key_status().unwrap().finishing() {
+        follow(&replica);
+        replica.database().checkpoint_now().unwrap();
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+    follow(&replica);
+    drop(replica);
+    let replica = open_replica(b);
+    follow(&replica);
+    assert!(
+        Database::builder(&at.0)
+            .keys(key(a))
+            .open_replica()
+            .is_err()
+    );
+}
+
 /// A replica that received the first section under its primary's new
 /// keys keeps where it did on disk at once: restarted, it still refuses
 /// a section under the previous keys past it.

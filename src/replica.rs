@@ -31,8 +31,19 @@
 //! ```
 //!
 //! Every later frame holds one commit record. The authenticated data of a
-//! frame is the preamble and the frame's number. A replica reads version 1
-//! and 2; a primary writes version 2, so replicas are upgraded first.
+//! frame is the preamble and the frame's number. A replica reads versions 1
+//! to 3; a primary writes version 2 (3 after its re-key, below), so
+//! replicas are upgraded first.
+//!
+//! The key: until the first re-key, both databases derive it from their
+//! root key. A primary's re-key (since 0.9.59) takes a new one from the new
+//! root key, and writes version 3 under it (the layout of version 2), so a
+//! replica that cannot open it answers that it needs the same re-key
+//! ([`Error::KeyUnavailable`]). A re-keyed replica takes both its current
+//! key and the one a primary re-keyed with its root key would take; the
+//! first shipment under the second makes it the only one. A primary of an
+//! earlier version keeps its key at a re-key, and its replicas keep it
+//! with it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -61,6 +72,11 @@ const MAGIC: &[u8; 8] = b"NXDBSHIP";
 const VERSION: u16 = 2;
 /// The version before frame 1 held keys, still read.
 const VERSION_NO_KEYS: u16 = 1;
+/// Version 2 under a shipment key a primary's re-key took (0.9.59): the
+/// same layout. A replica that cannot open it needs the re-key too
+/// ([`Error::KeyUnavailable`]), where one that cannot open version 2 is
+/// another database's.
+const VERSION_REKEYED: u16 = 3;
 /// One key in frame 1: engine, collection, seq, account, key.
 const KEY_ENTRY: usize = 2 + 4 + 8 + 16 + 32;
 /// Magic, version, shipment id.
@@ -89,8 +105,8 @@ fn io(what: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::storage(what, e)
 }
 
-fn key_of(db: &Database) -> Result<&[u8; 32]> {
-    db.ship_key().ok_or(Error::invalid(
+fn keys_of(db: &Database) -> Result<crate::core::keys::ShipKeys> {
+    db.ship_keys().ok_or(Error::invalid(
         "replication",
         "needs the root key in this process (not with split auth)",
     ))
@@ -100,7 +116,8 @@ fn key_of(db: &Database) -> Result<&[u8; 32]> {
 /// the position of the last commit in it (`after` itself when there is
 /// nothing new).
 pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Result<Position> {
-    let key = key_of(db)?;
+    let ship_keys = keys_of(db)?;
+    let key = &ship_keys.current;
     let (mut records, noted) = db.core().shipment(after.0, SHIPMENT_BYTES)?;
     let first = hash(
         &records
@@ -118,7 +135,12 @@ pub(crate) fn ship(db: &Database, after: Position, out: &mut dyn Write) -> Resul
     }?;
     let mut preamble = [0u8; PREAMBLE];
     preamble[..8].copy_from_slice(MAGIC);
-    preamble[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    let version = if ship_keys.taken_at_rekey {
+        VERSION_REKEYED
+    } else {
+        VERSION
+    };
+    preamble[8..10].copy_from_slice(&version.to_le_bytes());
     let id = crypt_io::generate_key().map_err(|e| Error::storage("drawing random bytes", e))?;
     preamble[10..].copy_from_slice(&id[..16]);
     out.write_all(&preamble).map_err(io("writing a shipment"))?;
@@ -287,7 +309,7 @@ impl Replica {
     }
 
     pub(crate) fn new(db: Database) -> Result<Replica> {
-        let _ = key_of(&db)?;
+        let _ = keys_of(&db)?;
         let (seq, record) = db.core().last_record()?.ok_or(Error::invalid(
             "replica",
             "start from a restored backup of the primary",
@@ -310,16 +332,19 @@ impl Replica {
     ///   continues from another position, or does not start where this
     ///   replica's history does.
     /// - [`Error::Unreadable`] when a frame fails its seal or does not decode.
-    /// - [`Error::KeyUnavailable`] at the first commit under keys this
-    ///   replica does not hold: the primary was re-keyed. The commits
-    ///   before it are held; `rekey` the replica and receive
+    /// - [`Error::KeyUnavailable`] when the primary was re-keyed and this
+    ///   replica was not: since 0.9.59 at the shipment's first frame, sealed
+    ///   under the shipment key the primary's re-key took, before anything
+    ///   of it is written; from a primary of an earlier version at the first
+    ///   commit under keys this replica does not hold, with the commits
+    ///   before it held. `rekey` the replica with the same key and receive
     ///   again.
     /// - [`Error::Storage`] when reading `from`, or writing the replica's
     ///   log, fails.
     pub fn receive(&self, from: &mut impl Read) -> Result<Position> {
-        let key = key_of(&self.db)?;
+        let keys = keys_of(&self.db)?;
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut frames = Frames::open(from, key)?;
+        let mut frames = Frames::open(from, &keys.current, keys.next.as_deref())?;
         let (after, first, count) = frames.head()?;
         if after != last.0 {
             return Err(Error::invalid(
@@ -353,6 +378,12 @@ impl Replica {
             }
         }
         self.commit(&mut last, batch)?;
+        // The primary was re-keyed with this replica's root key, by a
+        // version that takes a new shipment key at a re-key: the previous
+        // one opens no shipment here from now on.
+        if frames.took_next {
+            self.db.take_next_ship_key()?;
+        }
         Ok(Position(last.0))
     }
 
@@ -489,6 +520,10 @@ impl Replica {
 struct Frames<'a, R: Read + ?Sized> {
     from: &'a mut R,
     key: &'a [u8; 32],
+    /// The other key frame 0 may be sealed under (see `Root::ship_keys`),
+    /// and whether it was: then it opens every later frame.
+    next: Option<&'a [u8; 32]>,
+    took_next: bool,
     preamble: [u8; PREAMBLE],
     version: u16,
     index: u64,
@@ -496,18 +531,20 @@ struct Frames<'a, R: Read + ?Sized> {
 
 impl<'a, R: Read + ?Sized> Frames<'a, R> {
     /// Read and check the preamble.
-    fn open(from: &'a mut R, key: &'a [u8; 32]) -> Result<Self> {
+    fn open(from: &'a mut R, key: &'a [u8; 32], next: Option<&'a [u8; 32]>) -> Result<Self> {
         let mut preamble = [0u8; PREAMBLE];
         if read_full(from, &mut preamble)? < PREAMBLE {
             return Err(Error::invalid("shipment", "too short"));
         }
         let version = u16::from_le_bytes([preamble[8], preamble[9]]);
-        if &preamble[..8] != MAGIC || !(VERSION_NO_KEYS..=VERSION).contains(&version) {
+        if &preamble[..8] != MAGIC || !(VERSION_NO_KEYS..=VERSION_REKEYED).contains(&version) {
             return Err(Error::invalid("shipment", "not a shipment of this version"));
         }
         Ok(Frames {
             from,
             key,
+            next,
+            took_next: false,
             preamble,
             version,
             index: 0,
@@ -536,15 +573,25 @@ impl<'a, R: Read + ?Sized> Frames<'a, R> {
             return Ok(None);
         }
         let index = self.index;
-        let plain = Crypt::xchacha20_poly1305()
-            .decrypt_with_aad(&self.key[..], &sealed, &aad(&self.preamble, index))
-            .map_err(|_| {
-                if index == 0 {
-                    Error::invalid("shipment", "sealed under another key: another database")
-                } else {
-                    Error::corrupt(HEAD, index)
-                }
-            })?;
+        let aad = aad(&self.preamble, index);
+        let cipher = Crypt::xchacha20_poly1305();
+        let mut plain = cipher.decrypt_with_aad(&self.key[..], &sealed, &aad);
+        if let (Err(_), 0, Some(next)) = (&plain, index, self.next) {
+            plain = cipher.decrypt_with_aad(&next[..], &sealed, &aad);
+            if plain.is_ok() {
+                self.key = next;
+                self.took_next = true;
+            }
+        }
+        let plain = plain.map_err(|_| {
+            if index == 0 && self.version == VERSION_REKEYED {
+                Error::KeyUnavailable
+            } else if index == 0 {
+                Error::invalid("shipment", "sealed under another key: another database")
+            } else {
+                Error::corrupt(HEAD, index)
+            }
+        })?;
         self.index += 1;
         Ok(Some(Zeroizing::new(plain)))
     }
@@ -590,7 +637,7 @@ impl<'a, R: Read + ?Sized> Frames<'a, R> {
 pub(crate) fn fuzz(data: &[u8]) {
     let key = [7u8; 32];
     let mut input = data;
-    let Ok(mut frames) = Frames::open(&mut input, &key) else {
+    let Ok(mut frames) = Frames::open(&mut input, &key, None) else {
         return;
     };
     if frames.head().is_err() {

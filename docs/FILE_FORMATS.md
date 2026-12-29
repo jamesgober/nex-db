@@ -241,7 +241,11 @@ XChaCha20-Poly1305 under `keyed BLAKE3(root key, "nex-db 2026 key ring")`,
 the first 14 bytes as associated data. The plaintext:
 
 ```text
-shipment key [32]         as derived from the first root key
+shipment key [32]         as derived from the first root key; since
+                          0.9.59 a primary's re-key writes the one it
+                          takes from the new root key (see "Replica
+                          shipments"), and a replica the one its primary
+                          uses
 realm count u16           at most 64
 realm count times:        collection u32, then the realm's nine lasting keys
                           [32] each, in this order: token digest,
@@ -798,7 +802,8 @@ not a file nex-db keeps; the application carries the bytes.
 
 ```text
 magic "NXDBSHIP" [8]
-version u16               2 (1 before 0.9.49)
+version u16               2 (1 before 0.9.49), or 3 under a shipment
+                          key a re-key took (0.9.59), the same layout
 shipment id [16]          random, new for each shipment
 frames, one after another:
     length u32            of what follows: nonce, ciphertext, and tag
@@ -811,7 +816,14 @@ Each frame is XChaCha20-Poly1305 under the shipment key, with associated
 data the 26 bytes before the frames and the frame's number (`u64`, from 0).
 The shipment key is `keyed BLAKE3(root key, "nex-db replication stream
 v1")`; once a database has been re-keyed it is the one `auth/keyring`
-holds, so it does not change with the root key. A frame's length is at
+holds. Up to 0.9.58 a re-key kept it. Since 0.9.59 a primary's re-key
+writes `keyed BLAKE3(new root key, "nex-db replication stream v2")` there,
+and shipments under it are version 3: a replica that cannot open frame 0 of
+a version 3 shipment answers `KeyUnavailable` (it needs the same re-key),
+of a version 2 shipment `Invalid` (another database). A re-keyed replica
+opens frame 0 under the key its ring holds and, if that fails, under the
+"v2" key of its own root key; the first shipment that opens under the
+second writes it to the ring in place of the first. A frame's length is at
 least 40 and at most 16 MiB plus 40.
 
 Frame 0's plaintext is `after u64` (the position the shipment continues

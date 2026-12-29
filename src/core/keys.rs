@@ -807,6 +807,24 @@ pub(crate) struct Root {
     pub(crate) id: DbId,
 }
 
+/// Label of the shipment key a primary's re-key takes from the new root
+/// key (0.9.59). Before the first re-key the root key gives it under the
+/// first label (`replica::KEY_LABEL`), as before.
+pub(crate) const SHIP_LABEL_NEXT: &[u8] = b"nex-db replication stream v2";
+
+/// The shipment keys of a database (see [`Root::ship_keys`]).
+#[derive(Clone)]
+pub(crate) struct ShipKeys {
+    /// The key shipments are written under.
+    pub(crate) current: Zeroizing<[u8; 32]>,
+    /// True when `current` is one a re-key took ([`SHIP_LABEL_NEXT`]):
+    /// shipments under it say so in their version, so that a replica
+    /// without it answers that it needs a re-key.
+    pub(crate) taken_at_rekey: bool,
+    /// The other key a replica takes, if any.
+    pub(crate) next: Option<Zeroizing<[u8; 32]>>,
+}
+
 /// Label of the content root key, derived from the database's root key.
 pub(crate) const CONTENT_ROOT_LABEL: &[u8] = b"nex-db 2026 content root";
 /// Label of a generation's state base, derived from its content root key.
@@ -902,11 +920,29 @@ impl Root {
         }
     }
 
-    /// The shipment key: kept in the ring from the first generation.
+    /// The shipment key: the root key's until the first re-key, then the
+    /// one the ring keeps. Up to 0.9.58 a re-key kept it; since 0.9.59 a
+    /// primary's re-key replaces it with one from the new root key
+    /// ([`SHIP_LABEL_NEXT`]).
     pub(crate) fn ship_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
         match &self.ring {
             Some(ring) => ring.ship.clone(),
             None => self.key.derive(label),
+        }
+    }
+
+    /// The shipment keys a replica takes: the ring's (or the root key's),
+    /// and, after a re-key, the one a primary of 0.9.59 or later re-keyed
+    /// with the same root key uses, when it differs. A shipment under the
+    /// second makes it the ring's ([`KeyRing::ship`]).
+    pub(crate) fn ship_keys(&self, label: &[u8]) -> ShipKeys {
+        let current = self.ship_key(label);
+        let taken = self.ring.as_ref().map(|_| self.key.derive(SHIP_LABEL_NEXT));
+        let taken_at_rekey = taken.as_ref().is_some_and(|t| t[..] == current[..]);
+        ShipKeys {
+            current,
+            taken_at_rekey,
+            next: taken.filter(|_| !taken_at_rekey),
         }
     }
 

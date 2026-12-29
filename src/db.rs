@@ -271,9 +271,12 @@ struct Engines {
     /// How long a commit key is kept, in ms.
     #[cfg(any(feature = "auth", feature = "content"))]
     idempotency_window_ms: u64,
-    /// The key shipments to and from read replicas are sealed with;
-    /// `None` with split auth, where this process holds no root key.
-    ship_key: Option<crypt_io::Zeroizing<[u8; 32]>>,
+    /// The keys shipments to and from read replicas are sealed with: the
+    /// one a shipment is written under, and the one a replica also takes
+    /// after a re-key (see `Root::ship_keys`). `None` with split auth,
+    /// where this process holds no root key. Kept apart from `root`, which
+    /// a seal clears; a re-key changes them.
+    ship_keys: std::sync::RwLock<Option<keys::ShipKeys>>,
     /// Told of failed background compactions.
     observers: Observers,
     /// Background compactions that failed since the open, by store
@@ -652,6 +655,7 @@ impl Engines {
         })
         .map_err(RekeyFailed::After)?;
         stop_point!("rekey.switched");
+        self.refresh_ship_keys();
         if let Some(record) = record {
             record.rekeyed().map_err(RekeyFailed::After)?;
         }
@@ -749,6 +753,52 @@ impl Engines {
             .as_ref()
             .and_then(|root| root.ring.as_ref())
             .is_some_and(|ring| !ring.retiring.is_empty())
+    }
+
+    /// The shipment keys again from the root key and the ring, after the
+    /// ring changed.
+    #[cfg(feature = "auth")]
+    fn refresh_ship_keys(&self) {
+        let keys = self
+            .root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|root| root.ship_keys(crate::replica::KEY_LABEL));
+        if let Some(keys) = keys {
+            *self
+                .ship_keys
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(keys);
+        }
+    }
+
+    /// A replica's first shipment under the shipment key its primary's
+    /// re-key took: the ring keeps that key in place of the previous one,
+    /// which no longer opens a shipment here.
+    #[cfg(feature = "auth")]
+    fn take_next_ship_key(&self) -> Result<()> {
+        let mut slot = self.root.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(root) = slot.as_mut() else {
+            return Ok(());
+        };
+        let Some(next) = root.ship_keys(crate::replica::KEY_LABEL).next else {
+            return Ok(());
+        };
+        let Some(ring) = root.ring.as_mut() else {
+            return Ok(());
+        };
+        let mut written = ring.clone();
+        written.ship = next;
+        keys::write_ring(&self.dir.join("auth"), &root.key, &written)?;
+        *ring = written;
+        let keys = root.ship_keys(crate::replica::KEY_LABEL);
+        drop(slot);
+        *self
+            .ship_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(keys);
+        Ok(())
     }
 
     /// A replica's ring made a primary's (`reauthenticate`): the previous
@@ -1609,9 +1659,9 @@ impl Database {
                 ..keys::root_key(&builder.keys, &auth_dir, new_database)?
             }),
         };
-        let ship_key = root
+        let ship_keys = root
             .as_ref()
-            .map(|root| root.ship_key(crate::replica::KEY_LABEL));
+            .map(|root| root.ship_keys(crate::replica::KEY_LABEL));
         // The state record's keys, from the current generation's content
         // root and the database id. With split auth this process holds no
         // root key; the auth process hands over the content root.
@@ -1745,7 +1795,7 @@ impl Database {
             #[cfg(any(feature = "auth", feature = "content"))]
             idempotency_window_ms: u64::try_from(builder.idempotency_window.as_millis())
                 .unwrap_or(u64::MAX),
-            ship_key,
+            ship_keys: std::sync::RwLock::new(ship_keys),
             observers: builder.observers.clone(),
             compaction_failures: Mutex::new(Vec::new()),
         };
@@ -2274,8 +2324,23 @@ impl Database {
         &self.inner.engines
     }
 
-    pub(crate) fn ship_key(&self) -> Option<&[u8; 32]> {
-        self.inner.engines.ship_key.as_deref()
+    /// The shipment keys: the one shipments are written under, and the
+    /// other one a replica takes (see `Root::ship_keys`).
+    pub(crate) fn ship_keys(&self) -> Option<keys::ShipKeys> {
+        self.inner
+            .engines
+            .ship_keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A shipment opened under the second shipment key: from now on it is
+    /// the only one (see `Root::ship_keys`). Written to the key ring first.
+    pub(crate) fn take_next_ship_key(&self) -> Result<()> {
+        #[cfg(feature = "auth")]
+        self.inner.engines.take_next_ship_key()?;
+        Ok(())
     }
 
     /// Commit records shipped from a primary. See [`Core::receive`].
@@ -2502,8 +2567,10 @@ impl Database {
     /// What does not change: the keyed digests of tokens, API keys,
     /// recovery codes, passkey credential ids, and identifiers (nex-db never
     /// keeps what they digest, so it cannot digest them again under a new
-    /// key), the audit chain's keys and the audit export signing key, and
-    /// the shipment key of read replicas. The ring keeps them. Old versions
+    /// key), and the audit chain's keys and the audit export signing key.
+    /// The ring keeps them. Since 0.9.59 the shipment key of read replicas
+    /// changes, to one from the new key (see [`Replica`](crate::Replica));
+    /// before, it stayed. Old versions
     /// of the values sealed again stay in the account store's older files
     /// until compaction rewrites them, and a backup taken before the re-key
     /// still opens with the old key.
@@ -2515,8 +2582,9 @@ impl Database {
     /// ("Re-keying") lists what else to do.
     ///
     /// A read replica of a re-keyed primary stops receiving with
-    /// [`Error::KeyUnavailable`] at the first auth change under the new
-    /// keys; re-key it with the same key and receive again. Raises
+    /// [`Error::KeyUnavailable`] at the first shipment after the re-key
+    /// (before 0.9.59, at the first auth change under the new keys); re-key
+    /// it with the same key and receive again. Raises
     /// [`SecurityEvent::Rekeyed`](crate::SecurityEvent::Rekeyed).
     ///
     /// # Errors
@@ -2619,6 +2687,21 @@ impl Database {
         self.inner
             .engines
             .local_spaces(&mut |engine| engine.pretend_pass_done());
+    }
+
+    /// Tests only: the key ring's shipment key replaced with `ship`, on
+    /// disk and here, as a version before 0.9.59 leaves it at a re-key.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn set_ship_key_for_test(&self, ship: crypt_io::Zeroizing<[u8; 32]>) {
+        let engines = &self.inner.engines;
+        {
+            let mut slot = engines.root.write().unwrap();
+            let root = slot.as_mut().unwrap();
+            let ring = root.ring.as_mut().unwrap();
+            ring.ship = ship;
+            keys::write_ring(&engines.dir.join("auth"), &root.key, ring).unwrap();
+        }
+        engines.refresh_ship_keys();
     }
 
     /// Tests only: where the default space's pass stands, and the row the

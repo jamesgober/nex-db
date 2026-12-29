@@ -558,15 +558,17 @@ fn test_a_replica_refuses_new_keys_until_it_is_rekeyed() {
     assert!(!primary.key_status().unwrap().finishing());
     let new = sign_in(&primary, "ann@example.com").unwrap();
     let cy = primary.auth().sign_up("cy@example.com", PASSWORD).unwrap();
-    // The commits before the re-key arrive; the first under the new keys
-    // is refused before anything of it is written.
+    // The primary's shipments are sealed under the shipment key its re-key
+    // took: refused before anything of them is written (since 0.9.59; the
+    // commits before the re-key arrived first before).
+    let before = replica.position();
     assert!(matches!(
         ship(&primary, &replica),
         Err(Error::KeyUnavailable)
     ));
-    assert!(replica.position() < primary.position());
-    assert!(valid_on(&replica, &old));
-    assert!(replica.content().draft(page).unwrap().is_some());
+    assert_eq!(replica.position(), before);
+    assert!(!valid_on(&replica, &old));
+    assert!(replica.content().draft(page).unwrap().is_none());
     assert!(!valid_on(&replica, &new));
     assert!(matches!(
         ship(&primary, &replica),
@@ -577,6 +579,7 @@ fn test_a_replica_refuses_new_keys_until_it_is_rekeyed() {
     assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
     assert!(valid_on(&replica, &old));
     assert!(valid_on(&replica, &new));
+    assert!(replica.content().draft(page).unwrap().is_some());
     assert!(replica.auth().account(bob).unwrap().is_some());
     assert!(replica.auth().account(cy).unwrap().is_some());
     let _ = primary.auth().revoke(&old).unwrap();
@@ -622,6 +625,10 @@ fn test_a_replica_rekeyed_first_keeps_following() {
         .unwrap();
     tokens.push(sign_in(&primary, "ann@example.com").unwrap());
     let _ = ship(&primary, &replica).unwrap();
+    // A shipment under the primary's first shipment key, taken while the
+    // replica still takes that key.
+    let mut stale = Vec::new();
+    let _ = primary.ship(replica.position(), &mut stale).unwrap();
     primary.rekey(t.key("b")).unwrap();
     tokens.push(sign_in(&primary, "ann@example.com").unwrap());
     assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
@@ -629,6 +636,27 @@ fn test_a_replica_rekeyed_first_keeps_following() {
         assert!(valid_on(&replica, token));
     }
     assert_eq!(replica.key_status().unwrap().generation(), 1);
+    // The primary's re-key took a new shipment key, and the first shipment
+    // under it made it the replica's only one: the first key opens nothing
+    // there any more, after a restart too.
+    let refused = |replica: &nex_db::Replica| {
+        matches!(
+            replica.receive(&mut stale.as_slice()),
+            Err(Error::Invalid { reason, .. }) if reason.contains("another key")
+        )
+    };
+    assert!(refused(&replica));
+    drop(replica);
+    let replica = Database::builder(t.at("replica"))
+        .keys(t.key("b"))
+        .open_replica()
+        .unwrap();
+    assert!(refused(&replica));
+    tokens.push(sign_in(&primary, "ann@example.com").unwrap());
+    assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
+    for token in &tokens {
+        assert!(valid_on(&replica, token));
+    }
 }
 
 /// A re-key while the previous one is still finishing (here a replica's,

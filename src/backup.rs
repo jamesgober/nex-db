@@ -4596,10 +4596,24 @@ mod tests {
         child.kill().unwrap();
         let _ = child.wait().unwrap();
 
+        // The lock comes free within moments of the kill. Only the lock is
+        // timed: the restore after it may be slow on a loaded machine.
         let started = Instant::now();
-        let at = restore(&to, root.join("restored"), RestorePoint::Latest).unwrap();
-        assert_eq!(at, first.position());
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let lock = loop {
+            match nfs::DirLock::acquire(&to) {
+                Err(Error::Locked) if started.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other,
+            }
+        };
+        let freed = started.elapsed();
+        assert!(lock.is_ok(), "still locked after {freed:?}");
+        drop(lock);
+        TEST_LOCK_WAIT.with(|cell| cell.set(Some(Duration::from_millis(200))));
+        let at = restore(&to, root.join("restored"), RestorePoint::Latest);
+        TEST_LOCK_WAIT.with(|cell| cell.set(None));
+        assert_eq!(at.unwrap(), first.position());
         add_page(&db, "/later");
         let next = db.backup(&to).unwrap();
         assert!(next.incremental());

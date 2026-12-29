@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- **A re-key's content pass goes on after a restart (D-350).** A re-key stopped after its switch is finished by the checkpoints, a few thousand values each. Each open started that pass again from the first value; it now goes on from where the last checkpoint left it. The position is kept in the content store, under a name earlier versions ignore.
+
 ### Fixed
 
 - **The same error with and without split auth for a missing state record (D-348).** With split auth such an open answered `Unauthenticated`; it now answers `WrittenByOlderVersion`, naming the missing record, as without. The split auth protocol is now 7: an auth program deployed apart from the application (`AuthMode::separate_process_program`) is upgraded with it.

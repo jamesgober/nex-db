@@ -2621,6 +2621,13 @@ impl Database {
             .local_spaces(&mut |engine| engine.pretend_pass_done());
     }
 
+    /// Tests only: where the default space's pass stands, and the row the
+    /// store keeps of it.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn content_pass_position(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        self.inner.engines.content.pass_position()
+    }
+
     /// Tests only: some realm's engine holds a previous log seal key.
     #[cfg(all(test, feature = "auth", feature = "content"))]
     pub(crate) fn previous_seal_key_held(&self) -> bool {

@@ -2849,6 +2849,90 @@ fn test_a_rekey_that_fails_after_its_key_ring_opens_under_the_new_key_only() {
 /// the last secret only, and a file saved under an earlier generation
 /// (the account store, the state record, the key ring) is refused, also
 /// where the secret is the same again.
+/// A re-key's content pass goes on after a restart from where the last
+/// checkpoint left it, not from the first key: the position is on disk with
+/// the values it sealed, the next open takes it, and the pass still ends
+/// with every value under the new key and the previous key retired. (A
+/// re-key runs the pass whole before it returns; the checkpoints run it
+/// after a stop right after the switch, as here.)
+#[test]
+fn test_a_rekeys_content_pass_goes_on_after_a_restart() {
+    let (a, b) = ([71u8; 32], [72u8; 32]);
+    let d = dir("pass-goes-on");
+    // Enough values that one checkpoint, and the close's, do not finish
+    // a round (each takes about 4,000 keys).
+    let pages = 6_000;
+    let opened = |key: [u8; 32]| {
+        Database::builder(&d.0)
+            .keys(crate::Keys::secret(&mut key.clone()))
+            .checkpoint_every(1 << 40)
+            .open()
+            .unwrap()
+    };
+    let read = |db: &Database| {
+        (0..pages)
+            .filter(|i| {
+                let c = db.content();
+                c.resolve_draft(crate::DEFAULT_SITE, &format!("/{}/{}", i / 500, i % 500))
+                    .ok()
+                    .flatten()
+                    .and_then(|r| c.draft(r.entity).ok().flatten())
+                    .is_some()
+            })
+            .count()
+    };
+    let first = {
+        let db = opened(a);
+        for i in 0..pages / 500 {
+            db.commit(|tx| {
+                for j in 0..500 {
+                    let _ = tx.content().create(
+                        crate::Entity::new("page")
+                            .field("body", "ok words")
+                            .path(format!("/{i}/{j}")),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        // The first round under the first key finds nothing and ends.
+        while db.content_pass_position() != (None, None) {
+            db.checkpoint_now().unwrap();
+        }
+        db.rekey_switch_only(&crate::Keys::secret(&mut b.clone()))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        let (held, kept) = db.content_pass_position();
+        assert!(held.as_ref().is_some_and(|p| p.len() > 5), "{held:?}");
+        assert_eq!(held, kept);
+        let held = held.unwrap();
+        assert_eq!(held[..4], 1u32.to_le_bytes());
+        held
+    };
+    // The open takes the position the last checkpoint wrote (the close's
+    // own checkpoint may have moved it on, never back).
+    let db = opened(b);
+    let (held, kept) = db.content_pass_position();
+    assert_eq!(held, kept);
+    let held = held.expect("the pass goes on");
+    assert_eq!(held[..4], first[..4]);
+    assert!(held[5..] >= first[5..] || held.len() == 5);
+    let mut rounds = 0;
+    while db.key_status().unwrap().finishing() {
+        db.checkpoint_now().unwrap();
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    assert_eq!(db.content_pass_position(), (None, None));
+    assert_eq!(read(&db), pages);
+    drop(db);
+    assert!(open_with(&d.0, a).is_err());
+    let db = opened(b);
+    assert!(!db.key_status().unwrap().finishing());
+    assert_eq!(read(&db), pages);
+}
+
 #[test]
 fn test_two_rekeys_in_a_row_and_back_to_the_first_secret() {
     let (a, b, c) = ([51u8; 32], [52u8; 32], [53u8; 32]);

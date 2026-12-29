@@ -3154,6 +3154,12 @@ impl Database {
     /// realm). It applies to sign-ins and sessions from now on; sessions
     /// already issued keep their limits.
     ///
+    /// A restore to an earlier point ([`restore`](crate::restore)) gives
+    /// back each realm's policy as it was at that point, stricter or not:
+    /// a policy set later is not applied again. Set the policies again
+    /// after such a restore, before the database serves anyone (an
+    /// application that sets them at each start does).
+    ///
     /// # Errors
     ///
     /// - [`Error::Invalid`] when there is no such realm.

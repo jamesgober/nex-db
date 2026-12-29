@@ -5940,6 +5940,9 @@ pub(crate) struct AuthStaged<'e> {
     /// later refuses nothing, but a restore to a later point would meet its
     /// change.
     unapplied: Vec<(AccountId, Seq, bool)>,
+    /// While replaying: the accounts whose TOTP secret or passkey was
+    /// removed again, in the commits staged so far.
+    second_factor_removed: Vec<AccountId>,
     /// Identifiers this work removed.
     removed: HashSet<[u8; 32]>,
     /// The role policy as this work left it.
@@ -5979,6 +5982,7 @@ impl<'e> AuthStaged<'e> {
             updated: HashMap::new(),
             replaying: false,
             unapplied: Vec::new(),
+            second_factor_removed: Vec::new(),
             removed: HashSet::new(),
             policy: None,
             serializable: false,
@@ -6827,6 +6831,12 @@ fn unpad(plain: &[u8], seq: Seq) -> Result<&[u8]> {
     Ok(ops)
 }
 
+/// What [`AuthTx::reapply`] answers for one section: the accounts whose
+/// change could not be read so far (each with its last commit, and whether
+/// it is there at the restore point), and the accounts that section first
+/// removed a second factor of.
+pub(crate) type Reapplied = (Vec<(AccountId, Seq, bool)>, Vec<AccountId>);
+
 /// Auth operations inside a [`Transaction`](crate::Transaction).
 ///
 /// Returned by [`Transaction::auth`](crate::Transaction::auth). Nothing is
@@ -7226,12 +7236,10 @@ impl AuthTx<'_, '_> {
     /// damaged or missing) and that no erasure later in them has removed,
     /// each with the last commit that holds such a change. The caller
     /// refuses the open while any is left once every commit is staged
-    /// ([`Error::RestoreRefused`]).
-    pub(crate) fn reapply(
-        &mut self,
-        seq: Seq,
-        section: &Section<'_>,
-    ) -> Result<Vec<(AccountId, Seq, bool)>> {
+    /// ([`Error::RestoreRefused`]). Also answers the accounts this section
+    /// first removed a TOTP secret or passkey of, for
+    /// [`SecurityEvent::RestoreRemovedSecondFactor`].
+    pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Reapplied> {
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.reapply(seq, section),
             #[cfg(feature = "split-auth")]
@@ -8617,10 +8625,20 @@ impl LocalTx<'_, '_> {
         Ok(())
     }
 
+    /// Note that a restore's replay removed a second factor of `account`
+    /// again, once per account.
+    #[cfg(any(feature = "totp", feature = "passkey"))]
+    fn second_factor_removed_again(&mut self, account: AccountId) {
+        if !self.staged.second_factor_removed.contains(&account) {
+            self.staged.second_factor_removed.push(account);
+        }
+    }
+
     /// See [`AuthTx::reapply`].
-    fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Vec<(AccountId, Seq, bool)>> {
+    fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Reapplied> {
         let engine = self.staged.engine;
         self.staged.replaying = true;
+        let removed_before = self.staged.second_factor_removed.len();
         let plain;
         let body = match (section.format, section.flags) {
             (FORMAT_PLAIN, 0) => return Err(Error::corrupt(PLAIN_AUTH, seq)),
@@ -8750,8 +8768,10 @@ impl LocalTx<'_, '_> {
                     what: PASSKEY_REMOVED,
                     ..
                 } => {
-                    if engine.passkey_record(&digest)?.is_some() {
-                        let _ = self.remove_passkey(account, passkey_id(&digest))?;
+                    if engine.passkey_record(&digest)?.is_some()
+                        && self.remove_passkey(account, passkey_id(&digest))?
+                    {
+                        self.second_factor_removed_again(account);
                     }
                 }
                 // A build without passkeys cannot remove one again, and
@@ -8811,7 +8831,9 @@ impl LocalTx<'_, '_> {
                     what: TOTP_REMOVED,
                     ..
                 } => {
-                    let _ = self.remove_totp(account)?;
+                    if self.remove_totp(account)? {
+                        self.second_factor_removed_again(account);
+                    }
                 }
                 // A build without TOTP cannot remove it again: refuse the
                 // open rather than give the secret back for good.
@@ -8827,8 +8849,10 @@ impl LocalTx<'_, '_> {
                 // Left out on purpose, each named, so an operation added
                 // later cannot be dropped here without a decision (D-356):
                 // what a later commit added or granted (accounts, sessions,
-                // decoys, identifiers taken, policies, API keys, devices,
-                // passkeys, TOTP secrets and their uses), a re-key's mark
+                // decoys, identifiers taken, API keys, devices, passkeys,
+                // TOTP secrets and their uses, and role definitions:
+                // `SetPolicy` holds the realm's roles, and a role is only
+                // ever added, never changed or removed), a re-key's mark
                 // (the keys come from the ring), an epoch no higher than
                 // the one staged or the erased one (an erasure is staged by
                 // its own operation), and an eviction: an account's oldest
@@ -8850,7 +8874,10 @@ impl LocalTx<'_, '_> {
                 | Op::PutTotp { .. } => {}
             }
         }
-        Ok(self.staged.unapplied.clone())
+        Ok((
+            self.staged.unapplied.clone(),
+            self.staged.second_factor_removed[removed_before..].to_vec(),
+        ))
     }
 
     /// Erase `account` again after a restore, when the restored stores
@@ -11741,9 +11768,15 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_ops_unknown_op_is_corrupt() {
+    fn test_decode_ops_unknown_op_is_corrupt_or_a_newer_format() {
+        // Past the last operation this version knows: a newer version's.
         assert!(matches!(
             decode_ops(1, &[0xEE]),
+            Err(Error::NewerFormat { format: 0xEE, .. })
+        ));
+        // At or below it, a number no version uses: damage.
+        assert!(matches!(
+            decode_ops(1, &[0]),
             Err(Error::Unreadable { at: 1, .. })
         ));
     }

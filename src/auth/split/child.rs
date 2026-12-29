@@ -1039,12 +1039,19 @@ impl<'h> State<'h> {
                 };
                 // The accounts whose change could not be read so far: the
                 // parent refuses the open while any is left at the end.
-                let left = tx.reapply(seq, &section)?;
-                w.u16(u16::try_from(left.len()).map_err(|_| Error::invalid("reply", "too long"))?);
+                // Then those whose second factor this section removed
+                // again: the parent raises an event for each.
+                let (left, removed) = tx.reapply(seq, &section)?;
+                let too_long = |_| Error::invalid("reply", "too long");
+                w.u16(u16::try_from(left.len()).map_err(too_long)?);
                 for (account, last, live) in left {
                     wire::put_account(w, account);
                     w.u64(last);
                     w.u8(u8::from(live));
+                }
+                w.u16(u16::try_from(removed.len()).map_err(too_long)?);
+                for account in removed {
+                    wire::put_account(w, account);
                 }
             }
             op::SET_PASSWORD => {

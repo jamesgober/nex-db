@@ -35,7 +35,7 @@ const CODES: [&str; 26] = [
 ];
 
 /// Security event kinds, as labels.
-const KINDS: [&str; 17] = [
+const KINDS: [&str; 18] = [
     "sign_in_failed",
     "locked_out",
     "sign_in_blocked",
@@ -53,6 +53,7 @@ const KINDS: [&str; 17] = [
     "recovery_code_failed",
     "identifier_mismatch",
     "reauthenticated",
+    "restore_removed_second_factor",
 ];
 
 /// Reports a database's commits, errors, and security events into a
@@ -149,6 +150,7 @@ impl Observer for Recorder {
             SecurityEvent::RecoveryCodeFailed { .. } => 14,
             SecurityEvent::IdentifierMismatch => 15,
             SecurityEvent::Reauthenticated => 16,
+            SecurityEvent::RestoreRemovedSecondFactor { .. } => 17,
         };
         if let Some(counter) = self.security.get(kind) {
             counter.inc();
@@ -267,6 +269,12 @@ mod tests {
             ),
             (SecurityEvent::IdentifierMismatch, "identifier_mismatch"),
             (SecurityEvent::Reauthenticated, "reauthenticated"),
+            (
+                SecurityEvent::RestoreRemovedSecondFactor {
+                    account: crate::AccountId::from_bytes([1; 16]),
+                },
+                "restore_removed_second_factor",
+            ),
         ] {
             recorder.on_security_event(&event);
             let kind = LabelSet::from([("kind", kind)]);

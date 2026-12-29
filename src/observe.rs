@@ -382,6 +382,18 @@ pub enum SecurityEvent {
     /// [`reauthenticate`](crate::reauthenticate) accepted the database's
     /// files as they were, as its authenticated state (0.9.57).
     Reauthenticated,
+    /// A database restored to an earlier point removed a TOTP secret or a
+    /// passkey of `account` again at its first open (or the unseal of one
+    /// opened sealed), because a commit after the restore point had removed
+    /// it (0.9.59). A second factor the account enrolled after that point
+    /// is not given back, so the account may have none left while its owner
+    /// believes it has: ask it to enrol one again before giving access
+    /// that needs one. Raised once the commit lands, for each such account
+    /// of each realm, so register the observer before that open.
+    RestoreRemovedSecondFactor {
+        /// The account.
+        account: AccountId,
+    },
 }
 
 /// A scheduled content release ran, or could not (0.9.30): raised after

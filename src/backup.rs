@@ -2580,7 +2580,13 @@ fn reapply_records(
                 if section.engine == EngineId::AUTH
                     && db.catalog_binds(section.collection, EngineId::AUTH)
                 {
-                    let left = tx.auth_of(section.collection).reapply(view.seq, section)?;
+                    let mut auth = tx.auth_of(section.collection);
+                    let (left, removed) = auth.reapply(view.seq, section)?;
+                    // Raised once this commit lands.
+                    for account in removed {
+                        auth.security
+                            .push(crate::SecurityEvent::RestoreRemovedSecondFactor { account });
+                    }
                     match unapplied.iter_mut().find(|(c, _)| *c == section.collection) {
                         Some((_, now)) => *now = left,
                         None => unapplied.push((section.collection, left)),

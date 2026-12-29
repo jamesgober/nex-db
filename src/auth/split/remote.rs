@@ -829,7 +829,7 @@ impl<'db> RemoteStaged<'db> {
         &mut self,
         seq: Seq,
         section: &Section<'_>,
-    ) -> Result<Vec<(AccountId, Seq, bool)>> {
+    ) -> Result<crate::auth::Reapplied> {
         self.tx(
             op::REAPPLY,
             |w| {
@@ -840,9 +840,13 @@ impl<'db> RemoteStaged<'db> {
                 w.bytes32(section.body)
             },
             |r| {
-                (0..r.u16()?)
+                let left = (0..r.u16()?)
                     .map(|_| Ok((wire::get_account(r)?, r.u64()?, r.u8()? != 0)))
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?;
+                let removed = (0..r.u16()?)
+                    .map(|_| wire::get_account(r))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((left, removed))
             },
         )
     }

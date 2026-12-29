@@ -1811,7 +1811,7 @@ fn test_values_too_long_get_the_answers_embedded_gives() {
     assert_eq!(embedded_says[20], "ok false");
 }
 
-#[cfg(all(feature = "totp", feature = "passkey"))]
+#[cfg(feature = "totp")]
 fn base32_decode(text: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let (mut buffer, mut bits) = (0u32, 0);
@@ -1884,6 +1884,65 @@ fn test_an_idle_auth_process_that_ends_stops_writes() {
         db.content().create(Entity::new("page").path("/b")),
         Err(Error::Storage { .. })
     ));
+}
+
+/// A restore to an earlier point removes again, through the auth process,
+/// a TOTP secret removed after the point, and the application raises
+/// `RestoreRemovedSecondFactor` for that account at the first open: the
+/// auth process names it in its reply.
+#[cfg(feature = "totp")]
+fn test_a_restore_names_a_removed_second_factor_while_split() {
+    use nex_db::SecurityEvent;
+    use std::sync::{Arc, Mutex};
+    struct Events(Arc<Mutex<Vec<SecurityEvent>>>);
+    impl nex_db::Observer for Events {
+        fn on_security_event(&self, event: &SecurityEvent) {
+            self.0.lock().unwrap().push(*event);
+        }
+    }
+    fn enrol(db: &Database, account: nex_db::AccountId) {
+        let enrollment = db.auth().add_totp(account).unwrap();
+        let secret = base32_decode(&enrollment.secret());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let code = format!("{:06}", crypt_io::otp::totp(&secret, now, 6).unwrap());
+        assert!(db.auth().confirm_totp(account, &code).unwrap());
+    }
+    let t = TempDir::new("factor-restored");
+    let (live, backup, restored) = (t.at("live"), t.at("backup"), t.at("restored"));
+    let (point, ann) = {
+        let db = split(&live);
+        let ann = sign_up(&db, "ann@example.com");
+        enrol(&db, ann);
+        let point = db.backup(&backup).unwrap().position();
+        assert!(db.auth().remove_totp(ann).unwrap());
+        enrol(&db, ann);
+        let _ = db.backup(&backup).unwrap();
+        (point, ann)
+    };
+    let _ = nex_db::restore(&backup, &restored, RestorePoint::Position(point)).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let db = Database::builder(&restored)
+        .auth(AuthMode::separate_process())
+        .observer(Events(Arc::clone(&events)))
+        .open()
+        .unwrap();
+    assert!(matches!(
+        sign_in(&db, "ann@example.com"),
+        SignIn::Success { .. }
+    ));
+    let removed: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            SecurityEvent::RestoreRemovedSecondFactor { account } => Some(*account),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, vec![ann]);
 }
 
 #[cfg(all(feature = "totp", feature = "passkey"))]
@@ -2868,6 +2927,11 @@ const TESTS: &[Test] = &[
     (
         "a_decoy_raises_its_event_in_the_application",
         test_a_decoy_raises_its_event_in_the_application,
+    ),
+    #[cfg(feature = "totp")]
+    (
+        "a_restore_names_a_removed_second_factor_while_split",
+        test_a_restore_names_a_removed_second_factor_while_split,
     ),
     #[cfg(all(feature = "totp", feature = "passkey"))]
     (

@@ -104,12 +104,29 @@ const LONG_OPS: &[u16] = &[
 /// within this time; one that ends during a request fails it at once.
 const WATCH: Duration = Duration::from_millis(100);
 
-/// What [`gone`] says the database was doing: the core tells this failure
-/// from one of the disk by it.
-pub(crate) const GONE: &str = "reaching the auth process";
+/// The cause [`gone`] gives: the core tells this failure from one of the
+/// disk by its type ([`is_gone`]). Only this side makes one; an error the
+/// auth process reports comes back with its text alone, so no reply can
+/// pass for it.
+#[derive(Debug)]
+struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the auth process ended or sent a malformed message")
+    }
+}
+
+impl std::error::Error for Gone {}
 
 fn gone() -> Error {
-    Error::storage(GONE, "the auth process ended or sent a malformed message")
+    Error::storage("reaching the auth process", Gone)
+}
+
+/// Whether `err` says the auth process ended (or broke the protocol), not
+/// that a disk failed.
+pub(crate) fn is_gone(err: &Error) -> bool {
+    matches!(err, Error::Storage { source, .. } if source.as_ref().is::<Gone>())
 }
 
 /// A response: its status and its frame, the payload after the header.
@@ -707,6 +724,31 @@ impl Drop for Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only this side's own failure counts as the auth process gone: the
+    /// same words in an error the auth process sends, or a failure of the
+    /// disk, do not.
+    #[test]
+    fn test_only_the_channels_own_failure_is_the_auth_process_gone() {
+        assert!(is_gone(&gone()));
+        let mut bytes = Vec::new();
+        wire::put_error(&mut Writer::new(&mut bytes), &gone());
+        let sent = wire::get_error(&mut Reader::new(&bytes, REPLY, 0));
+        assert!(
+            matches!(&sent, Error::Storage { what, .. } if *what == "reaching the auth process"),
+            "{sent:?}"
+        );
+        assert!(!is_gone(&sent));
+        assert!(!is_gone(&Error::storage(
+            "reaching the auth process",
+            "the auth process ended or sent a malformed message"
+        )));
+        assert!(!is_gone(&Error::SyncFailed));
+        assert!(!is_gone(&Error::storage(
+            "syncing the log",
+            std::io::Error::other("a failed sync")
+        )));
+    }
 
     /// The read side's turn goes only to a request written whole: never to
     /// one still writing (or waiting to write), which could not read, and

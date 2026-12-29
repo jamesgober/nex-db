@@ -438,8 +438,7 @@ impl Core {
     /// open replays, so a restart takes the database again (D-353).
     fn mark_if_disk(&self, err: &Error) {
         #[cfg(feature = "split-auth")]
-        if matches!(err, Error::Storage { what, .. } if *what == crate::auth::split::channel::GONE)
-        {
+        if crate::auth::split::channel::is_gone(err) {
             return;
         }
         if matches!(err, Error::Storage { .. } | Error::SyncFailed) {

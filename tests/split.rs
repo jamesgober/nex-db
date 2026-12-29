@@ -1370,6 +1370,119 @@ fn test_a_killed_auth_process_fails_calls_and_stops_writes() {
     assert!(db.content().draft(rid).unwrap().is_some());
 }
 
+/// The mark a failed write or sync leaves (`core/SYNC_FAILED`).
+fn sync_mark(dir: &Path) -> PathBuf {
+    dir.join("core").join("SYNC_FAILED")
+}
+
+/// A write of the application's own files that fails, as on a disk that
+/// refuses it: a directory where the new catalog is renamed to before it
+/// replaces the old one, then a realm defined, which writes the catalog.
+/// The blocker, to remove later.
+fn fail_a_catalog_write(db: &Database, dir: &Path) -> PathBuf {
+    assert!(dir.join("core").join("catalog.ckpt").exists());
+    let blocker = dir.join("core").join("catalog.ckpt.next");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(matches!(
+        db.define_realm("staff", RealmPolicy::new()),
+        Err(Error::Storage { .. })
+    ));
+    blocker
+}
+
+/// An auth process that ends while a commit is under way is no failure of
+/// the disk: the commit fails, writes stop, no mark is left, and a restart
+/// takes the database with every acknowledged commit. The process is
+/// ended from inside the commit, after its changes were staged, so the
+/// commit's write meets the channel closed.
+fn test_an_auth_process_that_ends_during_a_commit_leaves_no_sync_mark() {
+    let t = TempDir::new("gone-no-mark");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let _ = sign_up(&db, "ann@example.com");
+    let token = token_of(sign_in(&db, "ann@example.com"));
+    let rid = db.content().create(Entity::new("page").path("/a")).unwrap();
+    let hash = db.auth().hash_password(PASSWORD).unwrap();
+    let pid = db.auth_process_id().unwrap();
+    let failed = db.commit(|tx| {
+        let _ = tx.auth().create_account("bob@example.com", &hash)?;
+        let _ = tx.content().create(Entity::new("page").path("/b"))?;
+        kill(pid);
+        Ok(())
+    });
+    assert!(
+        matches!(&failed, Err(Error::Storage { what, .. }) if *what == "reaching the auth process"),
+        "{failed:?}"
+    );
+    assert!(matches!(db.health(), Health::ReadOnly { .. }));
+    assert!(!sync_mark(&dir).exists());
+    // Nor at the close, whose checkpoint meets the channel closed too.
+    drop(db);
+    assert!(!sync_mark(&dir).exists());
+    let db = split(&dir);
+    assert!(db.auth().validate(&token).unwrap().session().is_some());
+    assert!(db.content().draft(rid).unwrap().is_some());
+}
+
+/// A failed write of the application's own files marks the database with
+/// split auth as without it: no open takes it until the mark is removed.
+fn test_a_failed_write_marks_a_split_database() {
+    let t = TempDir::new("disk-mark");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let ann = sign_up(&db, "ann@example.com");
+    let rid = db.content().create(Entity::new("page").path("/a")).unwrap();
+    let blocker = fail_a_catalog_write(&db, &dir);
+    assert!(sync_mark(&dir).exists());
+    assert!(matches!(db.health(), Health::ReadOnly { .. }));
+    drop(db);
+    std::fs::remove_dir(&blocker).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            Database::builder(&dir)
+                .auth(AuthMode::separate_process())
+                .open(),
+            Err(Error::SyncFailed)
+        ));
+    }
+    std::fs::remove_file(sync_mark(&dir)).unwrap();
+    let db = split(&dir);
+    assert!(db.auth().account(ann).unwrap().is_some());
+    assert!(db.content().draft(rid).unwrap().is_some());
+}
+
+/// A failed write, then the auth process ending: the mark the failed
+/// write left stays, and no open takes the database until it is removed.
+fn test_a_sync_mark_stays_when_the_auth_process_ends_after() {
+    let t = TempDir::new("disk-then-gone");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let _ = sign_up(&db, "ann@example.com");
+    let blocker = fail_a_catalog_write(&db, &dir);
+    assert!(sync_mark(&dir).exists());
+    kill(db.auth_process_id().unwrap());
+    let started = std::time::Instant::now();
+    while db.auth().hash_password(PASSWORD).is_ok() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the auth process still answers"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(db.compact().is_err());
+    assert!(db.content().create(Entity::new("page").path("/b")).is_err());
+    assert!(sync_mark(&dir).exists());
+    drop(db);
+    std::fs::remove_dir(&blocker).unwrap();
+    assert!(matches!(
+        Database::builder(&dir)
+            .auth(AuthMode::separate_process())
+            .open(),
+        Err(Error::SyncFailed)
+    ));
+    assert!(sync_mark(&dir).exists());
+}
+
 /// Before 0.8 split auth accepted `Keys::env`, so the root key sat in the
 /// application's own environment (the auth process inherits it from there).
 fn test_split_auth_refuses_a_key_from_the_environment() {
@@ -2720,6 +2833,18 @@ const TESTS: &[Test] = &[
     (
         "a_killed_auth_process_fails_calls_and_stops_writes",
         test_a_killed_auth_process_fails_calls_and_stops_writes,
+    ),
+    (
+        "an_auth_process_that_ends_during_a_commit_leaves_no_sync_mark",
+        test_an_auth_process_that_ends_during_a_commit_leaves_no_sync_mark,
+    ),
+    (
+        "a_failed_write_marks_a_split_database",
+        test_a_failed_write_marks_a_split_database,
+    ),
+    (
+        "a_sync_mark_stays_when_the_auth_process_ends_after",
+        test_a_sync_mark_stays_when_the_auth_process_ends_after,
     ),
     ("threads_share_the_channel", test_threads_share_the_channel),
     #[cfg(feature = "audit-export")]

@@ -169,6 +169,11 @@ const DEVICE_REMOVED: u8 = 2;
 /// Issue a session bound to a device: what [`OP_ISSUE_SESSION_AT_EPOCH`]
 /// carries, then device [16] and every_ms u64. Only bound sessions use it.
 const OP_ISSUE_BOUND_SESSION: u8 = 21;
+/// The highest auth operation this version knows: a section holding a
+/// higher one was written by a newer version, and is refused as
+/// [`Error::NewerFormat`], not as damage (0.9.59). Sections are sealed, so
+/// only a writer holding the keys put it there.
+const OP_LAST: u8 = OP_ISSUE_BOUND_SESSION;
 /// Most devices one account binds.
 #[cfg(feature = "device")]
 const MAX_DEVICES: usize = 32;
@@ -293,6 +298,9 @@ const SESSIONS_FORMAT: u16 = 2;
 const SESSIONS_FORMAT_BOUND: u16 = 3;
 /// The session checkpoint before it held lock-outs (0.1 to 0.7).
 const SESSIONS_FORMAT_1: u16 = 1;
+/// The highest session checkpoint format this version knows: a higher one
+/// was written by a newer version ([`Error::NewerFormat`], 0.9.59).
+const SESSIONS_FORMAT_LAST: u16 = SESSIONS_FORMAT_BOUND;
 
 /// Slot kinds in the session checkpoint.
 const SLOT_LIVE: u8 = 1;
@@ -4269,6 +4277,12 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
                     at_ms,
                 }
             }
+            newer if newer > OP_LAST => {
+                return Err(Error::NewerFormat {
+                    what: "an auth operation",
+                    format: u16::from(newer),
+                });
+            }
             _ => return Err(Error::corrupt("an auth operation", seq)),
         };
         ops.push(op);
@@ -5667,6 +5681,22 @@ pub(crate) fn forged_session(
     (token.as_str().to_owned(), body)
 }
 
+/// Tests only: an auth section holding `plain` as its operations, sealed
+/// under `realm`'s keys as this database seals one at `seq`: what a newer
+/// version, or anyone holding the keys, could write.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn sealed_ops(realm: &RealmKeys, collection: u32, seq: Seq, plain: &[u8]) -> Vec<u8> {
+    let enc = GenKeys {
+        retiring: None,
+        ..GenKeys::of(realm)
+    };
+    let mut plain = Zeroizing::new([&[0u8; 4][..], plain].concat());
+    let mut body = Vec::new();
+    let id = generation_id(SEAL_KEY_ID, enc.generation);
+    seal(&enc.seal_key, id, seq, collection, &mut plain, &mut body).unwrap();
+    body
+}
+
 /// Tests only: the state row whoever holds `realm`'s keys would write for
 /// the account store `store` of realm `collection` as it is: what someone
 /// with an older root key could forge.
@@ -6617,6 +6647,12 @@ fn read_checkpoint(path: &Path, enc: &GenKeys) -> Result<Option<Checkpoint>> {
     };
     let mut r = Reader::new(&bytes, "the session checkpoint", 0);
     let format = r.u16()?;
+    if format > SESSIONS_FORMAT_LAST {
+        return Err(Error::NewerFormat {
+            what: "the session checkpoint",
+            format,
+        });
+    }
     if !matches!(
         format,
         SESSIONS_FORMAT_1 | SESSIONS_FORMAT | SESSIONS_FORMAT_BOUND

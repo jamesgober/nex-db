@@ -134,8 +134,10 @@ pub enum Error {
         oldest: u64,
     },
     /// The database was written by a newer nex-db, in a format this version
-    /// does not know (0.9.29). The data is not damaged: open it with that
-    /// version or a later one. The database stays closed.
+    /// does not know (0.9.29): its catalog, or from 0.9.59 an auth operation
+    /// in the log (`format` is the operation's number) or the session
+    /// checkpoint. The data is not damaged: open it with that version or a
+    /// later one. The database stays closed.
     NewerFormat {
         /// What is in the newer format.
         what: &'static str,

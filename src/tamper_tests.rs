@@ -2185,6 +2185,65 @@ fn test_old_key_changes_with_a_ring_from_during_a_rekey_are_refused_after_it_fin
     assert!(open_with(&d.0, b).is_err());
 }
 
+/// What a newer version writes and this one does not know, an auth
+/// operation in the log or a session checkpoint format, is refused as a
+/// newer format, not as damage: the database is whole, and a backup
+/// restored over it would lose data. The highest operation this version
+/// knows still opens, and an unknown number below it is still damage.
+#[test]
+fn test_an_auth_operation_or_session_checkpoint_from_a_newer_version_is_a_newer_format() {
+    let a = [25u8; 32];
+    let d = dir("newer-op");
+    {
+        let db = open_with(&d.0, a).unwrap();
+        let _ = db.auth().sign_up(ANN, PASSWORD).unwrap();
+    }
+    let (_, realm) = keys_of(&d.0, a);
+    let with_ops = |name: &str, ops: &[u8]| {
+        let copy = Dir(d.0.with_extension(name));
+        copy_dir(&d.0, &copy.0);
+        let next = last_of(&copy.0) + 1;
+        let body = crate::auth::sealed_ops(&realm, DEFAULT_REALM.id, next, ops);
+        append_record(&copy.0, &auth_record(next, DEFAULT_REALM.id, &body));
+        copy
+    };
+    // A made-up operation 22, past the last one this version knows.
+    let newer = with_ops("op-22", &[22, 1, 2, 3]);
+    assert!(
+        matches!(
+            open_with(&newer.0, a),
+            Err(Error::NewerFormat {
+                what: "an auth operation",
+                format: 22
+            })
+        ),
+        "{:?}",
+        open_with(&newer.0, a).err()
+    );
+    // An operation number no version wrote: damage, as before.
+    let unknown = with_ops("op-0", &[0, 1, 2, 3]);
+    assert!(matches!(
+        open_with(&unknown.0, a),
+        Err(Error::Corrupt { .. } | Error::Unreadable { .. })
+    ));
+    // A session checkpoint in a made-up format 4.
+    let file = d.0.join("auth").join("sessions.ckpt");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let format = [bytes[0], bytes[1]];
+    bytes[..2].copy_from_slice(&4u16.to_le_bytes());
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(matches!(
+        open_with(&d.0, a),
+        Err(Error::NewerFormat {
+            what: "the session checkpoint",
+            format: 4
+        })
+    ));
+    bytes[..2].copy_from_slice(&format);
+    std::fs::write(&file, &bytes).unwrap();
+    drop(open_with(&d.0, a).unwrap());
+}
+
 /// After a re-key finished, a log section sealed under the previous root
 /// key and added at the log's end is refused, with or without the ring
 /// saved during the re-key.

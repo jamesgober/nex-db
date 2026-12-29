@@ -125,22 +125,9 @@ impl Host {
         fs::create_dir(&auth_dir)?;
         let lock = crate::auth::lock_auth(&auth_dir)?;
         let root = keys::root_key(&keys, &auth_dir, new_database)?;
-        // A re-key a version before 0.9.57 began and did not finish, as
-        // the application process checks it without split auth (see
-        // `KeyRing::begun_by_an_earlier_version`).
-        if !new_database
-            && root
-                .ring
-                .as_ref()
-                .is_some_and(keys::KeyRing::begun_by_an_earlier_version)
-        {
-            return Err(Error::RekeyUnfinished { replica: false });
-        }
-        // A replica's directory in its own re-key still holds the previous
-        // seal keys: the auth process never opens a replica, nor accepts.
-        if root.ring.as_ref().is_some_and(|ring| ring.replica) {
-            return Err(Error::RekeyUnfinished { replica: true });
-        }
+        // The checks the application process makes without split auth.
+        // The auth process never opens a replica, nor accepts.
+        keys::check_ring_at_open(root.ring.as_ref(), new_database, false)?;
         #[cfg(feature = "content")]
         let content = crate::core::content_keys::ContentRoot::of(&root);
         // Sealed: the key is checked above, then dropped.

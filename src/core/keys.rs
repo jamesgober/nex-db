@@ -485,6 +485,39 @@ fn check(root: &RootKey, auth_dir: &Path) -> Result<Option<KeyRing>> {
     }
 }
 
+/// The key ring's checks at open, before any store opens: one function
+/// for the application process and the auth process, so split auth refuses
+/// what an embedded open refuses (D-338).
+///
+/// - A re-key a version before 0.9.57 began and did not finish (see
+///   [`KeyRing::begun_by_an_earlier_version`]). That version finishes it;
+///   taken over here, the previous keys could go while values still need
+///   them. Refused under `reauthenticate` too.
+/// - A replica's directory whose re-key has not finished: its ring still
+///   holds the previous seal keys. Only a replica opens it
+///   (`opens_replica`), or `reauthenticate`, which makes it a primary's
+///   (`opens_replica` too: it accepts the directory).
+///
+/// # Errors
+///
+/// [`Error::RekeyUnfinished`] for either.
+pub(crate) fn check_ring_at_open(
+    ring: Option<&KeyRing>,
+    new_database: bool,
+    opens_replica: bool,
+) -> Result<()> {
+    let Some(ring) = ring else {
+        return Ok(());
+    };
+    if !new_database && ring.begun_by_an_earlier_version() {
+        return Err(Error::RekeyUnfinished { replica: false });
+    }
+    if !opens_replica && ring.replica {
+        return Err(Error::RekeyUnfinished { replica: true });
+    }
+    Ok(())
+}
+
 /// The keys one realm keeps across re-keys, in the order the auth engine
 /// names them.
 #[derive(Clone)]

@@ -1639,30 +1639,18 @@ impl Database {
         };
         #[cfg(feature = "content")]
         let state_keys = state_keys.or_else(|| content_root.as_ref().map(|c| c.state_keys(&db_id)));
-        // Before any store opens, from the key ring alone (with split auth
-        // the auth process does the same):
-        // - A re-key a version before 0.9.57 began and did not finish (see
-        //   `KeyRing::begun_by_an_earlier_version`). That version finishes
-        //   it; taken over here, the previous keys could go while values
-        //   still need them. Refused under `reauthenticate` too.
-        // - A replica's directory whose re-key has not finished: its ring
-        //   still holds the previous seal keys. Only a replica opens it, or
-        //   `reauthenticate`, which makes it a primary's.
+        // Before any store opens, from the key ring alone; with split auth
+        // the auth process runs the same function.
         #[cfg(test)]
         let checked = !builder.skip_unfinished_check;
         #[cfg(not(test))]
         let checked = true;
-        if let Some(ring) = root
-            .as_ref()
-            .and_then(|root| root.ring.as_ref())
-            .filter(|_| checked)
-        {
-            if !new_database && ring.begun_by_an_earlier_version() {
-                return Err(Error::RekeyUnfinished { replica: false });
-            }
-            if !builder.replica && !builder.accept_state && ring.replica {
-                return Err(Error::RekeyUnfinished { replica: true });
-            }
+        if checked {
+            crate::core::keys::check_ring_at_open(
+                root.as_ref().and_then(|root| root.ring.as_ref()),
+                new_database,
+                builder.replica || builder.accept_state,
+            )?;
         }
         #[cfg(feature = "auth")]
         let root = if sealed { None } else { root };

@@ -6050,6 +6050,10 @@ impl Staged for AuthStaged<'_> {
                         what: DEVICE_REMOVED,
                         ..
                     }
+                    | StagedOp::PutTotp {
+                        what: TOTP_REMOVED,
+                        ..
+                    }
             )
         })
     }
@@ -7213,6 +7217,7 @@ impl AuthTx<'_, '_> {
     /// Stage again what the auth section of commit `seq`, made after a
     /// restore point, took away: ended sessions, sign-outs everywhere,
     /// erasures, removed identifiers, revoked API keys, removed devices,
+    /// passkeys and TOTP secrets, used or replaced recovery codes,
     /// and from a replaced account record its password and a standing that
     /// blocks. Everything else in it is left out.
     ///
@@ -8796,7 +8801,53 @@ impl LocalTx<'_, '_> {
                         self.stage_recovery(account, &kept, true)?;
                     }
                 }
-                _ => {}
+                // A TOTP secret removed later stays removed, as a passkey
+                // does: a new secret is only ever added after a removal, so
+                // the secret the restore point holds is the one removed
+                // (D-356).
+                #[cfg(feature = "totp")]
+                Op::PutTotp {
+                    account,
+                    what: TOTP_REMOVED,
+                    ..
+                } => {
+                    let _ = self.remove_totp(account)?;
+                }
+                // A build without TOTP cannot remove it again: refuse the
+                // open rather than give the secret back for good.
+                #[cfg(not(feature = "totp"))]
+                Op::PutTotp {
+                    what: TOTP_REMOVED, ..
+                } => {
+                    return Err(Error::invalid(
+                        "restore",
+                        "the restored database removes a TOTP secret again: open it first with a build that has the totp feature",
+                    ));
+                }
+                // Left out on purpose, each named, so an operation added
+                // later cannot be dropped here without a decision (D-356):
+                // what a later commit added or granted (accounts, sessions,
+                // decoys, identifiers taken, policies, API keys, devices,
+                // passkeys, TOTP secrets and their uses), a re-key's mark
+                // (the keys come from the ring), an epoch no higher than
+                // the one staged or the erased one (an erasure is staged by
+                // its own operation), and an eviction: an account's oldest
+                // session or single-use token removed for a newer one is a
+                // limit on room, not access taken away, and a commit with
+                // one is not kept for this pass (anyone who can ask for a
+                // reset link makes one, so it must not put commits ahead).
+                Op::CreateSealedAccount { .. }
+                | Op::IssueSession { .. }
+                | Op::EvictSession { .. }
+                | Op::PlantDecoy { .. }
+                | Op::Rekeyed { .. }
+                | Op::RaiseEpoch { .. }
+                | Op::SetIdentifier { .. }
+                | Op::SetPolicy { .. }
+                | Op::PutKey { .. }
+                | Op::PutDevice { .. }
+                | Op::PutPasskey { .. }
+                | Op::PutTotp { .. } => {}
             }
         }
         Ok(self.staged.unapplied.clone())

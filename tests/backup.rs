@@ -796,6 +796,68 @@ fn test_removals_after_the_restore_point_stay_and_no_role_comes_back() {
     assert!(db.auth().use_recovery_code(ann, &kept).unwrap());
 }
 
+/// A restore to a point before a TOTP secret was removed keeps it removed:
+/// the password alone signs in, as after the removal.
+#[cfg(feature = "totp")]
+#[test]
+fn test_a_totp_secret_removed_after_the_restore_point_stays_removed() {
+    let t = TempDir::new("totp-removed");
+    let backup = t.at("backup");
+    let point = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        let enrollment = db.auth().add_totp(ann).unwrap();
+        let secret = base32_decode(&enrollment.secret());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let code = format!("{:06}", crypt_io::otp::totp(&secret, now, 6).unwrap());
+        assert!(db.auth().confirm_totp(ann, &code).unwrap());
+        assert!(matches!(
+            db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::NeedsSecondFactor { .. }
+        ));
+        let point = db.backup(&backup).unwrap().position();
+        assert!(db.auth().remove_totp(ann).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        point
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for _ in 0..2 {
+        let db = open(&into);
+        assert!(matches!(
+            db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Verified(_)
+        ));
+    }
+}
+
+#[cfg(feature = "totp")]
+fn base32_decode(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => panic!("not base32"),
+        };
+        buffer = (buffer << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    out
+}
+
 /// A restored database whose removals are still to apply (as while an
 /// unseal applies them, or after one failed; put back by hand here): a
 /// re-key is refused, since it would retire the keys they are sealed

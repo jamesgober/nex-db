@@ -13,6 +13,7 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ### Fixed
 
+- **An auth process that ends during a commit no longer keeps the database closed (D-353).** With split auth, when the auth process ended in the middle of a commit or a checkpoint, the database was marked `SYNC_FAILED`, and the restart that should take it again answered `SyncFailed` until the mark was removed by hand. It is no longer marked: what was not acknowledged is in the log, and the next open replays it. A failed disk write keeps marking it, as before.
 - **The same error with and without split auth for a missing state record (D-348).** With split auth such an open answered `Unauthenticated`; it now answers `WrittenByOlderVersion`, naming the missing record, as without. The split auth protocol is now 7: an auth program deployed apart from the application (`AuthMode::separate_process_program`) is upgraded with it.
 - **`RekeyUnfinished` names the next step (D-348).** After the earlier version finishes its re-key, the text now says to run `reauthenticate`, as `docs/RECOVERY.md` does, rather than to open the database.
 - **A session rotated and signed out in one transaction (D-345).** A `rotate` and a `revoke_all` for the same account in one commit left the tokens the session's earlier rotations replaced in the session table until their own time, up to a day. They now go but the last two, as when any session ends.

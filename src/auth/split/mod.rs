@@ -18,7 +18,7 @@
 //! auth call returns [`Error::Storage`] and the database stops writes, as
 //! after a failed log sync.
 
-mod channel;
+pub(crate) mod channel;
 mod child;
 mod remote;
 mod wire;

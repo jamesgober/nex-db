@@ -432,7 +432,16 @@ impl Core {
     /// Mark the database after `err` stopped writes, when `err` is a
     /// failure of the disk ([`Error::Storage`]): no open takes it until it
     /// is copied. Damage found in what was written (`Unreadable`) is not.
+    ///
+    /// Not when the auth process ended (split auth): that is no failure of
+    /// the disk. What it had not acknowledged is in the log, which the next
+    /// open replays, so a restart takes the database again (D-353).
     fn mark_if_disk(&self, err: &Error) {
+        #[cfg(feature = "split-auth")]
+        if matches!(err, Error::Storage { what, .. } if *what == crate::auth::split::channel::GONE)
+        {
+            return;
+        }
         if matches!(err, Error::Storage { .. } | Error::SyncFailed) {
             fs::mark_sync_failed(&self.dir);
         }

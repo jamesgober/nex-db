@@ -104,11 +104,12 @@ const LONG_OPS: &[u16] = &[
 /// within this time; one that ends during a request fails it at once.
 const WATCH: Duration = Duration::from_millis(100);
 
+/// What [`gone`] says the database was doing: the core tells this failure
+/// from one of the disk by it.
+pub(crate) const GONE: &str = "reaching the auth process";
+
 fn gone() -> Error {
-    Error::storage(
-        "reaching the auth process",
-        "the auth process ended or sent a malformed message",
-    )
+    Error::storage(GONE, "the auth process ended or sent a malformed message")
 }
 
 /// A response: its status and its frame, the payload after the header.

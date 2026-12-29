@@ -298,9 +298,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (crash points built)
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features split-auth -- -D warnings
       - name: Crash-point sweep
         run: cargo test --test crash -- --nocapture
+      - name: Crash-point sweep with split auth
+        run: cargo test --features split-auth --test crash_split
       - name: Power cuts on the simulated disk (directory names)
         run: cargo test --lib power_cut
 

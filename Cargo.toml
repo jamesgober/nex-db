@@ -187,6 +187,13 @@ name = "split"
 harness = false
 required-features = ["split-auth", "content"]
 
+# The crash-point sweep with split auth: this binary is also the auth
+# process, so it has its own `main`.
+[[test]]
+name = "crash_split"
+harness = false
+required-features = ["split-auth", "content"]
+
 [[bench]]
 name = "core"
 harness = false

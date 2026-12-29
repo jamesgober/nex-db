@@ -18,6 +18,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 - **`RekeyUnfinished` names the next step (D-348).** After the earlier version finishes its re-key, the text now says to run `reauthenticate`, as `docs/RECOVERY.md` does, rather than to open the database.
 - **A session rotated and signed out in one transaction (D-345).** A `rotate` and a `revoke_all` for the same account in one commit left the tokens the session's earlier rotations replaced in the session table until their own time, up to a day. They now go but the last two, as when any session ends.
 
+### Documented
+
+- **What `Content::resolve` answers for a deleted or moved entity.** A deleted entity's paths resolve as `RouteKind::Gone` and a moved entity's old path as `RouteKind::Redirect`, both naming that entity: only `RouteKind::Page` means it is served there.
+
 ## [0.9.58] - 2026-12-27
 
 - Sessions keep fewer entries in the session table: a session bound to a device keeps the tokens it replaced for an hour, or as long as a proof of it holds if that is longer, instead of a day, and a session that ends keeps only the two it replaced last.

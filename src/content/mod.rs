@@ -5087,6 +5087,11 @@ impl Content<'_> {
     /// The route at `path` on `site`, or `None`. Only published entities
     /// are routed. Reads memory only and allocates nothing.
     ///
+    /// A deleted entity's paths resolve as [`RouteKind::Gone`], and a moved
+    /// entity's old path as [`RouteKind::Redirect`], both naming that entity
+    /// ([`RouteEntry::entity`]): only [`RouteKind::Page`] means the entity
+    /// is served at `path`.
+    ///
     /// ```no_run
     /// # fn main() -> nex_db::Result<()> {
     /// use nex_db::RouteKind;

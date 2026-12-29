@@ -6,6 +6,13 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.9.59] - 2026-12-29
+
+- A primary's re-key replaces the key that seals shipments to read replicas. Shipments under the new key are version 3, which 0.9.58 and earlier do not read: upgrade replicas first, and re-key each replica with the same root key after its primary's first re-key.
+- With split auth, an auth process that ends during a commit no longer leaves the database closed. The split auth protocol is 7: an auth program deployed apart from the application is upgraded with it.
+- An auth operation or session checkpoint written by a newer version is refused as `NewerFormat`, no longer as damage.
+- Takes wal-db 1.10 and lsm-db 1.16.
+
 ### Changed
 
 - **A re-key replaces the shipment key of read replicas (D-351).** A primary's re-key takes a new shipment key from the new root key; before, the key stayed, so whoever held a previous root key could still seal shipments. A replica re-keyed with the same key takes its previous shipment key and the new one, and the first shipment under the new one makes it the only one, so a replica can still be re-keyed before or after its primary. A replica not re-keyed yet answers `KeyUnavailable` at the first shipment after the primary's re-key, before anything of it is written (before, the commits ahead of the re-key arrived first). Shipments under the new key are version 3, which 0.9.58 and earlier do not read: upgrade replicas first, as before. A replica of this version follows a primary of an earlier version with the shipment key that primary keeps.
@@ -1646,7 +1653,8 @@ The walking skeleton.
 - Repository scaffold: `Cargo.toml` (edition 2024, MSRV 1.85), `src/lib.rs` with `VERSION`, CI on Linux, macOS, and Windows (stable and 1.85), `cargo deny` configuration.
 - `dev/PLAN.md`, `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.58...HEAD
+[Unreleased]: https://github.com/jamesgober/nex-db/compare/v0.9.59...HEAD
+[0.9.59]: https://github.com/jamesgober/nex-db/compare/v0.9.58...v0.9.59
 [0.9.58]: https://github.com/jamesgober/nex-db/compare/v0.9.57...v0.9.58
 [0.9.57]: https://github.com/jamesgober/nex-db/compare/v0.9.56...v0.9.57
 [0.9.56]: https://github.com/jamesgober/nex-db/compare/v0.9.55...v0.9.56

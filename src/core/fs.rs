@@ -302,16 +302,26 @@ fn parent(path: &Path) -> &Path {
 /// rename over `path` is not one step (FAT and exFAT remove the old file
 /// first) and a crash leaves the new file alone, [`read_optional`] takes it.
 /// Read these files only through [`read_optional`].
+///
+/// A `.next` left alone that way is given the file's name first, as
+/// [`read_optional`] does: the rename to `.next` replaces what is there, and
+/// where that too is two steps, a crash between them would otherwise take
+/// the only copy and leave the new one under its temporary name. Cost: one
+/// look-up of the name per write.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let next = next_of(path);
     let mut tmp = None;
     let mut write = || -> io::Result<()> {
+        // Must stay before the rename to `.next`.
+        put_next_in_place(path)?;
         let name = tmp.insert(temp_name(path)?);
         let mut file = create_new(name)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         crash_point!();
+        #[cfg(test)]
+        cut_rename_if_asked(&next)?;
         disk::rename(&*name, &next)?;
         crash_point!();
         disk::rename(&next, path)?;
@@ -324,6 +334,36 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         }
         Error::storage("replacing a database file", e)
     })
+}
+
+/// Give a `.next` that has no file beside it under `path` the file's name
+/// (see [`write_atomic`]); nothing when the file is there or no `.next` is.
+fn put_next_in_place(path: &Path) -> io::Result<()> {
+    if disk::exists(path)? {
+        return Ok(());
+    }
+    match disk::rename(next_of(path), path) {
+        Ok(()) => sync_dir(parent(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the next rename to a `.next` name on this thread stops
+    /// halfway, as a two-step rename cut by a crash: the file it replaces
+    /// removed, the new one not renamed.
+    static CUT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn cut_rename_if_asked(next: &Path) -> io::Result<()> {
+    if CUT_RENAME.with(|cut| cut.replace(false)) {
+        let _ = disk::remove_file(next);
+        return Err(io::Error::other("the rename stopped halfway"));
+    }
+    Ok(())
 }
 
 /// Make a rename in `dir` durable. Windows offers no way to open a directory
@@ -1056,6 +1096,27 @@ mod tests {
         // Written again from there as usual.
         write_atomic(&path, b"three").unwrap();
         assert_eq!(read_optional(&path).unwrap().unwrap(), b"three");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write to a file whose name a crash took, leaving its copy under
+    /// `.next` alone, never takes that copy, even when its own rename to
+    /// `.next` stops halfway.
+    #[test]
+    fn test_a_write_after_a_lost_name_keeps_the_copy_under_next() {
+        let dir = temp_dir("lost-name-write");
+        let path = dir.join("catalog.ckpt");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        fs::rename(&path, next_of(&path)).unwrap();
+        CUT_RENAME.with(|cut| cut.set(true));
+        assert!(write_atomic(&path, b"three").is_err());
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"two");
+        // And written from there as usual.
+        fs::rename(&path, next_of(&path)).unwrap();
+        write_atomic(&path, b"three").unwrap();
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"three");
+        assert!(!next_of(&path).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

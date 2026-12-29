@@ -479,6 +479,11 @@ fn test_a_failed_checkpoint_stops_writes_and_marks_the_database() {
     let a = db.collection("a");
     db.commit(&[&ToyStaged::new(&db.toys.a, a).put(1, 1)])
         .unwrap();
+    // The store's file is there (a missing one would take what is under
+    // its `.next` name).
+    db.core.checkpoint(&db.toys, true).unwrap();
+    db.commit(&[&ToyStaged::new(&db.toys.a, a).put(3, 3)])
+        .unwrap();
     // The toy store's next write fails: a directory where its whole new
     // file is renamed to before it replaces the old one.
     let blocker = fs::next_of(&db.toys.a.file);
@@ -502,6 +507,7 @@ fn test_a_failed_checkpoint_stops_writes_and_marks_the_database() {
     std::fs::remove_file(dir.join("core").join(fs::SYNC_FAILED)).unwrap();
     let db = Db::open(&dir).unwrap();
     assert_eq!(db.toys.a.get(1), Some(1));
+    assert_eq!(db.toys.a.get(3), Some(3));
     assert_eq!(db.toys.a.get(2), None);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();

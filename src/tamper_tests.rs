@@ -3300,20 +3300,37 @@ fn last_of(dir: &Path) -> u64 {
 
 /// Records in the log in `dir` above `above` with an auth section of
 /// realm `collection`.
+///
+/// Read from a copy of the log: the database may still be open, and on a
+/// file system without POSIX delete semantics (exFAT) its log cannot be
+/// replaced under it.
 fn realm_records_above(dir: &Path, above: u64, collection: u32) -> usize {
-    let mut found = 0;
-    rewrite_log(&dir.join("core").join("log"), |bytes| {
-        let record = crate::core::record::decode(bytes, 0).unwrap();
-        if record.seq > above
-            && record
-                .sections
-                .iter()
-                .any(|s| s.engine == EngineId::AUTH && s.collection == collection)
-        {
-            found += 1;
+    let copy = dir.with_extension("log-copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    std::fs::create_dir_all(&copy).unwrap();
+    for entry in std::fs::read_dir(dir.join("core").join("log")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            let _ = std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
         }
-        Some(bytes.to_vec())
-    });
+    }
+    let mut found = 0;
+    crate::core::log::CommitLog::open(&copy)
+        .unwrap()
+        .replay(|_, bytes| {
+            let record = crate::core::record::decode(bytes, 0).unwrap();
+            if record.seq > above
+                && record
+                    .sections
+                    .iter()
+                    .any(|s| s.engine == EngineId::AUTH && s.collection == collection)
+            {
+                found += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+    std::fs::remove_dir_all(&copy).unwrap();
     found
 }
 

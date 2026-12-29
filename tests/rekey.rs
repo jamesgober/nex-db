@@ -631,6 +631,40 @@ fn test_a_replica_rekeyed_first_keeps_following() {
     assert_eq!(replica.key_status().unwrap().generation(), 1);
 }
 
+/// A re-key while the previous one is still finishing (here a replica's,
+/// which finishes only once its primary's commits under the new key
+/// arrive) is refused and changes nothing: the key ring, the generation,
+/// and the key that opens the directory stay as the first re-key left
+/// them. Once that one has finished, the next goes through.
+#[test]
+fn test_a_second_rekey_is_refused_while_the_first_finishes() {
+    let t = TempDir::new("second-while-finishing");
+    let (primary, replica) = primary_and_replica(&t);
+    replica.rekey(t.key("b")).unwrap();
+    assert!(replica.key_status().unwrap().finishing());
+    let ring = std::fs::read(t.at("replica").join("auth").join("keyring")).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            replica.rekey(t.key("c")),
+            Err(Error::Invalid { reason, .. }) if reason.contains("still finishing")
+        ));
+    }
+    assert_eq!(
+        std::fs::read(t.at("replica").join("auth").join("keyring")).unwrap(),
+        ring
+    );
+    let status = replica.key_status().unwrap();
+    assert_eq!((status.generation(), status.finishing()), (1, true));
+    // The primary's re-key reaches it, and its own finishes.
+    primary.rekey(t.key("b")).unwrap();
+    let token = sign_in(&primary, "ann@example.com").unwrap();
+    assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
+    assert!(!replica.key_status().unwrap().finishing());
+    replica.rekey(t.key("c")).unwrap();
+    assert_eq!(replica.key_status().unwrap().generation(), 2);
+    assert!(valid_on(&replica, &token));
+}
+
 #[test]
 fn test_a_backup_holds_the_key_ring() {
     let t = TempDir::new("backup");

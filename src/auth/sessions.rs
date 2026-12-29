@@ -598,6 +598,16 @@ impl SessionTable {
         self.drop_before(w, &mut links, kept);
     }
 
+    /// The session whose token `last` was rotated out ended there, with no
+    /// token replacing it (the commit also signed its account out, or the
+    /// new token found no room): its chain is trimmed as
+    /// [`trim_ended`](Self::trim_ended) trims one, `last` and the two
+    /// before it kept.
+    pub(crate) fn end_rotated(&self, last: [u8; 32]) {
+        let mut w = self.writer();
+        self.trim_ended(&mut w, last);
+    }
+
     /// For a rotated token's `digest`: the live session its rotations lead
     /// to at `now_ms`, if it is still live. Reads the links under their
     /// read lock: only for a token already refused.

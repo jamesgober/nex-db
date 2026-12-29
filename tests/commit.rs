@@ -517,6 +517,41 @@ impl Observer for Events {
     }
 }
 
+/// A rotation and a sign-out everywhere in one transaction end the
+/// session there: the tokens its rotations replaced go but the last two, as
+/// at any other end, rather than holding an entry each for up to a day.
+#[test]
+fn test_a_rotation_signed_out_in_the_same_commit_trims_its_chain() {
+    let dir = TempDir::new("rotate-signed-out");
+    let db = Database::open(&dir.0).unwrap();
+    let password = db.auth().hash_password(PASSWORD).unwrap();
+    let ann = db
+        .auth()
+        .create_account("ann@example.com", &password)
+        .unwrap();
+    let mut token = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+    let base = db.memory().sessions();
+    for _ in 0..10 {
+        token = db.auth().rotate(&token).unwrap();
+    }
+    assert_eq!(db.memory().sessions(), base + 10);
+    db.commit(|tx| {
+        let _ = tx.auth().rotate(&token)?;
+        let _ = tx.auth().revoke_all(ann)?;
+        Ok(())
+    })
+    .unwrap();
+    // The token rotated out and the two before it, as tombstones; the
+    // live session is gone.
+    assert_eq!(db.memory().sessions(), base + 2);
+    assert_eq!(
+        db.auth().validate(&token).unwrap(),
+        Validation::Revoked {
+            reason: RevokeReason::Rotated
+        }
+    );
+}
+
 /// A session rotated on every request (as after each device proof) holds
 /// itself and the tokens it replaced in the last hour, at most 64: the
 /// sixty-fifth rotation within the hour waits, also after a reopen; a

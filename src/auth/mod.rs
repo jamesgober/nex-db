@@ -4555,12 +4555,17 @@ impl AuthEngine {
                     // room first, and the table has several times that;
                     // past even that, the session is dropped and its token
                     // reads as never issued.
-                    let _ = self.sessions.insert(digest, session, epoch);
+                    let inserted = self.sessions.insert(digest, session, epoch).is_ok();
                     if session.idle_ms != sessions::SINGLE_USE_IDLE {
                         if let Some(at) = replaced.iter().position(|(a, ..)| *a == session.account)
                         {
                             let (_, old, at_ms) = replaced.remove(at);
-                            self.sessions.link(old, digest, at_ms);
+                            if inserted {
+                                self.sessions.link(old, digest, at_ms);
+                            } else {
+                                // No session replaces it: it ended there.
+                                self.sessions.end_rotated(old);
+                            }
                         }
                     }
                     if let Some(bound) = session.bound {
@@ -4631,6 +4636,13 @@ impl AuthEngine {
                 | Op::PutDevice { .. }
                 | Op::Rekeyed { .. } => {}
             }
+        }
+        // A token rotated out that no session of the commit replaces (its
+        // account was signed out everywhere in the same transaction, which
+        // drops the new session): its session ended here, and its chain is
+        // trimmed as at any other end.
+        for (_, old, _) in replaced {
+            self.sessions.end_rotated(old);
         }
         Ok(())
     }

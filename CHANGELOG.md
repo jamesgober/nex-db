@@ -6,6 +6,10 @@ All notable changes to `nex-db` are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- **A session rotated and signed out in one transaction (D-345).** A `rotate` and a `revoke_all` for the same account in one commit left the tokens the session's earlier rotations replaced in the session table until their own time, up to a day. They now go but the last two, as when any session ends.
+
 ## [0.9.58] - 2026-12-27
 
 - Sessions keep fewer entries in the session table: a session bound to a device keeps the tokens it replaced for an hour, or as long as a proof of it holds if that is longer, instead of a day, and a session that ends keeps only the two it replaced last.

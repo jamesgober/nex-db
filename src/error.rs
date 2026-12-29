@@ -255,7 +255,8 @@ pub enum Error {
     /// it), which has not finished: with that version, open the database
     /// under the new key and call `encrypt_content` once (`compact` without
     /// the `content` feature), so that `key_status().finishing()` is false,
-    /// then open it with this one.
+    /// then run [`reauthenticate`](crate::reauthenticate) on it with this
+    /// one, as after any write by an earlier version.
     ///
     /// With `replica` true, the directory is a read replica's whose re-key
     /// has not finished: open it as a replica, which finishes it once its
@@ -451,7 +452,8 @@ impl fmt::Display for Error {
                 "{code}: the key ring holds the previous keys of a re-key a version before 0.9.57 \
                  began, which has not finished. With that version, open the database under the \
                  new key and call encrypt_content() once (compact() without the content \
-                 feature), then open it with this one (docs/RECOVERY.md). No data was changed; \
+                 feature), then run nex_db::reauthenticate on it with this one \
+                 (docs/RECOVERY.md). No data was changed; \
                  like any open, this one first finished what a stop left in the log (a torn tail \
                  cut, unsynced bytes written again, its synced mark), removed temporary files and \
                  a stale lock file, and can have completed a key check a stop left unfinished"

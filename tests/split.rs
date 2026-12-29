@@ -281,7 +281,7 @@ fn test_a_protocol_3_peer_is_refused_in_the_hello_both_ways() {
         let db = split(&dir);
         let _ = sign_up(&db, "ann@example.com");
     }
-    let ours = format!("messages 6 (nex-db {})", env!("CARGO_PKG_VERSION"));
+    let ours = format!("messages 7 (nex-db {})", env!("CARGO_PKG_VERSION"));
     let theirs = "messages 3 (nex-db 0.9.54)";
 
     // An auth program of 0.9.54 under this application.
@@ -2177,6 +2177,32 @@ fn test_whose_rekey_it_is_is_told_while_split() {
 /// A read replica's directory in its own re-key still holds the previous
 /// keys that open the log: with split auth, too, it opens as a primary only
 /// once `reauthenticate` made it one.
+/// A database whose state record is gone beside an account store that
+/// holds authenticated state gives the same answer with split auth as
+/// without (before 0.9.59 split auth answered `Unauthenticated`), and opens
+/// again after `reauthenticate`.
+fn test_a_missing_state_record_gives_the_same_error_while_split() {
+    let t = TempDir::new("no-record");
+    let dir = t.at("db");
+    let ann = sign_up(&split(&dir), "ann@example.com");
+    std::fs::remove_file(dir.join("auth").join("state")).unwrap();
+    let missing = |r: nex_db::Result<Database>| {
+        matches!(r, Err(Error::WrittenByOlderVersion { what })
+            if what.contains("state record (missing"))
+    };
+    let opened = Database::builder(&dir)
+        .auth(AuthMode::separate_process())
+        .open();
+    assert!(missing(opened), "split");
+    assert!(missing(Database::open(&dir)), "embedded");
+    let _ = nex_db::reauthenticate(&dir, Keys::default()).unwrap();
+    let db = split(&dir);
+    assert!(matches!(
+        db.auth().verify_password("ann@example.com", PASSWORD).unwrap(),
+        PasswordCheck::Verified(a) if a == ann
+    ));
+}
+
 fn test_a_replicas_directory_in_its_rekey_is_refused_while_split() {
     let t = TempDir::new("replica-rekey");
     std::fs::create_dir_all(t.at("keys")).unwrap();
@@ -2736,6 +2762,10 @@ const TESTS: &[Test] = &[
         test_a_backup_taken_sealed_while_split_restores_sealed,
     ),
     ("rekey_while_split", test_rekey_while_split),
+    (
+        "a_missing_state_record_gives_the_same_error_while_split",
+        test_a_missing_state_record_gives_the_same_error_while_split,
+    ),
     (
         "a_replicas_directory_in_its_rekey_is_refused_while_split",
         test_a_replicas_directory_in_its_rekey_is_refused_while_split,

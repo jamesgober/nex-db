@@ -673,6 +673,7 @@ impl<'h> State<'h> {
             }
             op::DURABLE => w.u64(engine.durable_through()),
             op::STATE_FACT => w.u64(engine.state_fact().map_or(0, |(_, fact)| fact.floor)),
+            op::HOLDS_STATE => w.u8(u8::from(engine.holds_state())),
             op::CHECKPOINT => w.u64(engine.checkpoint(r.u64()?)?),
             op::RECLAIM => engine.reclaim(r.u64()?),
             op::COMPACT => engine.compact()?,

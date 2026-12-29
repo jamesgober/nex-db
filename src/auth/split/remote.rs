@@ -433,6 +433,14 @@ impl Engine for RemoteAuth {
         self.call(op::DURABLE, |_| Ok(()), |r| r.u64()).unwrap_or(0)
     }
 
+    /// As embedded, so an open whose state record is missing gives the same
+    /// error in both modes. False when the auth process cannot be asked:
+    /// the open then stays closed as `Unauthenticated`.
+    fn holds_state(&self) -> bool {
+        self.call(op::HOLDS_STATE, |_| Ok(()), |r| r.u8())
+            .is_ok_and(|held| held != 0)
+    }
+
     /// A mark of 0 when the auth process cannot be asked: below any mark
     /// the record holds, so the open stays closed.
     fn state_fact(&self) -> Option<(u32, crate::core::state::Fact)> {

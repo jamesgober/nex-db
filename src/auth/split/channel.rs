@@ -784,6 +784,7 @@ mod tests {
             "APPLY",
             "DURABLE",
             "STATE_FACT",
+            "HOLDS_STATE",
             "RECLAIM",
             "SEAL_FINISH",
             "SEALED",

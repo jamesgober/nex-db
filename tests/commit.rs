@@ -520,35 +520,78 @@ impl Observer for Events {
 /// A rotation and a sign-out everywhere in one transaction end the
 /// session there: the tokens its rotations replaced go but the last two, as
 /// at any other end, rather than holding an entry each for up to a day.
+/// It keeps as many entries as the same session rotated and signed out in
+/// two commits (where the third is the new token's tombstone): the token
+/// rotated out and the two before it answer as rotated, the older ones as
+/// unknown, as for any session that ended, and none is taken for reuse.
 #[test]
 fn test_a_rotation_signed_out_in_the_same_commit_trims_its_chain() {
     let dir = TempDir::new("rotate-signed-out");
-    let db = Database::open(&dir.0).unwrap();
-    let password = db.auth().hash_password(PASSWORD).unwrap();
-    let ann = db
-        .auth()
-        .create_account("ann@example.com", &password)
+    let events = Events::default();
+    let db = Database::builder(&dir.0)
+        .observer(events.clone())
+        .open()
         .unwrap();
-    let mut token = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
-    let base = db.memory().sessions();
-    for _ in 0..10 {
-        token = db.auth().rotate(&token).unwrap();
-    }
-    assert_eq!(db.memory().sessions(), base + 10);
-    db.commit(|tx| {
-        let _ = tx.auth().rotate(&token)?;
-        let _ = tx.auth().revoke_all(ann)?;
-        Ok(())
-    })
-    .unwrap();
+    let password = db.auth().hash_password(PASSWORD).unwrap();
+    let rotated = Validation::Revoked {
+        reason: RevokeReason::Rotated,
+    };
+    // Ten rotations, then one more and a sign-out everywhere: in one
+    // commit, or in two. Returns every token, the last one rotated out.
+    let run = |who: &str, one_commit: bool| {
+        let account = db.auth().create_account(who, &password).unwrap();
+        let mut tokens = vec![
+            db.auth()
+                .issue_session(account, SessionSpec::web())
+                .unwrap(),
+        ];
+        let base = db.memory().sessions();
+        for _ in 0..10 {
+            let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
+            tokens.push(next);
+        }
+        assert_eq!(db.memory().sessions(), base + 10);
+        if one_commit {
+            db.commit(|tx| {
+                let _ = tx.auth().rotate(tokens.last().unwrap())?;
+                let _ = tx.auth().revoke_all(account)?;
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            let _ = db.auth().rotate(tokens.last().unwrap()).unwrap();
+            let _ = db.auth().revoke_all(account).unwrap();
+        }
+        (base, tokens)
+    };
+    let (base, ann) = run("ann@example.com", true);
     // The token rotated out and the two before it, as tombstones; the
     // live session is gone.
     assert_eq!(db.memory().sessions(), base + 2);
-    assert_eq!(
-        db.auth().validate(&token).unwrap(),
-        Validation::Revoked {
-            reason: RevokeReason::Rotated
-        }
+    let (base, bob) = run("bob@example.com", false);
+    assert_eq!(db.memory().sessions(), base + 2);
+    // Kept: ann's last three; bob's last two and the new token.
+    for (n, (a, b)) in ann.iter().zip(&bob).enumerate() {
+        let answer = |kept| if kept { rotated } else { Validation::Unknown };
+        let last = ann.len() - 1;
+        assert_eq!(
+            db.auth().validate(a).unwrap(),
+            answer(n + 2 >= last),
+            "ann {n}"
+        );
+        assert_eq!(
+            db.auth().validate(b).unwrap(),
+            answer(n + 1 >= last),
+            "bob {n}"
+        );
+    }
+    assert!(
+        !events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SecurityEvent::RotatedTokenReused { .. }))
     );
 }
 

@@ -879,6 +879,17 @@ the only one: a replica can be re-keyed before or after its primary. A
 replica follows a primary of an earlier version, which keeps the shipment
 key at a re-key, with the key that primary keeps.
 
+Before every re-key of the primary, re-key each replica with the
+primary's current key and let it receive a shipment. A replica that
+misses a whole re-key (its primary re-keyed twice and it received nothing
+in between) holds neither shipment key the primary now uses and cannot
+take the newer one while its own re-key is unfinished, which only its
+primary's commits finish: it answers `KeyUnavailable` at every shipment
+and must be seeded again. Up to 0.9.58 such a replica followed, as the
+shipment key did not change. A replica promoted to primary before it took
+its new shipment key goes on shipping under its previous one, which the
+previous root key derives, until its own next re-key.
+
 The steps, each one safe to crash after:
 
 1. The new key is read from `keys`. A `Keys::file` that does not exist yet
@@ -1320,6 +1331,15 @@ open; a restart from a checkpoint leaves the tokens replaced before it
 unlinked (refused, not counted as reuse), each gone at its own time, within
 a day.
 
+A session not bound to a device has no proof to rely on: a stolen copy of
+its token is noticed only if its owner comes back within about an hour of
+the thief's last burst of rotations. After a few quick rotations and one
+more an hour later, the owner's token reads as `Unknown`, with no event, and
+the session stays with whoever holds the newest token. Bind sessions to a
+device key where that matters. Without one, a shorter idle limit
+(`SessionSpec::idle`) and lifetime bound how long a stolen session can be
+used.
+
 Once a device is bound, versions before 0.9.25 do not open the database
 (see `docs/release/v0.9.25.md`). A database that binds no device keeps the
 formats 0.9.24 reads.
@@ -1501,7 +1521,7 @@ process is the running program itself, so the two always match.
 | 4 | 0.9.55 | a password check's reply carries its mark and the identifier's own failure count; a session or challenge issued only while a mark stands (two new messages); an API key check can answer `Blocked` |
 | 5 | 0.9.56 | a later backup's key check before it writes anything (one new message), and each of its key copies says which pass it is and the damaged slots come back with the reply; the reply to a restore's removals names the accounts whose change could not be read, each with the last commit holding one and whether it is there at the restore point (`RestoreRefused`); a short message fetches the auth process's storage events (`UnreadableRecord`, `CompactionFailed`) for the application's observer, at most once a second, after a checkpoint or at `health`; a record found damaged on a running database is reported as `Unreadable` (the same tag as `Corrupt` before, which a protocol 4 side reads as `Corrupt`) |
 | 6 | 0.9.57 | a backup pass carries its pass number and base, and the auth process announces each key file it rewrites in the backup's `AUTH.pending` before it writes it; the tags of `Unauthenticated`, `WrittenByOlderVersion`, `BackupBeforeAuthentication`, `AlreadyAuthenticated`, `BackupExtendedByOlderVersion`, and `RekeyUnfinished`; a re-key is prepared with the switch position and switched or dropped later (two new messages) |
-| 7 | 0.9.59 | whether a realm's account store holds a state row (one new message), so an open whose state record is missing gives the same error with split auth as without |
+| 7 | 0.9.59 | whether a realm's account store holds a state row (one new message), so an open whose state record is missing gives the same error with split auth as without; the reply to a restore's removals also names the accounts whose TOTP secret or passkey was removed again, for `RestoreRemovedSecondFactor`; a message that drops every key from memory without a write, for a restore pass that did not end well when a seal cannot be written |
 
 When the number changes, an auth program deployed apart from the
 application (`AuthMode::separate_process_program`) is upgraded with it, as
@@ -2200,7 +2220,7 @@ path is the one the application resolved on that thread), and
 `DecoyPresented` (a decoy token was validated, revoked, rotated, or
 redeemed), since 0.9.13 `Sealed` and `Unsealed`, since 0.9.14
 `ListingBudgetExhausted` (an admin listing was refused by its realm's
-listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process), and since 0.9.28 `ExternalLinked { account }` and `ExternalUnlinked { account }` (an external identity was linked or unlinked; raised once the commit lands, in the application's process with split auth), and since 0.9.35 `RotatedTokenReused { account }` (a token `rotate` replaced was presented after its successor was used, and the session was revoked; see [Device-bound sessions](#device-bound-sessions-0925)). Observers run on the calling thread, so they hand
+listing budget), since 0.9.15 `Rekeyed` (the database was re-keyed), and since 0.9.25 `DeviceProofFailed` (a proof of a bound session's device key was refused: a forged, replayed, stale, or foreign challenge, or a wrong signature; with split auth it is raised in the application's process), and since 0.9.28 `ExternalLinked { account }` and `ExternalUnlinked { account }` (an external identity was linked or unlinked; raised once the commit lands, in the application's process with split auth), and since 0.9.35 `RotatedTokenReused { account }` (a token `rotate` replaced was presented after its successor was used, and the session was revoked; see [Device-bound sessions](#device-bound-sessions-0925)), and since 0.9.59 `RestoreRemovedSecondFactor { account }` (the first open of a database restored to an earlier point removed a TOTP secret or passkey of the account again; see [Backup and restore](#backup-and-restore)). Observers run on the calling thread, so they hand
 slow work to another thread. `Recovering` is not seen through this API in
 0.4, since `open` returns once recovery is done; it is for split auth.
 
@@ -2392,10 +2412,38 @@ restore point are applied again, in one commit, when the restored database
 first opens. Since 0.9.55 so are roles taken away (a role given later is
 never given back), passkeys and devices removed, and recovery codes used or
 replaced (the codes left are those both the restored and the later set
-hold). This holds for changes made by 0.9.55 or later: a commit from an
-earlier version that removed one is not applied again, so after a restore to
-a point from before the upgrade, check the restored accounts' roles,
-passkeys, devices, and recovery codes by hand. Since 0.9.53 an erasure is applied again even when the restored
+hold), and since 0.9.59 TOTP secrets removed. This holds for changes made by
+0.9.55 or later (0.9.59 or later for TOTP): a commit from an earlier version
+that removed one is not applied again, so after a restore to a point from
+before the upgrade, check the restored accounts' roles, passkeys, devices,
+recovery codes, and TOTP by hand. A TOTP secret or passkey enrolled after
+the restore point is not given back, so an account whose second factor was
+replaced after the point has none after the restore: the first open raises
+`SecurityEvent::RestoreRemovedSecondFactor { account }` (0.9.59) for each
+account it removed a TOTP secret or passkey of again, except one a later
+commit erased. Register the observer before that open, and ask those
+accounts to enrol a second factor again before giving them access that
+needs one. A crash right after that open's commit loses the events, and
+the next open does not raise them again. A TOTP secret and a passkey are
+removed again by their stored rows, and a revoked API key found by the key
+its commit names, so they are removed for an account erased later too,
+whose data key the erasure destroyed. A restored database opened sealed
+applies all this at its unseal. Since 0.9.59 auth calls answer `Sealed`
+from the open until it is applied, a backup is refused until then (it
+would hold the restore point's state without the removals), and after
+any error of that pass the database is sealed again; when the sealed mark
+cannot be written either (writes stopped, for one), every key is dropped
+from memory without a write, and the next open applies the removals
+before it serves anyone. Nobody is served before the pass's commit and
+the mark that it is applied are both synced; what is left of the removals
+after that is never read again, and a removal of it that cannot finish (a
+file another program holds) is reported as `StorageEvent::LeftoverKept`
+and finished by a later open. A session or single-use token
+evicted for a newer one of its account (the per-account limits) is not
+ended again: an eviction makes room, it takes no access away. Realm
+policies (`set_realm_policy`) are as at the restore point, stricter or not:
+set them again after the restore, before the database serves anyone. Role
+definitions are only ever added, so none in use is lost. Since 0.9.53 an erasure is applied again even when the restored
 stores still hold the account (erased after the restore point, or while a
 first backup copied): its sessions, API keys, single-use tokens, recovery
 codes, passkeys, and devices give no access, and its identifiers are free.
@@ -2590,7 +2638,7 @@ ever contains a token, password, hash, or key.
 | `Conflict` | NEX-1002 | 0.1 | retries ran out under contention | retry later |
 | `Busy { what }` | NEX-1003 | 0.1 | a bounded resource is full: hashing slots, the session table; from 0.3 the commit queue; from 0.9.14 a realm's listing budget | back off |
 | `Invalid { field, reason }` | NEX-1004 | 0.1 | a value breaks its rule | fix the input |
-| `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read, or is not the database's; from 0.9.15 also a replica received a commit under keys of a re-key it has not had | give the database the key it was made with, or put the key file back from where it is kept (a backup brings a key back only when it holds one); re-key the replica |
+| `KeyUnavailable` | NEX-1005 | 0.1 | a key cannot be read, or is not the database's; from 0.9.15 also a replica received a commit under keys of a re-key it has not had, and from 0.9.59 a shipment under a shipment key it does not hold | give the database the key it was made with, or put the key file back from where it is kept (a backup brings a key back only when it holds one); re-key the replica with its primary's current key; a replica that missed a whole re-key of its primary (two re-keys with no shipment received in between) is seeded again |
 | `Locked` | NEX-1006 | 0.1 | another owner holds the directory: a process with the database open, or (since 0.9.36) a backup into the backup directory | stop it, wait for the backup, or use another directory |
 | `Corrupt { what, at }` | NEX-1007 | 0.1 | stored data failed a check while the database, a replica, or a backup being restored or previewed was opened (from 0.9.56; before, also on an open database); the database was not opened and nothing in it was changed, but a `restore` that fails part way leaves its target directory half filled: remove it before you try again. A backup's copy of a store that ends in a damaged or cut-short record is refused, naming the store, before anything is written into the target, and is left as it was (from 0.9.56) | the database stays closed: copy the whole directory first, then follow `docs/RECOVERY.md` on the copy |
 | `Storage { what, source }` | NEX-1008 | 0.1 | the operating system refused, or a write could not be made durable | check the disk; restart |
@@ -2601,7 +2649,7 @@ ever contains a token, password, hash, or key.
 | `ReadOnlyReplica` | NEX-1013 | 0.8 | a write was asked of a read replica | send it to the primary |
 | `ReplicaBehind { oldest }` | NEX-1014 | 0.8 | the primary no longer holds the commits a replica needs | seed the replica again from a new backup |
 | `NewerFormat { what, format }` | NEX-1015 | 0.9.29 | the catalog was written by a newer nex-db, in a format this version does not know (from 0.9.59 also an auth operation in the log, `format` its number, or the session checkpoint); the data is not damaged | open the database with that version or a later one |
-| `SyncFailed` | NEX-1017 | 0.9.40 | a write or sync to disk failed while the database was open; writes stopped, and `core/SYNC_FAILED` keeps every later open out, since a failed sync can pass the next time without the data | copy the whole directory first, then follow `docs/RECOVERY.md`; removing `core/SYNC_FAILED` opens it again |
+| `SyncFailed` | NEX-1017 | 0.9.40 | a write or sync to disk failed while the database was open; writes stopped, and `core/SYNC_FAILED` keeps every later open out, since a failed sync can pass the next time without the data | copy the whole directory first, then follow `docs/RECOVERY.md`; removing `core/SYNC_FAILED` and `core/SYNC_FAILED.next` opens it again |
 | `StoreDamaged { store, reason }` | NEX-1018 | 0.9.41 | a store failed a check when it was opened: a run or its manifest is missing or damaged (from 0.9.42 every such check; in 0.9.41 only when another run file may hold the same data). A power cut can leave this after lsm-db 1.12 to 1.13.0 wiped runs an older manifest named; nothing was removed | copy the whole directory first, then follow `docs/RECOVERY.md` on the copy: move out the damaged runs and rebuild that store's manifest, or restore a backup |
 | `Unreadable { what, at }` | NEX-1019 | 0.9.56 | stored data failed a check on an open database: a record, a data key slot, or a backup directory it read (before 0.9.56, `Corrupt`) | the database keeps running: answer that call as failed, and other calls go on (`health()` says whether writes do); do not restore a backup or copy files over the database because of this; `docs/RECOVERY.md` has the steps for each case |
 | `RestoreRefused { account, position }` | NEX-1020 | 0.9.56 | a restored database, at its first open (or the unseal of one opened sealed), cannot apply a change made to `account` after the restore point: its data key slot in the backup's copy is damaged or missing, and the change may have been a ban, a new password, or a role taken away. `position` is the last commit holding such a change, of any account. Nothing was applied and the backup is not changed; opening again gives the same answer; a database opened sealed is sealed again. An account erased after the point causes it only when the backup's log does not hold the erasure but its key file copy already has the slot cleared: a later backup into the directory stopped after copying the key file and before adding the log. A later backup into it that finishes ends that | restore again into a new directory, to `RestorePoint::Position(position)` or later (`RestorePoint::Latest` is never refused), or from another backup with that slot whole (`docs/RECOVERY.md`) |

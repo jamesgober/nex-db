@@ -7503,6 +7503,15 @@ impl<'db> AuthTx<'_, 'db> {
     /// time between opens, a token already replaced keeps the longer of the
     /// time it was replaced under and the time when it passes the last two.
     ///
+    /// A session not bound to a device: a stolen copy of its token is
+    /// noticed only if its owner comes back within about an hour of the
+    /// thief's last burst of rotations. After a few quick rotations and one
+    /// more an hour later, the owner's token reads as `Unknown`, with no
+    /// event, and the session stays with whoever holds the newest token. Bind
+    /// sessions to a device key where that matters. Without one, a shorter
+    /// idle limit ([`SessionSpec::idle`]) and lifetime bound how long a stolen
+    /// session can be used.
+    ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when the token names no valid session.

@@ -95,7 +95,8 @@ and opening the database again as it is could write on top of a gap.
    full or failing disk, a disk that went read-only, a removed volume).
 2. **Copy** the whole database directory somewhere else first, before
    anything writes to it again, and keep that copy.
-3. Remove `core/SYNC_FAILED` and **open** the database. It replays its
+3. Remove `core/SYNC_FAILED` and `core/SYNC_FAILED.next` (either may be
+   there alone) and **open** the database. It replays its
    commit log into the stores. If it then refuses with another error, follow
    that error's section here.
 4. **Check** the newest data the application wrote, against a replica or

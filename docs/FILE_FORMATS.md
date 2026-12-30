@@ -72,10 +72,13 @@ Three more entries can appear:
 
 - `core/SYNC_FAILED` (0.9.40): left when a write or sync to disk failed
   while the database was open. It holds a short text note; only its
-  presence counts. An open that finds it fails with `Error::SyncFailed`
-  until it is removed (see `RECOVERY.md`).
+  presence counts. An open that finds it, or `core/SYNC_FAILED.next` alone
+  (a crash between its two renames), fails with `Error::SyncFailed` until
+  it is removed (see `RECOVERY.md`).
 - `core/reapply/` (0.5): a restored database holds it until it first
-  opens: see [Backups](#backups).
+  opens (or, opened sealed, until its unseal): see [Backups](#backups).
+  `core/reapply/DONE` (0.9.59) marks it applied; `core/reapply.done/`
+  (0.9.59) is the folder renamed for its removal. Neither is read.
 - Value files (0.9.44): once the catalog holds feature bit 5 (value files),
   each content store (`content/store/`, `content/spaces/<id>/store/`) opens
   with lsm-db's value files. Each value of 8 KiB or more, as stored
@@ -792,7 +795,27 @@ differs).
 A restore writes the archived records up to its point as the new log, and
 the records after it of the priority class into `core/reapply/` (a wal-db
 log of whole records). The first open applies their revocations again in
-one commit and then removes the directory.
+one commit and then removes the directory. Since 0.9.59 the removal is in
+steps: once that commit is synced, the file `DONE` (a short text note;
+only its presence counts) is written into `core/reapply/` and synced, with
+the directory synced where the system can, before anyone is served. A
+`core/reapply/` holding `DONE` is never read again: it is renamed to
+`core/reapply.done/`, `core/` is synced, and that directory is removed.
+An open (for a database opened sealed, its unseal) finishes a removal a
+stop or a held file left: it removes `core/reapply.done/` and renames a
+`core/reapply/` that holds `DONE`.
+0.9.58 and earlier know neither name: they ignore `core/reapply.done/`,
+and read a `core/reapply/` holding `DONE` as removals waiting (wal-db
+lists only segment files), so they would apply its records again. Before
+going back, open the database once with 0.9.59, unsealed, and close it.
+A `core/reapply.done/` still there after that may be deleted at any time.
+A `core/reapply/` that holds `DONE` is renamed to `core/reapply.done/`
+(delete a `core/reapply.done/` that is there first, or the rename is
+refused), never deleted in place: a deletion that stops part way can
+remove `DONE` first and leave records that would be applied again. While
+another program holds one of its files the rename is refused and nothing
+changes. A `core/reapply/`
+without `DONE` is never removed by hand.
 
 ## Replica shipments
 

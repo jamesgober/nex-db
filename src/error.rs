@@ -65,7 +65,9 @@ pub enum Error {
     /// removed. A sync that failed once can pass the next time without the
     /// data it was to make durable, so what the database reported as saved
     /// may not be on disk. Copy the whole directory first, then follow
-    /// `docs/RECOVERY.md`; removing `core/SYNC_FAILED` opens it again.
+    /// `docs/RECOVERY.md`; removing `core/SYNC_FAILED` (and
+    /// `core/SYNC_FAILED.next`, which a crash can leave alone) opens it
+    /// again.
     SyncFailed,
     /// The commit log stops at a damaged record and whole records follow
     /// it (0.9.40). A power cut while a group of commits was being written
@@ -378,7 +380,7 @@ impl fmt::Display for Error {
                 "{code}: a write or sync to disk failed while the database was open, so data it \
                  reported as saved may not be on disk; the database stays closed. Copy the whole \
                  database directory before anything else, then follow the recovery steps; remove \
-                 core/SYNC_FAILED to open it again"
+                 core/SYNC_FAILED and core/SYNC_FAILED.next to open it again"
             ),
             Error::LogDamaged { at } => write!(
                 f,

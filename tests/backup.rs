@@ -59,6 +59,9 @@ fn open(dir: &Path) -> Database {
     Database::open(dir).unwrap()
 }
 
+#[path = "support/random_restore.rs"]
+mod random_restore;
+
 #[test]
 fn test_a_full_backup_restores_every_engine() {
     let t = TempDir::new("full");
@@ -944,5 +947,58 @@ fn test_a_rekey_waits_for_the_removals_of_a_restore() {
     assert!(!matches!(
         db.auth().validate(token.as_str()),
         Ok(Validation::Valid(_))
+    ));
+}
+
+/// Random account operations in two realms before and after a restore
+/// point, then a restore to every point: each open succeeds, and nothing
+/// taken away after the point is back (see `support/random_restore.rs`).
+/// Four fixed seeds; `NEX_RESTORE_SEEDS` adds more.
+#[test]
+fn test_restores_to_every_point_of_random_account_operations() {
+    for seed in random_restore::seeds(&[1, 2, 3, 5]) {
+        let t = TempDir::new(&format!("random-restore-{seed}"));
+        random_restore::run(&t.0, seed, 20, 1, &|dir, events| {
+            Database::builder(dir).observer(events).open()
+        });
+    }
+}
+
+/// A restored database opened sealed, its removals not applied yet: a
+/// backup of it is refused until an unseal applies them, so no backup
+/// holds the restore point's state without the removals waiting on it.
+#[test]
+fn test_a_backup_waits_for_a_restores_removals() {
+    use nex_db::ApiKeyCheck;
+    let t = TempDir::new("backup-before-removals");
+    let (live, backup) = (t.0.join("live"), t.0.join("backup"));
+    let (point, key) = {
+        let db = Database::open(&live).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let key = db.auth().create_api_key(ann, &["a"], None).unwrap();
+        let point = db.backup(&backup).unwrap().position();
+        assert!(db.auth().revoke_api_key(key.id()).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        (point, key.as_str().to_owned())
+    };
+    let restored = t.0.join("restored");
+    let _ = nex_db::restore(&backup, &restored, RestorePoint::Position(point)).unwrap();
+    std::fs::write(restored.join("auth").join("sealed"), b"sealed\n").unwrap();
+    let db = Database::open(&restored).unwrap();
+    let second = t.0.join("second");
+    let refused = db.backup(&second);
+    // Taken, it held the key as at the restore point, without the
+    // revocation waiting on it, and its restore gave the key back.
+    assert!(matches!(refused, Err(Error::Invalid { .. })), "{refused:?}");
+    assert!(!second.exists());
+    db.unseal().unwrap();
+    let _ = db.backup(&second).unwrap();
+    drop(db);
+    let again = t.0.join("again");
+    let _ = nex_db::restore(&second, &again, RestorePoint::Latest).unwrap();
+    let db = Database::open(&again).unwrap();
+    assert!(!matches!(
+        db.auth().validate_api_key(&key),
+        Ok(ApiKeyCheck::Valid { .. })
     ));
 }

@@ -276,6 +276,25 @@ impl Host {
         Ok(())
     }
 
+    /// Drop every key from memory, with no checkpoint, mark, or other
+    /// write: the application process's restore pass did not end well and
+    /// a seal could not be written. The next open applies the removals.
+    fn drop_keys(&self) {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sealed.store(true, Ordering::Release);
+        let _ = self.each(&mut |engine| {
+            engine.seal_begin_flag();
+            engine.seal_finish();
+            Ok(())
+        });
+        drop(
+            self.root
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
+
     /// Prepare a re-key of every realm under the root key from `keys`, with
     /// the application process's `spaces` keys in the key ring beside the
     /// realms', and `switched` as the switch position. Returns the next
@@ -586,6 +605,10 @@ impl<'h> State<'h> {
             }
             op::SEAL_BEGIN => return self.host.seal_begin(),
             op::SEAL_FINISH => return self.host.seal_finish(),
+            op::DROP_KEYS => {
+                self.host.drop_keys();
+                return Ok(());
+            }
             op::UNSEAL => return self.host.unseal(),
             op::REKEY_READY => {
                 let kind = r.u8()?;
@@ -1039,8 +1062,9 @@ impl<'h> State<'h> {
                 };
                 // The accounts whose change could not be read so far: the
                 // parent refuses the open while any is left at the end.
-                // Then those whose second factor this section removed
-                // again: the parent raises an event for each.
+                // Then those whose second factor was removed again so far
+                // and that no later commit erases: the parent raises an
+                // event for each once every commit is staged.
                 let (left, removed) = tx.reapply(seq, &section)?;
                 let too_long = |_| Error::invalid("reply", "too long");
                 w.u16(u16::try_from(left.len()).map_err(too_long)?);

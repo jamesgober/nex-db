@@ -2388,3 +2388,153 @@ fn test_api_keys_are_listed_per_account() {
     db.auth().erase_account(ann).unwrap();
     assert!(db.auth().api_keys(ann).unwrap().is_empty());
 }
+
+/// A sign-in with a passkey removed after the restore point, tried while
+/// the unseal that removes it again is under way: refused until the pass
+/// ends, and no session of it is left after.
+#[cfg(feature = "passkey")]
+#[test]
+fn test_a_removed_passkey_cannot_sign_in_while_the_pass_runs() {
+    use nex_db::{PasskeyAssertion, RelyingParty};
+    let t = TempDir::new("passkey-window");
+    let (live, backup, into) = (t.0.join("live"), t.0.join("backup"), t.0.join("restored"));
+    let origin = "https://example.com";
+    let rp = RelyingParty::new("example.com", origin);
+    let mut device = passkey_device();
+    let (point, ann) = {
+        let db = Database::open(&live).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        let others: Vec<_> = (0..300)
+            .map(|n| {
+                db.auth()
+                    .create_account(&format!("u{n}@example.com"), &hash)
+                    .unwrap()
+            })
+            .collect();
+        let id = register_passkey(&db, &rp, origin, &mut device, ann);
+        let point = db.backup(&backup).unwrap().position();
+        for id in &others {
+            let _ = db.auth().revoke_all(*id).unwrap();
+        }
+        assert!(db.auth().remove_passkey(ann, id).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        (point, ann)
+    };
+    let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Position(point)).unwrap();
+    std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+    let db = Database::open(&into).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let token = std::thread::scope(|s| {
+        let thief = s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(challenge) = db.auth().passkey_sign_in() else {
+                    continue;
+                };
+                let (data, client, sig) = device.assert(&challenge, origin, 0x05);
+                let assertion = PasskeyAssertion::new(&device.id, &client, &data, &sig);
+                if let Ok(SignIn::Success { token, .. }) =
+                    db.auth()
+                        .verify_passkey(&rp, &assertion, SessionSpec::web())
+                {
+                    return Some(token);
+                }
+            }
+            None
+        });
+        db.unseal().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        thief.join().unwrap()
+    });
+    assert!(db.auth().passkeys(ann).unwrap().is_empty());
+    assert!(token.is_none(), "signed in during the pass");
+}
+
+#[cfg(feature = "passkey")]
+fn passkey_device() -> Authenticator {
+    Authenticator::new("example.com")
+}
+
+#[cfg(feature = "passkey")]
+fn register_passkey(
+    db: &Database,
+    rp: &nex_db::RelyingParty,
+    origin: &str,
+    device: &mut Authenticator,
+    account: nex_db::AccountId,
+) -> nex_db::PasskeyId {
+    let challenge = db.auth().passkey_registration(account).unwrap();
+    let (data, client) = device.register(&challenge, origin);
+    db.auth()
+        .add_passkey(
+            account,
+            rp,
+            &nex_db::PasskeyRegistration::new(&client, &data),
+        )
+        .unwrap()
+}
+
+/// A passkey removed after the restore point whose row is damaged in one
+/// byte, or whose index row is missing: the open is not refused, and the
+/// passkey is gone.
+#[cfg(feature = "passkey")]
+#[test]
+fn test_no_byte_of_a_removed_passkeys_row_stops_the_open() {
+    let mut bad = Vec::new();
+    for at in 0..10usize {
+        let t = TempDir::new("passkey-byte");
+        let (live, backup, into) = (t.0.join("live"), t.0.join("backup"), t.0.join("restored"));
+        let origin = "https://example.com";
+        let rp = nex_db::RelyingParty::new("example.com", origin);
+        let mut device = passkey_device();
+        let (point, ann) = {
+            let db = Database::open(&live).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+            let id = register_passkey(&db, &rp, origin, &mut device, ann);
+            db.compact().unwrap();
+            let point = db.backup(&backup).unwrap().position();
+            assert!(db.auth().remove_passkey(ann, id).unwrap());
+            let _ = db.backup(&backup).unwrap();
+            (point, ann)
+        };
+        let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Position(point)).unwrap();
+        {
+            let store = lsm_db::Lsm::open(into.join("auth").join("accounts")).unwrap();
+            let rows: Vec<(Vec<u8>, Vec<u8>)> =
+                store.scan(vec![0u8]..vec![0xffu8]).unwrap().collect();
+            if at == 9 {
+                let (key, _) = rows
+                    .into_iter()
+                    .find(|(k, _)| k.get(4) == Some(&b'W'))
+                    .unwrap();
+                store.delete(key).unwrap();
+            } else {
+                let (key, mut value) = rows
+                    .into_iter()
+                    .find(|(k, _)| k.get(4) == Some(&b'w'))
+                    .unwrap();
+                value[at] ^= 1;
+                store.put(key, value).unwrap();
+            }
+            store.flush().unwrap();
+        }
+        let accepted = nex_db::reauthenticate(&into, nex_db::Keys::default());
+        let said = match Database::open(&into) {
+            Ok(db) => {
+                if !db.auth().passkeys(ann).unwrap().is_empty() {
+                    bad.push(at);
+                }
+                format!(
+                    "opens, passkeys {:?}",
+                    db.auth().passkeys(ann).map(|p| p.len())
+                )
+            }
+            Err(e) => {
+                bad.push(at);
+                format!("REFUSED {e}")
+            }
+        };
+        eprintln!("{at}: accepted {:?}; {said}", accepted.map(|_| ()));
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}

@@ -2904,3 +2904,320 @@ fn test_a_refusal_names_an_account_in_another_realm() {
     restore_any(&backup, &into, RestorePoint::Position(point));
     assert!(refused_at(Database::open(&into), ann).is_some());
 }
+
+/// An account that removed its TOTP secret after the restore point and was
+/// erased later: its data key is gone from the backup's key file, so the
+/// secret the restored stores hold cannot be read. The restore opens, and
+/// the account stays erased. With its slot damaged and no erasure, the
+/// secret is still removed again: a removal needs the row, not the secret.
+#[cfg(feature = "totp")]
+#[test]
+fn test_a_restore_removes_a_totp_secret_it_cannot_read() {
+    for (name, slot, erased) in [
+        ("totp-then-erased", Slot::AsCopied, true),
+        ("totp-damaged-then-erased", Slot::Damaged, true),
+        ("totp-damaged", Slot::Damaged, false),
+    ] {
+        let t = TempDir::new(name);
+        let (into, _other, ann) = restored_with(
+            &t,
+            slot,
+            |db, ann| {
+                let _ = db.auth().add_totp(ann).unwrap();
+            },
+            |db, ann| {
+                assert!(db.auth().remove_totp(ann).unwrap());
+                if erased {
+                    db.auth().erase_account(ann).unwrap();
+                }
+            },
+        );
+        for _ in 0..2 {
+            let opened = Database::open(&into);
+            assert!(opened.is_ok(), "{name}: {:?}", opened.err());
+            let db = opened.unwrap();
+            assert!(signs_in(&db, "bob@example.com"), "{name}");
+            assert!(!db.auth().remove_totp(ann).unwrap_or(false), "{name}");
+            if erased {
+                assert!(db.auth().account(ann).unwrap().is_none(), "{name}");
+            }
+        }
+    }
+}
+
+/// The same restore opened sealed: whatever error the unseal gives, the
+/// database does not go on unsealed with the removals not applied.
+#[cfg(feature = "totp")]
+#[test]
+fn test_an_unseal_that_cannot_apply_the_removals_leaves_the_database_sealed() {
+    let t = TempDir::new("totp-unseal");
+    let (into, _other, ann) = restored_with(
+        &t,
+        Slot::AsCopied,
+        |db, ann| {
+            let _ = db.auth().add_totp(ann).unwrap();
+        },
+        |db, ann| {
+            assert!(db.auth().remove_totp(ann).unwrap());
+            db.auth().erase_account(ann).unwrap();
+        },
+    );
+    std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+    let db = Database::open(&into).unwrap();
+    assert!(db.is_sealed());
+    match db.unseal() {
+        Ok(()) => assert!(db.auth().account(ann).unwrap().is_none()),
+        Err(err) => assert!(db.is_sealed(), "unsealed after {err}"),
+    }
+}
+
+/// A mark that a crash left whole under its `.next` name alone counts as
+/// the mark: no open takes the database.
+#[test]
+fn test_a_sync_mark_left_under_its_next_name_counts() {
+    let t = TempDir::new("mark-next");
+    let dir = t.0.join("db");
+    drop(Database::open(&dir).unwrap());
+    std::fs::write(dir.join("core").join("SYNC_FAILED.next"), b"failed\n").unwrap();
+    assert!(matches!(Database::open(&dir), Err(Error::SyncFailed)));
+}
+
+/// A database restored to a point before `accounts` accounts' sessions
+/// and an API key were revoked, opened sealed: the revocations wait for
+/// the unseal. Returns the directory, the revoked session tokens, and the
+/// revoked key.
+fn restored_sealed_before_revocations(
+    t: &TempDir,
+    accounts: usize,
+) -> (PathBuf, Vec<String>, String) {
+    let (dir, backup) = (t.0.join("db"), t.0.join("backup"));
+    let mut tokens = Vec::new();
+    let mut key = String::new();
+    let point = {
+        let db = Database::open(&dir).unwrap();
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..accounts {
+            let id = db
+                .auth()
+                .create_account(&format!("u{n}@example.com"), &hash)
+                .unwrap();
+            tokens.push(
+                db.auth()
+                    .issue_session(id, SessionSpec::web())
+                    .unwrap()
+                    .as_str()
+                    .to_owned(),
+            );
+            ids.push(id);
+        }
+        let k = db.auth().create_api_key(ids[0], &["a"], None).unwrap();
+        key.push_str(k.as_str());
+        let point = db.backup(&backup).unwrap().position();
+        for id in &ids {
+            let _ = db.auth().revoke_all(*id).unwrap();
+        }
+        assert!(db.auth().revoke_api_key(k.id()).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        point
+    };
+    let into = t.0.join("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+    (into, tokens, key)
+}
+
+/// The pass of an unseal fails with writes stopped, so the seal it falls
+/// back on cannot be written either: the keys are dropped from memory all
+/// the same, and nothing the pass was to remove is served.
+#[cfg(feature = "content")]
+#[test]
+fn test_a_pass_that_fails_with_writes_stopped_drops_the_keys() {
+    let t = TempDir::new("pass-halted");
+    let (into, tokens, key) = restored_sealed_before_revocations(&t, 2);
+    let db = Database::open(&into).unwrap();
+    let blocker = into.join("content").join("store").join("MANIFEST.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let _ = db
+        .content()
+        .create(nex_db::Entity::new("page").path("/a"))
+        .unwrap();
+    assert!(db.compact().is_err());
+    assert!(db.unseal().is_err());
+    assert!(db.is_sealed());
+    assert!(matches!(db.auth().validate(&tokens[0]), Err(Error::Sealed)));
+    assert!(matches!(
+        db.auth().validate_api_key(&key),
+        Err(Error::Sealed)
+    ));
+    // The next open applies the removals before anyone is served.
+    drop(db);
+    // The recovery steps: the disk well again, the sync mark removed.
+    std::fs::remove_dir(&blocker).unwrap();
+    for name in ["SYNC_FAILED", "SYNC_FAILED.next"] {
+        let _ = std::fs::remove_file(into.join("core").join(name));
+    }
+    let db = Database::open(&into).unwrap();
+    assert!(!db.is_sealed());
+    assert!(!matches!(
+        db.auth().validate(&tokens[0]),
+        Ok(Validation::Valid(_))
+    ));
+    assert!(!matches!(
+        db.auth().validate_api_key(&key),
+        Ok(ApiKeyCheck::Valid { .. })
+    ));
+}
+
+/// While the pass of an unseal runs, another thread is answered `Sealed`,
+/// never what the pass is about to remove.
+#[test]
+fn test_nothing_is_served_while_the_pass_runs() {
+    let t = TempDir::new("pass-window");
+    let (into, tokens, key) = restored_sealed_before_revocations(&t, 300);
+    let db = Database::open(&into).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let served = std::thread::scope(|s| {
+        let other = s.spawn(|| {
+            let mut served = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                served += u32::from(matches!(
+                    db.auth().validate(tokens.last().unwrap()),
+                    Ok(Validation::Valid(_))
+                ));
+                served += u32::from(matches!(
+                    db.auth().validate_api_key(&key),
+                    Ok(ApiKeyCheck::Valid { .. })
+                ));
+                // Sealed until the pass has ended: never "unsealed" with
+                // the removals not applied.
+                if !db.is_sealed() {
+                    served += u32::from(matches!(
+                        db.auth().validate(&tokens[0]),
+                        Ok(Validation::Valid(_))
+                    ));
+                }
+            }
+            served
+        });
+        db.unseal().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        other.join().unwrap()
+    });
+    assert_eq!(served, 0);
+    assert!(!db.is_sealed());
+    assert!(!matches!(
+        db.auth().validate(&tokens[0]),
+        Ok(Validation::Valid(_))
+    ));
+}
+
+/// A backup into a target that cannot be written fails without stopping
+/// writes, sealed or not.
+#[test]
+fn test_a_backup_that_cannot_write_its_target_leaves_writes_on() {
+    let t = TempDir::new("backup-target");
+    let db = Database::open(t.0.join("db")).unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    std::fs::write(t.0.join("file"), b"x").unwrap();
+    assert!(db.backup(t.0.join("file")).is_err());
+    db.seal().unwrap();
+    assert!(db.backup(t.0.join("file")).is_err());
+    db.unseal().unwrap();
+    let _ = db.auth().sign_up("bob@example.com", PASSWORD).unwrap();
+    assert!(!t.0.join("db").join("core").join("SYNC_FAILED").exists());
+}
+
+/// Seals and unseals beside writes that each ask for a checkpoint: every
+/// seal takes, and writes go on.
+#[cfg(feature = "content")]
+#[test]
+fn test_seals_beside_checkpoints_leave_writes_on() {
+    let t = TempDir::new("seal-race");
+    let db = Database::builder(t.0.join("db"))
+        .checkpoint_every(1)
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let started = std::time::Instant::now();
+    let failed = std::sync::Mutex::new(None);
+    let limit = Duration::from_secs(10);
+    std::thread::scope(|s| {
+        let _writer = s.spawn(|| {
+            let mut n = 0u32;
+            while started.elapsed() < limit && failed.lock().unwrap().is_none() {
+                n += 1;
+                if let Err(err) = db
+                    .content()
+                    .create(nex_db::Entity::new("page").path(format!("/p{n}")))
+                {
+                    *failed.lock().unwrap() = Some(format!("write {n}: {err}"));
+                }
+            }
+        });
+        let mut rounds = 0u32;
+        while started.elapsed() < limit && failed.lock().unwrap().is_none() {
+            if let Err(err) = db.seal().and_then(|()| db.unseal()) {
+                *failed.lock().unwrap() = Some(format!("seal {rounds}: {err}"));
+            }
+            rounds += 1;
+        }
+    });
+    assert_eq!(*failed.lock().unwrap(), None);
+}
+
+/// An observer told during the pass (its commit, the unseal) that calls
+/// back into auth is answered as any other caller: nothing the pass is to
+/// remove is served to it, even on the pass's own thread.
+#[test]
+fn test_an_observer_called_back_during_the_pass_is_not_served() {
+    struct Probe {
+        db: std::sync::Arc<std::sync::OnceLock<std::sync::Weak<Database>>>,
+        token: String,
+        served: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl Probe {
+        fn probe(&self) {
+            let Some(db) = self.db.get().and_then(std::sync::Weak::upgrade) else {
+                return;
+            };
+            if matches!(db.auth().validate(&self.token), Ok(Validation::Valid(_))) {
+                let _ = self
+                    .served
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    impl Observer for Probe {
+        fn on_commit(&self, _: &nex_db::CommitInfo) {
+            self.probe();
+        }
+        fn on_security_event(&self, _: &SecurityEvent) {
+            self.probe();
+        }
+        fn on_storage_event(&self, _: &StorageEvent) {
+            self.probe();
+        }
+    }
+    let t = TempDir::new("pass-observer");
+    let (into, tokens, _) = restored_sealed_before_revocations(&t, 3);
+    let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let db = std::sync::Arc::new(
+        Database::builder(&into)
+            .observer(Probe {
+                db: std::sync::Arc::clone(&slot),
+                token: tokens[0].clone(),
+                served: std::sync::Arc::clone(&served),
+            })
+            .open()
+            .unwrap(),
+    );
+    slot.set(std::sync::Arc::downgrade(&db)).unwrap();
+    db.unseal().unwrap();
+    assert_eq!(served.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!matches!(
+        db.auth().validate(&tokens[0]),
+        Ok(Validation::Valid(_))
+    ));
+}

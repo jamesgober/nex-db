@@ -389,7 +389,10 @@ pub enum SecurityEvent {
     /// is not given back, so the account may have none left while its owner
     /// believes it has: ask it to enrol one again before giving access
     /// that needs one. Raised once the commit lands, for each such account
-    /// of each realm, so register the observer before that open.
+    /// of each realm, so register the observer before that open. Not
+    /// raised for an account a later commit erased. A crash right after
+    /// that commit loses the event, and the next open does not raise it
+    /// again.
     RestoreRemovedSecondFactor {
         /// The account.
         account: AccountId,
@@ -535,7 +538,10 @@ pub enum StorageEvent {
     /// (a crash part way through replacing a file) could not be removed at
     /// open (another program may hold it open), or the directory could
     /// not be listed. The database opened all the same; the file takes
-    /// room until it is removed (0.9.56).
+    /// room until it is removed (0.9.56). Since 0.9.59 also a folder of
+    /// removals a restore kept aside, already applied, that could not be
+    /// renamed or removed, at an open or an unseal; nothing reads it, and
+    /// the next open tries again.
     LeftoverKept {
         /// The file, or the directory that could not be listed.
         path: std::path::PathBuf,
@@ -558,21 +564,41 @@ impl fmt::Debug for Observers {
     }
 }
 
+/// While an observer is told: the thread is not the restore's pass, even
+/// when the pass raised the event, so a call back from the observer meets
+/// the gate every other caller meets.
+struct Outside {
+    #[cfg(feature = "auth")]
+    _scope: crate::auth::PassScope,
+}
+
+impl Outside {
+    fn enter() -> Outside {
+        Outside {
+            #[cfg(feature = "auth")]
+            _scope: crate::auth::PassScope::suspend(),
+        }
+    }
+}
+
 impl Observers {
     pub(crate) fn commit(&self, commit: &CommitInfo) {
         if let Some(o) = &self.0 {
+            let _outside = Outside::enter();
             o.on_commit(commit);
         }
     }
 
     pub(crate) fn error(&self, error: &Error) {
         if let Some(o) = &self.0 {
+            let _outside = Outside::enter();
             o.on_error(error);
         }
     }
 
     pub(crate) fn storage(&self, event: &StorageEvent) {
         if let Some(o) = &self.0 {
+            let _outside = Outside::enter();
             o.on_storage_event(event);
         }
     }
@@ -580,6 +606,7 @@ impl Observers {
     #[cfg_attr(not(feature = "content"), allow(dead_code))]
     pub(crate) fn release(&self, event: &ReleaseEvent) {
         if let Some(o) = &self.0 {
+            let _outside = Outside::enter();
             o.on_release(event);
         }
     }
@@ -587,6 +614,7 @@ impl Observers {
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub(crate) fn security(&self, event: SecurityEvent) {
         if let Some(o) = &self.0 {
+            let _outside = Outside::enter();
             o.on_security_event(&event);
         }
     }

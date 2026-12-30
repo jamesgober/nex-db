@@ -124,6 +124,10 @@ pub(crate) mod op {
     pub(crate) const UNSEAL: u16 = 27;
     /// Whether the auth process opened sealed.
     pub(crate) const SEALED: u16 = 28;
+    /// Drop every key from memory, with no checkpoint, mark, or other
+    /// write: after a restore's removals that were not all applied, when
+    /// a seal could not be written (protocol 7).
+    pub(crate) const DROP_KEYS: u16 = 48;
     /// Prepare the re-key made ready ([`REKEY_READY`]), with the switch
     /// position (protocol 6): the next generation's files are written,
     /// nothing counts until [`REKEY_SWITCH`].
@@ -308,6 +312,11 @@ pub(crate) fn seal_begin(channel: &Channel) -> Result<()> {
 /// Have the auth process finish a seal.
 pub(crate) fn seal_finish(channel: &Channel) -> Result<()> {
     process_call(channel, op::SEAL_FINISH, |_| Ok(()))
+}
+
+/// Have the auth process drop every key from memory, without a write.
+pub(crate) fn drop_keys(channel: &Channel) -> Result<()> {
+    process_call(channel, op::DROP_KEYS, |_| Ok(()))
 }
 
 /// Have the auth process unseal, or undo a seal that failed.

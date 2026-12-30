@@ -831,6 +831,7 @@ mod tests {
             "RECLAIM",
             "SEAL_FINISH",
             "SEALED",
+            "DROP_KEYS",
             "CONTENT_KEYS",
             "VALIDATE",
             "HASH",

@@ -281,6 +281,40 @@ const ARCHIVE: &str = "log";
 /// Records of commits after a restore point that take access away, applied
 /// again when the restored database opens.
 pub(crate) const REAPPLY: &str = "reapply";
+/// In `core/reapply`, once the pass that applied it has committed: the
+/// folder is never read again, only removed.
+const DONE: &str = "DONE";
+/// `core/reapply` renamed once applied, so that a removal stopped part way
+/// leaves nothing any version takes for removals waiting.
+const REAPPLY_DONE: &str = "reapply.done";
+
+/// Whether removals a restore kept aside wait in `dir`'s `core/reapply`:
+/// the folder is there without its `DONE` mark. A failure to tell is an
+/// error, never "none waiting": that answer lets auth calls through, a
+/// backup be taken, or keys be kept. Each caller returns the error, or
+/// treats it as removals waiting.
+pub(crate) fn removals_waiting(dir: &Path) -> Result<bool> {
+    #[cfg(test)]
+    if PLANT_REAPPLY_ERROR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_deref()
+        == Some(dir)
+    {
+        return Err(Error::storage(
+            "looking for the removals a restore kept aside",
+            std::io::Error::other("planted"),
+        ));
+    }
+    let folder = dir.join("core").join(REAPPLY);
+    let look = io("looking for the removals a restore kept aside");
+    Ok(folder.try_exists().map_err(&look)? && !folder.join(DONE).try_exists().map_err(&look)?)
+}
+
+/// Tests only: `removals_waiting` fails for this database directory.
+#[cfg(test)]
+pub(crate) static PLANT_REAPPLY_ERROR: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
 /// What a manifest item is.
 const ITEM_FILE: u8 = 1;
 const ITEM_STORE: u8 = 2;
@@ -1732,10 +1766,16 @@ fn first_backup(
         // dumped gives its data key files, which change outside the log.
         if whole.contains(&identity(engine)) {
             sink.keys_only = false;
-            failed = engine
-                .checkpoint(last)
-                .and_then(|_| engine.backup(&mut sink))
-                .err();
+            // A failed checkpoint stops writes and marks a failed disk, as
+            // every other checkpoint does: a store whose flush failed may
+            // report the next one done without the data.
+            failed = match engine.checkpoint(last) {
+                Ok(_) => engine.backup(&mut sink).err(),
+                Err(err) => {
+                    frozen.halt(&err);
+                    Some(err)
+                }
+            };
         } else {
             sink.keys_only = true;
             failed = engine.backup(&mut sink).err();
@@ -2534,26 +2574,140 @@ fn restore_checked(
 }
 
 /// Apply again the revocations a restore kept aside, in one commit, then
-/// drop them. Called when a database opens, after recovery.
+/// drop them. Called when a database opens, after recovery, and when one
+/// opened sealed is unsealed.
+///
+/// The end of the pass is one step: once its commit is synced, the mark
+/// `DONE` is written into `core/reapply` and synced, and only then does
+/// this return, so that anyone may be served. A folder with the mark is
+/// never read again, whatever is left of it. It is then renamed and
+/// removed ([`finish_removal`]); a removal that cannot finish (a file
+/// another program holds) is reported and tried again at the next open.
+/// A stop before the mark leaves the whole log, and the pass runs again
+/// over all of it: right, since nobody was served in between.
 // Without auth the list is only handed on: nothing is told.
 #[cfg_attr(not(feature = "auth"), allow(clippy::ptr_arg))]
 pub(crate) fn reapply(db: &crate::Database, told: &mut Vec<crate::db::Told>) -> Result<()> {
     let core_dir = db.path().join("core");
     let dir = core_dir.join(REAPPLY);
-    if !dir.exists() {
-        return Ok(());
+    if removals_waiting(db.path())? {
+        let mut records = Vec::new();
+        {
+            let log = CommitLog::open(&dir)?;
+            log.replay(|_, bytes| {
+                records.push(bytes.to_vec());
+                Ok(())
+            })?;
+        }
+        reapply_records(db, &records, told)?;
+        stop_point!("reapply.committed");
+        mark_applied(&dir)?;
+        stop_point!("reapply.marked");
     }
-    let mut records = Vec::new();
-    {
-        let log = CommitLog::open(&dir)?;
-        log.replay(|_, bytes| {
-            records.push(bytes.to_vec());
-            Ok(())
-        })?;
+    finish_removal(&core_dir, told);
+    Ok(())
+}
+
+/// Write the mark that the pass over `dir` has committed, synced, with the
+/// folder synced where the system can. On an error the mark is taken away
+/// again where it can be, and the pass fails: nobody is served.
+///
+/// Its order rests on the pass's commit being synced before this runs: a
+/// commit returns only once `Core::complete` has made it durable
+/// (`order.make_durable`, which syncs the log), so the records are on disk
+/// before the mark that says they are applied.
+fn mark_applied(dir: &Path) -> Result<()> {
+    let mark = dir.join(DONE);
+    let written = (|| {
+        fail_point!("reapply.mark");
+        let mut file = fs::File::create(&mark).map_err(io("marking the removals applied"))?;
+        std::io::Write::write_all(&mut file, b"applied\n")
+            .and_then(|()| file.sync_all())
+            .map_err(io("marking the removals applied"))?;
+        drop(file);
+        nfs::sync_names(dir)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&mark);
     }
-    reapply_records(db, &records, told)?;
-    fs::remove_dir_all(&dir).map_err(io("removing the revocations applied again"))?;
-    nfs::sync_names(&core_dir)
+    written
+}
+
+/// Remove `done`, removals already applied.
+fn remove_applied(done: &Path) -> Result<()> {
+    fail_point!("reapply.remove");
+    fs::remove_dir_all(done).map_err(io("removing the revocations applied again"))
+}
+
+/// Rename `dir`, removals applied, to `done`.
+fn rename_applied(dir: &Path, done: &Path) -> Result<()> {
+    fail_point!("reapply.rename");
+    fs::rename(dir, done).map_err(io("removing the revocations applied again"))
+}
+
+/// Remove what is left of removals already applied: `core/reapply` with
+/// its mark is renamed to `core/reapply.done` and the name change synced,
+/// then that folder is removed, file by file. Never fails: what cannot be
+/// renamed or removed is reported ([`StorageEvent::LeftoverKept`]) and
+/// tried again at the next open, and nothing reads it in between.
+///
+/// [`StorageEvent::LeftoverKept`]: crate::StorageEvent::LeftoverKept
+#[cfg_attr(not(feature = "auth"), allow(clippy::ptr_arg))]
+fn finish_removal(core: &Path, told: &mut Vec<crate::db::Told>) {
+    let dir = core.join(REAPPLY);
+    let done = core.join(REAPPLY_DONE);
+    let mut kept = |path: &Path, error: Error| {
+        told.push(crate::db::Told::Storage(
+            crate::observe::StorageEvent::LeftoverKept {
+                path: path.to_path_buf(),
+                error,
+            },
+        ));
+    };
+    let gone = io("removing the revocations applied again");
+    let applied = match dir.join(DONE).try_exists() {
+        Ok(applied) => applied,
+        Err(e) => return kept(&dir, gone(e)),
+    };
+    match done.try_exists() {
+        // An earlier removal that stopped: gone first, so the rename below
+        // finds its name free.
+        // The rename that made it synced first: a power cut must not keep
+        // removals of its files and lose the rename, which could bring
+        // `reapply` back in part.
+        Ok(true) => {
+            if let Err(err) = nfs::sync_names(core) {
+                return kept(core, err);
+            }
+            let removed = remove_applied(&done);
+            if let Err(err) = removed {
+                return kept(&done, err);
+            }
+            if let Err(err) = nfs::sync_names(core) {
+                return kept(core, err);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => return kept(&done, gone(e)),
+    }
+    if !applied {
+        return;
+    }
+    let renamed = rename_applied(&dir, &done);
+    if let Err(err) = renamed {
+        return kept(&dir, err);
+    }
+    stop_point!("reapply.renamed");
+    if let Err(err) = nfs::sync_names(core) {
+        return kept(core, err);
+    }
+    let removed = remove_applied(&done);
+    if let Err(err) = removed {
+        return kept(&done, err);
+    }
+    if let Err(err) = nfs::sync_names(core) {
+        kept(core, err);
+    }
 }
 
 /// The accounts of one realm whose change a restore's replay could not
@@ -2570,9 +2724,14 @@ fn reapply_records(
 ) -> Result<()> {
     use crate::engine::EngineId;
     db.commit_told(told, &mut |tx: &mut crate::Transaction<'_>| {
+        #[cfg(test)]
+        std::thread::sleep(TEST_PASS_DELAY.with(std::cell::Cell::get));
         // By realm: the accounts with a change that could not be read and
         // no erasure after it, as the last section staged answered.
         let mut unapplied: Vec<(u32, Unapplied)> = Vec::new();
+        // By realm: the accounts a second factor was removed again for and
+        // that no later commit erases, as the last section staged answered.
+        let mut removed: Vec<(u32, Vec<crate::AccountId>)> = Vec::new();
         for (at, bytes) in records.iter().enumerate() {
             let view = record::decode(bytes, at as u64)?;
             for section in &view.sections {
@@ -2580,18 +2739,25 @@ fn reapply_records(
                 if section.engine == EngineId::AUTH
                     && db.catalog_binds(section.collection, EngineId::AUTH)
                 {
-                    let mut auth = tx.auth_of(section.collection);
-                    let (left, removed) = auth.reapply(view.seq, section)?;
-                    // Raised once this commit lands.
-                    for account in removed {
-                        auth.security
-                            .push(crate::SecurityEvent::RestoreRemovedSecondFactor { account });
-                    }
+                    let (left, gone) = tx.auth_of(section.collection).reapply(view.seq, section)?;
                     match unapplied.iter_mut().find(|(c, _)| *c == section.collection) {
                         Some((_, now)) => *now = left,
                         None => unapplied.push((section.collection, left)),
                     }
+                    match removed.iter_mut().find(|(c, _)| *c == section.collection) {
+                        Some((_, now)) => *now = gone,
+                        None => removed.push((section.collection, gone)),
+                    }
                 }
+            }
+        }
+        // Raised once this commit lands, and only for an account still
+        // there then.
+        for (collection, accounts) in removed {
+            for account in accounts {
+                tx.auth_of(collection)
+                    .security
+                    .push(crate::SecurityEvent::RestoreRemovedSecondFactor { account });
             }
         }
         // Refused before this commit: nothing is written, the removals stay
@@ -2608,6 +2774,25 @@ fn reapply_records(
         }
         Ok(())
     })
+    // Nothing else commits while the pass runs: a conflict on every try is
+    // the snapshot age limit, never damage.
+    .map_err(|err| match err {
+        Error::Conflict => Error::invalid(
+            "restored database",
+            "the revocations made after the restore point took longer to apply \
+             again than a commit may run (60 s); nothing was applied and the \
+             backup is not damaged; a restore to the latest point applies none",
+        ),
+        err => err,
+    })
+}
+
+#[cfg(all(test, feature = "auth"))]
+thread_local! {
+    /// Tests only: how long each try of a pass on this thread waits first,
+    /// as a slow pass would.
+    pub(crate) static TEST_PASS_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 #[cfg(not(feature = "auth"))]

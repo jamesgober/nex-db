@@ -59,6 +59,25 @@ fn embedded(dir: &Path) -> Database {
     Database::open(dir).unwrap()
 }
 
+#[path = "support/random_restore.rs"]
+mod random_restore;
+
+/// Random account operations before and after a restore point, then a
+/// restore to every third point, each opened with split auth (see
+/// `support/random_restore.rs`). Two fixed seeds; `NEX_RESTORE_SEEDS` adds
+/// more.
+fn test_restores_of_random_account_operations_while_split() {
+    for seed in random_restore::seeds(&[11, 5]) {
+        let t = TempDir::new(&format!("random-restore-{seed}"));
+        random_restore::run(&t.0, seed, 15, 3, &|dir, events| {
+            Database::builder(dir)
+                .auth(AuthMode::separate_process())
+                .observer(events)
+                .open()
+        });
+    }
+}
+
 fn sign_up(db: &Database, who: &str) -> nex_db::AccountId {
     let hash = db.auth().hash_password(PASSWORD).unwrap();
     db.auth().create_account(who, &hash).unwrap()
@@ -1483,6 +1502,362 @@ fn test_a_sync_mark_stays_when_the_auth_process_ends_after() {
     assert!(sync_mark(&dir).exists());
 }
 
+/// A failed write of the content store while the auth process is gone too:
+/// the checkpoint asks the auth engine first and meets the closed channel,
+/// then the store, whose flush fails. The disk's failure still marks the
+/// database.
+fn test_a_failed_write_behind_an_ended_auth_process_still_marks() {
+    let t = TempDir::new("gone-and-disk");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = db.content().create(Entity::new("page").path("/a")).unwrap();
+    // The store's next manifest cannot be written.
+    let blocker = dir.join("content").join("store").join("MANIFEST.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    kill(db.auth_process_id().unwrap());
+    let started = std::time::Instant::now();
+    while db.auth().hash_password(PASSWORD).is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!sync_mark(&dir).exists());
+    // The close runs a checkpoint.
+    drop(db);
+    assert!(sync_mark(&dir).exists());
+}
+
+/// A first backup whose checkpoint of the auth process's stores fails
+/// stops writes and marks the database, as any failed checkpoint does: a
+/// store whose flush failed may report the next one done without the data.
+fn test_a_first_backup_whose_auth_checkpoint_fails_stops_writes() {
+    let t = TempDir::new("first-backup-flush");
+    let dir = t.at("db");
+    let db = split(&dir);
+    let _ = sign_up(&db, "ann@example.com");
+    let _ = db.content().create(Entity::new("page").path("/a")).unwrap();
+    let mut stores = Vec::new();
+    let mut look = vec![dir.join("auth")];
+    while let Some(at) = look.pop() {
+        for e in std::fs::read_dir(&at).unwrap().map(|e| e.unwrap()) {
+            if e.file_type().unwrap().is_dir() {
+                look.push(e.path());
+            }
+            if e.file_name() == "MANIFEST" {
+                stores.push(at.clone());
+            }
+        }
+    }
+    assert!(!stores.is_empty());
+    for store in &stores {
+        std::fs::create_dir(store.join("MANIFEST.tmp")).unwrap();
+    }
+    assert!(db.backup(t.at("backup")).is_err());
+    assert!(db.content().create(Entity::new("page").path("/b")).is_err());
+    assert!(sync_mark(&dir).exists());
+}
+
+/// A database restored with split auth to a point before `accounts`
+/// accounts' sessions were revoked, opened sealed: the revocations wait
+/// for the unseal. Returns the directory and the revoked tokens.
+fn split_restored_sealed_before_revocations(
+    t: &TempDir,
+    accounts: usize,
+) -> (PathBuf, Vec<String>) {
+    let (dir, backup) = (t.at("db"), t.at("backup"));
+    let mut tokens = Vec::new();
+    let point = {
+        let db = split(&dir);
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..accounts {
+            let id = db
+                .auth()
+                .create_account(&format!("u{n}@example.com"), &hash)
+                .unwrap();
+            tokens.push(
+                db.auth()
+                    .issue_session(id, SessionSpec::web())
+                    .unwrap()
+                    .as_str()
+                    .to_owned(),
+            );
+            ids.push(id);
+        }
+        let point = db.backup(&backup).unwrap().position();
+        for id in &ids {
+            let _ = db.auth().revoke_all(*id).unwrap();
+        }
+        let _ = db.backup(&backup).unwrap();
+        point
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+    (into, tokens)
+}
+
+/// While the pass of an unseal runs with split auth, another thread is
+/// answered `Sealed`, never a session the pass is about to end.
+fn test_nothing_is_served_while_a_split_pass_runs() {
+    let t = TempDir::new("split-pass-window");
+    let (into, tokens) = split_restored_sealed_before_revocations(&t, 200);
+    let db = split(&into);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let served = std::thread::scope(|s| {
+        let other = s.spawn(|| {
+            let mut served = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                served += u32::from(matches!(
+                    db.auth().validate(tokens.last().unwrap()),
+                    Ok(Validation::Valid(_))
+                ));
+            }
+            served
+        });
+        db.unseal().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        other.join().unwrap()
+    });
+    assert_eq!(served, 0);
+    assert!(!matches!(
+        db.auth().validate(&tokens[0]),
+        Ok(Validation::Valid(_))
+    ));
+}
+
+/// With split auth too, a pass that fails with writes stopped leaves the
+/// database sealed without a write, and the next open applies it.
+fn test_a_split_pass_that_fails_with_writes_stopped_drops_the_keys() {
+    let t = TempDir::new("split-pass-halted");
+    let (into, tokens) = split_restored_sealed_before_revocations(&t, 2);
+    let db = split(&into);
+    let blocker = into.join("content").join("store").join("MANIFEST.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let _ = db.content().create(Entity::new("page").path("/a")).unwrap();
+    assert!(db.compact().is_err());
+    assert!(db.unseal().is_err());
+    assert!(db.is_sealed());
+    assert!(matches!(db.auth().validate(&tokens[0]), Err(Error::Sealed)));
+    // Gone from the auth process too, not only held behind the gate.
+    assert_eq!(db.auth_process_holds_keys(), Some(false));
+    drop(db);
+    // The recovery steps: the disk well again, the sync mark removed.
+    std::fs::remove_dir(&blocker).unwrap();
+    for name in ["SYNC_FAILED", "SYNC_FAILED.next"] {
+        let _ = std::fs::remove_file(into.join("core").join(name));
+    }
+    let db = split(&into);
+    assert!(!db.is_sealed());
+    assert!(!matches!(
+        db.auth().validate(&tokens[0]),
+        Ok(Validation::Valid(_))
+    ));
+}
+
+/// The auth process killed at different moments of an unseal whose pass
+/// has removals to apply: never served, an `Ok` is right, and the next
+/// open has the removals applied.
+fn test_the_auth_process_killed_during_the_pass() {
+    let t = TempDir::new("killed-in-pass");
+    let (into, tokens) = split_with_sessions(&t, 60);
+    let mut seen = Vec::new();
+    for round in 0..24u64 {
+        let one = t.at(&format!("one-{round}"));
+        copy_tree(&into, &one);
+        let db = split(&one);
+        let pid = db.auth_process_id().unwrap();
+        let (unsealed, served) = std::thread::scope(|s| {
+            let _ = s.spawn(move || {
+                kill(pid);
+            });
+            // The kill takes its time to land: the unseal starts later and
+            // later, so it lands at another step of it each round.
+            std::thread::sleep(Duration::from_millis(200 + round * 6));
+            let unsealed = db.unseal();
+            let served = tokens
+                .iter()
+                .any(|t| matches!(db.auth().validate(t), Ok(Validation::Valid(_))));
+            (unsealed.is_ok(), served)
+        });
+        assert!(!served, "round {round}");
+        seen.push(format!(
+            "unseal after {}ms ok {unsealed} sealed {}",
+            200 + round * 6,
+            db.is_sealed()
+        ));
+        let again = db.unseal().is_ok();
+        let served = tokens
+            .iter()
+            .any(|t| matches!(db.auth().validate(t), Ok(Validation::Valid(_))));
+        assert!(!served, "round {round}, unseal again {again}");
+        drop(db);
+        let db = split(&one);
+        db.unseal().unwrap();
+        assert!(!db.is_sealed());
+        for t in &tokens {
+            assert!(matches!(
+                db.auth().validate(t),
+                Ok(Validation::Revoked { .. } | Validation::Unknown)
+            ));
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&one);
+    }
+    eprintln!("{seen:#?}");
+}
+
+/// The setup is not empty: without the records of the pass the sessions
+/// are served.
+fn test_the_split_setup_would_serve_them() {
+    let t = TempDir::new("setup");
+    let (into, tokens) = split_with_sessions(&t, 3);
+    std::fs::remove_dir_all(into.join("core").join("reapply")).unwrap();
+    let db = split(&into);
+    db.unseal().unwrap();
+    assert!(matches!(
+        db.auth().validate(&tokens[0]),
+        Ok(Validation::Valid(_))
+    ));
+    drop(db);
+    let t = TempDir::new("setup-2");
+    let (into, tokens) = split_restored_sealed_before_revocations(&t, 3);
+    std::fs::remove_dir_all(into.join("core").join("reapply")).unwrap();
+    let db = split(&into);
+    db.unseal().unwrap();
+    eprintln!(
+        "the suite's own setup, without the pass: session {:?}",
+        db.auth()
+            .validate(&tokens[0])
+            .map(|v| matches!(v, Validation::Valid(_)))
+    );
+}
+
+/// Two unseals and a seal beside a pass and a mark that fail now and then.
+#[cfg(windows)]
+fn test_split_seal_unseal_and_drop_on_threads() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for round in 0..8 {
+        let t = TempDir::new(&format!("threads-{round}"));
+        let (into, tokens) = split_with_sessions(&t, 20);
+        let db = split(&into);
+        let folder = into.join("core").join("reapply");
+        let next = into.join("auth").join("sealed.next");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (served, oks) = (
+            std::sync::atomic::AtomicU32::new(0),
+            std::sync::atomic::AtomicU32::new(0),
+        );
+        std::thread::scope(|s| {
+            let _ = s.spawn(|| {
+                for _ in 0..15 {
+                    let held = std::fs::read_dir(&folder)
+                        .ok()
+                        .and_then(|mut d| d.next())
+                        .and_then(|e| e.ok())
+                        .and_then(|e| {
+                            std::fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(1)
+                                .open(e.path())
+                                .ok()
+                        });
+                    let mark = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .share_mode(0)
+                        .open(&next)
+                        .ok();
+                    std::thread::sleep(Duration::from_millis(60));
+                    drop(held);
+                    drop(mark);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            for n in 0..2 {
+                let (db, stop, oks) = (&db, &stop, &oks);
+                let _ = s.spawn(move || {
+                    let mut i = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        i += 1;
+                        let _ = oks.fetch_add(u32::from(db.unseal().is_ok()), Ordering::Relaxed);
+                        if n == 1 && i % 3 == 0 {
+                            let _ = db.seal();
+                        }
+                    }
+                });
+            }
+            let _ = s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if matches!(db.auth().validate(&tokens[0]), Ok(Validation::Valid(_))) {
+                        let _ = served.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+        assert_eq!(served.load(Ordering::Relaxed), 0);
+        let last = db.unseal().map_err(|e| e.to_string());
+        let answer = db.auth().validate(&tokens[0]);
+        eprintln!(
+            "round {round}: oks {}, last {last:?}, sealed {}, answer {answer:?}, folder {}",
+            oks.load(Ordering::Relaxed),
+            db.is_sealed(),
+            folder.exists()
+        );
+        if last.is_ok() {
+            assert!(
+                !db.is_sealed() && answer.is_ok(),
+                "Ok, and auth is not served"
+            );
+        }
+    }
+}
+
+fn split_with_sessions(t: &TempDir, accounts: usize) -> (PathBuf, Vec<String>) {
+    let (dir, backup) = (t.at("db"), t.at("backup"));
+    let mut tokens = Vec::new();
+    let mut ids = Vec::new();
+    {
+        let db = split(&dir);
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        for n in 0..accounts {
+            let id = db
+                .auth()
+                .create_account(&format!("u{n}@example.com"), &hash)
+                .unwrap();
+            let token = db.auth().issue_session(id, SessionSpec::web()).unwrap();
+            tokens.push(token.as_str().to_owned());
+            ids.push(id);
+        }
+    }
+    // Opened again, so the session checkpoint the backup copies holds them.
+    let db = split(&dir);
+    let _ = db.auth().create_api_key(ids[0], &["a"], None).unwrap();
+    let point = db.backup(&backup).unwrap().position();
+    for id in &ids {
+        let _ = db.auth().revoke_all(*id).unwrap();
+    }
+    let _ = db.backup(&backup).unwrap();
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+    (into, tokens)
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().map(|e| e.unwrap()) {
+        let at = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &at);
+        } else {
+            let _ = std::fs::copy(e.path(), at).unwrap();
+        }
+    }
+}
+
 /// Before 0.8 split auth accepted `Keys::env`, so the root key sat in the
 /// application's own environment (the auth process inherits it from there).
 fn test_split_auth_refuses_a_key_from_the_environment() {
@@ -2894,6 +3269,35 @@ const TESTS: &[Test] = &[
         test_a_killed_auth_process_fails_calls_and_stops_writes,
     ),
     (
+        "the_auth_process_killed_during_the_pass",
+        test_the_auth_process_killed_during_the_pass,
+    ),
+    (
+        "the_split_setup_would_serve_them",
+        test_the_split_setup_would_serve_them,
+    ),
+    #[cfg(windows)]
+    (
+        "split_seal_unseal_and_drop_on_threads",
+        test_split_seal_unseal_and_drop_on_threads,
+    ),
+    (
+        "nothing_is_served_while_a_split_pass_runs",
+        test_nothing_is_served_while_a_split_pass_runs,
+    ),
+    (
+        "a_split_pass_that_fails_with_writes_stopped_drops_the_keys",
+        test_a_split_pass_that_fails_with_writes_stopped_drops_the_keys,
+    ),
+    (
+        "a_first_backup_whose_auth_checkpoint_fails_stops_writes",
+        test_a_first_backup_whose_auth_checkpoint_fails_stops_writes,
+    ),
+    (
+        "a_failed_write_behind_an_ended_auth_process_still_marks",
+        test_a_failed_write_behind_an_ended_auth_process_still_marks,
+    ),
+    (
         "an_auth_process_that_ends_during_a_commit_leaves_no_sync_mark",
         test_an_auth_process_that_ends_during_a_commit_leaves_no_sync_mark,
     ),
@@ -2932,6 +3336,10 @@ const TESTS: &[Test] = &[
     (
         "a_restore_names_a_removed_second_factor_while_split",
         test_a_restore_names_a_removed_second_factor_while_split,
+    ),
+    (
+        "restores_of_random_account_operations_while_split",
+        test_restores_of_random_account_operations_while_split,
     ),
     #[cfg(all(feature = "totp", feature = "passkey"))]
     (

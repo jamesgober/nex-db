@@ -86,6 +86,10 @@ const SEAL: usize = 24 + 16;
 /// Records a shipment holds at most, in bytes: a replica far behind takes
 /// several shipments.
 pub(crate) const SHIPMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long a re-key of a replica waits for a receive under way.
+#[cfg(feature = "auth")]
+const REKEY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The label the shipment key is derived from the root key with.
 pub(crate) const KEY_LABEL: &[u8] = b"nex-db replication stream v1";
 const HEAD: &str = "a shipment";
@@ -342,8 +346,18 @@ impl Replica {
     /// - [`Error::Storage`] when reading `from`, or writing the replica's
     ///   log, fails.
     pub fn receive(&self, from: &mut impl Read) -> Result<Position> {
-        let keys = keys_of(&self.db)?;
+        // The keys are read with the lock held, which a re-key holds too.
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let received = self.receive_held(&mut last, from);
+        // Storage events are told with the lock let go: an observer may
+        // call back into the replica, receive or re-key included.
+        drop(last);
+        self.db.after_receive();
+        received
+    }
+
+    fn receive_held(&self, last: &mut (Seq, [u8; 32]), from: &mut impl Read) -> Result<Position> {
+        let keys = keys_of(&self.db)?;
         let mut frames = Frames::open(from, &keys.current, keys.next.as_deref())?;
         let (after, first, count) = frames.head()?;
         if after != last.0 {
@@ -373,11 +387,11 @@ impl Replica {
             bytes += record.len();
             batch.push(Arc::from(record.as_slice()));
             if bytes >= SHIPMENT_BYTES / 4 {
-                self.commit(&mut last, std::mem::take(&mut batch))?;
+                self.commit(last, std::mem::take(&mut batch))?;
                 bytes = 0;
             }
         }
-        self.commit(&mut last, batch)?;
+        self.commit(last, batch)?;
         // The primary was re-keyed with this replica's root key, by a
         // version that takes a new shipment key at a re-key: the previous
         // one opens no shipment here from now on.
@@ -494,15 +508,56 @@ impl Replica {
     /// the key the primary was (or will be) re-keyed with, so both derive
     /// the same keys; re-key a replica before its primary and it never
     /// stops. A replica that refused a shipment with
-    /// [`Error::KeyUnavailable`] receives it again once re-keyed.
+    /// [`Error::KeyUnavailable`] receives it again once re-keyed. A
+    /// [`receive`](Self::receive) on another thread waits for the re-key,
+    /// and a re-key for the shipment being received, up to 5 seconds: a
+    /// shipment is opened, and the next shipment key taken, under one root
+    /// key.
     ///
     /// # Errors
     ///
-    /// As [`Database::rekey`].
+    /// As [`Database::rekey`], and, since 0.9.59, [`Error::Busy`] when a
+    /// receive on another thread has not ended within 5 seconds (its
+    /// sender stalled, say); nothing has changed then. Retry once the
+    /// receive has ended, or give `receive` a reader with a time limit.
     #[cfg(feature = "auth")]
     #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
     pub fn rekey(&self, keys: crate::Keys) -> Result<()> {
-        self.db.rekey(keys)
+        // Held as `receive` holds it, which takes it before any lock of
+        // the database: no shipment is open while the keys change.
+        let receiving = self.receiving(REKEY_WAIT)?;
+        let untold = self.db.rekey_untold(keys);
+        // Observers are told with the lock let go: one may call back into
+        // the replica, receive or re-key included.
+        drop(receiving);
+        self.db.tell_rekeyed(untold)
+    }
+
+    /// The receive lock, waited for at most `wait`: a receive holds it
+    /// while it reads its shipment, which a stalled sender can keep from
+    /// ending.
+    #[cfg(feature = "auth")]
+    fn receiving(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<std::sync::MutexGuard<'_, (Seq, [u8; 32])>> {
+        let until = std::time::Instant::now() + wait;
+        let mut pause = std::time::Duration::from_millis(1);
+        loop {
+            match self.last.try_lock() {
+                Ok(held) => return Ok(held),
+                Err(std::sync::TryLockError::Poisoned(held)) => return Ok(held.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            let now = std::time::Instant::now();
+            if now >= until {
+                return Err(Error::Busy {
+                    what: "the replica's receive slot (a receive is under way)",
+                });
+            }
+            std::thread::sleep(pause.min(until - now));
+            pause = (pause * 2).min(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Where the replica's keys stand. See [`Database::key_status`]. A

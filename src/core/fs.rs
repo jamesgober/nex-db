@@ -477,17 +477,23 @@ pub(crate) fn mark_sync_failed(database: &Path) {
     );
 }
 
-/// True when [`mark_sync_failed`] marked the database in `database`.
+/// True when [`mark_sync_failed`] marked the database in `database`: the
+/// mark under its own name, or under its `.next` name alone, where a stop
+/// between the two renames of [`write_atomic`] leaves it.
 ///
 /// # Errors
 ///
 /// [`Error::Storage`] when the mark cannot be looked for.
 pub(crate) fn sync_failed_marked(database: &Path) -> Result<bool> {
-    match disk::metadata(database.join("core").join(SYNC_FAILED)) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(Error::storage("looking for a failed sync's mark", e)),
+    let mark = database.join("core").join(SYNC_FAILED);
+    for path in [next_of(&mark), mark] {
+        match disk::metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::storage("looking for a failed sync's mark", e)),
+        }
     }
+    Ok(false)
 }
 
 /// The database directory a store directory is in: the nearest directory

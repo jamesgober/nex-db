@@ -823,3 +823,188 @@ fn test_files_a_crash_left_under_their_next_names_are_taken() {
         Err(Error::KeyUnavailable)
     ));
 }
+
+/// A replica that received nothing between two re-keys of its primary.
+/// Re-keyed with the first new key it cannot open what the primary ships
+/// under the second, and it cannot take the second while its own re-key is
+/// unfinished, which only the primary's commits finish. It has to be seeded
+/// again. This pins the limit; 0.9.58 followed here, as the shipment key
+/// stayed the same.
+#[test]
+fn test_a_replica_that_missed_a_whole_rekey_must_be_seeded_again() {
+    let t = TempDir::new("two-rekeys");
+    let (primary, replica) = primary_and_replica(&t);
+    for key in ["b", "c"] {
+        primary.rekey(t.key(key)).unwrap();
+        let _ = sign_in(&primary, "ann@example.com").unwrap();
+        primary.compact().unwrap();
+        assert!(!primary.key_status().unwrap().finishing());
+    }
+    let before = replica.position();
+    replica.rekey(t.key("b")).unwrap();
+    assert!(matches!(
+        ship(&primary, &replica),
+        Err(Error::KeyUnavailable)
+    ));
+    assert!(matches!(
+        replica.rekey(t.key("c")),
+        Err(Error::Invalid { reason, .. }) if reason.contains("still finishing")
+    ));
+    assert_eq!(replica.position(), before);
+}
+
+/// The same primary, with one shipment received between the re-keys: the
+/// replica follows through both.
+#[test]
+fn test_a_replica_that_received_between_two_rekeys_follows() {
+    let t = TempDir::new("two-rekeys-between");
+    let (primary, replica) = primary_and_replica(&t);
+    for key in ["b", "c"] {
+        primary.rekey(t.key(key)).unwrap();
+        replica.rekey(t.key(key)).unwrap();
+        let token = sign_in(&primary, "ann@example.com").unwrap();
+        assert_eq!(ship(&primary, &replica).unwrap(), primary.position());
+        assert!(valid_on(&replica, &token));
+        assert!(!replica.key_status().unwrap().finishing());
+    }
+    assert_eq!(replica.key_status().unwrap().generation(), 2);
+}
+
+/// An observer of a replica that calls back into every public method of
+/// the replica, re-key and receive included, whatever it is told.
+struct CallsBack {
+    replica: Arc<std::sync::OnceLock<std::sync::Weak<nex_db::Replica>>>,
+    shipment: Arc<Mutex<Vec<u8>>>,
+    keys: Keys,
+    answered: Arc<Mutex<Vec<String>>>,
+}
+
+impl CallsBack {
+    fn call_back(&self, why: &str) {
+        let Some(replica) = self.replica.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let bytes = self.shipment.lock().unwrap().clone();
+        let received = replica.receive(&mut bytes.as_slice()).map(|_| ());
+        let position = replica.position();
+        let _ = replica.auth().validate("not a token");
+        let _ = replica.content().resolve(nex_db::DEFAULT_SITE, "/none");
+        let read = replica.read(|_| Ok(()));
+        let feed = replica.feed(position).map(|_| ());
+        let _ = (replica.health(), replica.path(), replica.key_status());
+        let rekeyed = replica.rekey(self.keys.clone());
+        self.answered.lock().unwrap().push(format!(
+            "{why}: receive {received:?}, read {read:?}, feed {feed:?}, rekey {rekeyed:?}"
+        ));
+    }
+}
+
+impl Observer for CallsBack {
+    fn on_commit(&self, _: &nex_db::CommitInfo) {
+        self.call_back("commit");
+    }
+    fn on_security_event(&self, event: &SecurityEvent) {
+        self.call_back(&format!("{event:?}"));
+    }
+    fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+        self.call_back(&format!("{event:?}"));
+    }
+}
+
+/// A replica's observer may call back into the replica, while it is
+/// re-keyed and while it receives: nothing waits on itself.
+#[test]
+fn test_an_observer_that_calls_back_into_the_replica_waits_on_nothing() {
+    let t = TempDir::new("replica-calls-back");
+    let (primary, replica) = primary_and_replica(&t);
+    drop(replica);
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let (shipment, answered) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let replica = Arc::new(
+        Database::builder(t.at("replica"))
+            .keys(t.key("a"))
+            .checkpoint_every(1)
+            .observer(CallsBack {
+                replica: Arc::clone(&slot),
+                shipment: Arc::clone(&shipment),
+                keys: t.key("b"),
+                answered: Arc::clone(&answered),
+            })
+            .open_replica()
+            .unwrap(),
+    );
+    slot.set(Arc::downgrade(&replica)).unwrap();
+    let _ = sign_in(&primary, "ann@example.com").unwrap();
+    let _ = primary
+        .ship(replica.position(), &mut *shipment.lock().unwrap())
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (mine, key, bytes) = (
+        Arc::clone(&replica),
+        t.key("b"),
+        shipment.lock().unwrap().clone(),
+    );
+    let _ = std::thread::spawn(move || {
+        let rekeyed = mine.rekey(key).map_err(|e| e.to_string());
+        let received = mine
+            .receive(&mut bytes.as_slice())
+            .map_err(|e| e.to_string());
+        let _ = tx.send((rekeyed, received));
+    });
+    let Ok((rekeyed, received)) = rx.recv_timeout(Duration::from_secs(60)) else {
+        panic!(
+            "a call back from the observer waits on itself: {:?}",
+            answered.lock().unwrap()
+        );
+    };
+    assert_eq!(rekeyed, Ok(()));
+    // The observer received the shipment when told of the re-key, so this
+    // one continues from a position the replica has passed.
+    let _ = received;
+    assert_eq!(replica.position(), primary.position());
+    assert!(!answered.lock().unwrap().is_empty());
+}
+
+fn generation_of(replica: &nex_db::Replica) -> u32 {
+    replica.key_status().unwrap().generation()
+}
+
+/// A reader that blocks until told to end.
+struct Stalls(std::sync::mpsc::Receiver<()>);
+
+impl std::io::Read for Stalls {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        let _ = self.0.recv();
+        Ok(0)
+    }
+}
+
+/// A re-key of a replica whose receive stalls in the middle of a shipment
+/// (its sender stopped sending) gives up with `Busy`, and the replica's
+/// other calls go on meanwhile.
+#[test]
+fn test_a_rekey_beside_a_stalled_receive_gives_up_busy() {
+    let t = TempDir::new("rekey-stall");
+    let (_primary, replica) = primary_and_replica(&t);
+    let replica = Arc::new(replica);
+    let (go, wait) = std::sync::mpsc::channel();
+    let other = Arc::clone(&replica);
+    let reader = std::thread::spawn(move || {
+        let _ = other.receive(&mut Stalls(wait));
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let before = generation_of(&replica);
+    let started = Instant::now();
+    let rekeyed = replica.rekey(t.key("b"));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(matches!(rekeyed, Err(Error::Busy { .. })), "{rekeyed:?}");
+    let _ = (replica.position(), replica.health(), replica.key_status());
+    assert_eq!(generation_of(&replica), before);
+    drop(go);
+    reader.join().unwrap();
+    // Once the receive has ended, the re-key goes through.
+    replica.rekey(t.key("b")).unwrap();
+}

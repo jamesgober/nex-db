@@ -731,21 +731,26 @@ impl Core {
         #[cfg(not(nex_plant = "checkpoint_not_durable"))]
         let upto = self.visible();
         let mut floor = Seq::MAX;
-        let mut failed = None;
+        let mut failed = Vec::new();
         engines.each(&mut |engine| {
             crash_point!();
             span!("checkpoint.engine");
             match engine.checkpoint(upto) {
                 Ok(mark) => floor = floor.min(mark),
-                Err(err) => failed = failed.take().or(Some(err)),
+                Err(err) => failed.push(err),
             }
         });
-        if let Some(err) = failed {
+        if !failed.is_empty() {
             // A store whose flush failed may report the next one done
             // without the data: no later checkpoint may cut the log on
-            // its word.
+            // its word. Every failure marks, so a disk's failure behind
+            // an auth process that has ended still does.
             self.order.halt();
-            self.mark_if_disk(&err);
+            for err in &failed {
+                self.mark_if_disk(err);
+            }
+        }
+        if let Some(err) = reported(failed) {
             return Err(err);
         }
         // Every store is flushed: their marks become the record's floors,
@@ -1696,23 +1701,31 @@ impl Frozen<'_> {
     }
 
     /// Stop writes after `err` left the files in a state only an open can
-    /// sort out (a re-key that failed at or after its switch): every later
-    /// commit is refused, and a failure of the disk marks the database.
-    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    /// sort out (a re-key that failed at or after its switch, or a store's
+    /// checkpoint that failed under a first backup): every later commit is
+    /// refused, and a failure of the disk marks the database.
     pub(crate) fn halt(&self, err: &Error) {
         self.core.order.halt();
         self.core.mark_if_disk(err);
     }
 
     /// Make every engine's files hold everything through the last commit.
+    /// A failure stops writes, as for any failed flush, and every failure
+    /// of the disk marks the database, not only the one returned.
     pub(crate) fn checkpoint(&self, engines: &dyn Registry) -> Result<()> {
-        let mut failed = None;
+        let mut failed = Vec::new();
         engines.each(&mut |engine| {
             if let Err(err) = engine.checkpoint(self.last) {
-                failed = failed.take().or(Some(err));
+                failed.push(err);
             }
         });
-        failed.map_or(Ok(()), Err)
+        if !failed.is_empty() {
+            self.core.order.halt();
+            for err in &failed {
+                self.core.mark_if_disk(err);
+            }
+        }
+        reported(failed).map_or(Ok(()), Err)
     }
 
     /// Each record of the log, in order.
@@ -1729,6 +1742,24 @@ impl Frozen<'_> {
     ) -> Result<()> {
         self.core.log.replay_from(from, f)
     }
+}
+
+/// Of the errors one pass over the engines gave, the one to return: the
+/// first that is not the auth process gone, so a failure of the disk is
+/// never reported as that.
+fn reported(errors: Vec<Error>) -> Option<Error> {
+    #[cfg(feature = "split-auth")]
+    let errors = {
+        let mut errors = errors;
+        if let Some(at) = errors
+            .iter()
+            .position(|err| !crate::auth::split::channel::is_gone(err))
+        {
+            errors.swap(0, at);
+        }
+        errors
+    };
+    errors.into_iter().next()
 }
 
 /// The snapshot a write was staged at: a registered transaction snapshot,
@@ -1780,9 +1811,22 @@ impl SnapshotGuard<'_> {
     /// ended early to keep the kept versions under [`MAX_SNAPSHOT_BYTES`]:
     /// its versions may be gone.
     pub(crate) fn expired(&self) -> bool {
-        self.seq < self.core.ended_below.load(Ordering::Acquire)
-            || self.started.elapsed() >= MAX_SNAPSHOT_AGE
+        #[cfg(test)]
+        let age = TEST_SNAPSHOT_AGE
+            .with(std::cell::Cell::get)
+            .min(MAX_SNAPSHOT_AGE);
+        #[cfg(not(test))]
+        let age = MAX_SNAPSHOT_AGE;
+        self.seq < self.core.ended_below.load(Ordering::Acquire) || self.started.elapsed() >= age
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the snapshot age limit for this thread's transactions,
+    /// below the real one.
+    pub(crate) static TEST_SNAPSHOT_AGE: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(MAX_SNAPSHOT_AGE) };
 }
 
 impl Drop for SnapshotGuard<'_> {

@@ -56,6 +56,10 @@ pub(crate) struct RemoteAuth {
     reclaimed: AtomicU64,
     /// When the realm's storage events were last asked for, in ms.
     reported: AtomicU64,
+    /// Set while a restored database applies the removals made after its
+    /// restore point: every caller but the pass is answered
+    /// [`Error::Sealed`] here, before anything reaches the auth process.
+    gated: AtomicBool,
 }
 
 impl std::fmt::Debug for RemoteAuth {
@@ -80,6 +84,7 @@ impl RemoteAuth {
             policy: Mutex::new(None),
             reclaimed: AtomicU64::new(0),
             reported: AtomicU64::new(0),
+            gated: AtomicBool::new(false),
         };
         remote.adopt(definition)?;
         Ok(remote)
@@ -110,6 +115,17 @@ impl RemoteAuth {
 
     pub(crate) fn collection(&self) -> u32 {
         self.collection
+    }
+
+    /// Hold every caller but the restore's pass, or let them through again.
+    pub(crate) fn set_gated(&self, on: bool) {
+        self.gated.store(on, Ordering::Release);
+    }
+
+    /// [`Error::Sealed`] while a restore's pass holds the realm, for any
+    /// caller but the pass.
+    pub(crate) fn serving(&self) -> Result<()> {
+        crate::auth::gate(&self.gated)
     }
 
     /// The realm's public key for its audit exports, from the auth process.
@@ -609,6 +625,11 @@ impl<'db> RemoteStaged<'db> {
             snapshot: AtomicU64::new(0),
             check_reads: AtomicBool::new(false),
         }
+    }
+
+    /// As [`RemoteAuth::serving`].
+    pub(crate) fn serving(&self) -> Result<()> {
+        self.remote.serving()
     }
 
     pub(crate) fn collection(&self) -> u32 {

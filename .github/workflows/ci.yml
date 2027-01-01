@@ -276,8 +276,11 @@ jobs:
   # collection definitions, checkpoints and log truncation; the database
   # must then open and hold every commit acknowledged before the stop. The
   # power-cut tests run the directory helpers on outage's simulated disk.
+  # The sweep, the sweep with split auth, and the power cuts (with the
+  # clippy run) are separate jobs side by side: on a slow Windows runner
+  # the sweep alone has taken up to 58 minutes.
   crash:
-    name: Crash points (${{ matrix.os }} / ${{ matrix.rust }})
+    name: Crash points (${{ matrix.os }} / ${{ matrix.rust }} / ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -285,9 +288,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
         rust: [stable]
+        part: [sweep, split, power]
         include:
-          - os: ubuntu-latest
-            rust: "1.85"
+          - { os: ubuntu-latest, rust: "1.85", part: sweep }
+          - { os: ubuntu-latest, rust: "1.85", part: split }
+          - { os: ubuntu-latest, rust: "1.85", part: power }
     env:
       RUSTFLAGS: "-D warnings --cfg outage"
     steps:
@@ -297,15 +302,21 @@ jobs:
           toolchain: ${{ matrix.rust }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.part }}
       - name: Clippy (crash points built)
+        if: matrix.part == 'power'
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features split-auth -- -D warnings
       - name: Crash-point sweep
+        if: matrix.part == 'sweep'
         run: cargo test --test crash -- --nocapture
       - name: Crash-point sweep with split auth
+        if: matrix.part == 'split'
         run: cargo test --features split-auth --test crash_split
       - name: Power cuts on the simulated disk (directory names)
+        if: matrix.part == 'power'
         run: cargo test --lib power_cut
 
   # Every content head written with draft marks, as

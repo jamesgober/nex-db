@@ -1,0 +1,67 @@
+name: Diag
+
+# The test of seals, re-keys, backups and writers at once, embedded and
+# with split auth, run over and over for 55 minutes on each job.
+on:
+  push:
+    branches: ["diag/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  loop:
+    name: Loop (${{ matrix.name }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: musl, os: ubuntu-latest, rust: stable, target: x86_64-unknown-linux-musl, features: "--no-default-features --features split-auth,totp,content" }
+          - { name: musl, os: ubuntu-latest, rust: "1.85", target: x86_64-unknown-linux-musl, features: "--no-default-features --features split-auth,totp,content" }
+          - { name: linux, os: ubuntu-latest, rust: stable, target: "", features: "--all-features" }
+          - { name: arm, os: ubuntu-24.04-arm, rust: "1.85", target: "", features: "--features split-auth" }
+          - { name: windows, os: windows-latest, rust: stable, target: "", features: "--features split-auth" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          t=""
+          if [ -n "${{ matrix.target }}" ]; then
+            t="--target ${{ matrix.target }}"
+            export CC=/nonexistent/cc HOST_CC=/nonexistent/cc TARGET_CC=/nonexistent/cc CXX=/nonexistent/cc
+            export CC_x86_64_unknown_linux_musl=/nonexistent/cc CC_x86_64_unknown_linux_gnu=/nonexistent/cc
+          fi
+          for name in access split; do
+            cargo test ${{ matrix.features }} $t --test $name --no-run --message-format=json \
+              | grep -o "\"executable\":\"[^\"]*${name}-[^\"]*\"" | sed 's/.*:"//; s/"$//' | tail -1 > $name.txt
+            cat $name.txt
+          done
+      - name: Loop
+        shell: bash
+        run: |
+          access=$(cat access.txt); split=$(cat split.txt); n=0; fails=0; t0=$(date +%s)
+          while [ $(( $(date +%s) - t0 )) -lt 3300 ]; do
+            n=$((n + 1))
+            if [ $((n % 2)) -eq 1 ]; then
+              bin=$access; name=test_seals_rekeys_backups_and_writers_at_once
+            else
+              bin=$split; name=seals_rekeys_backups_and_writers_at_once_split
+            fi
+            if ! RUST_BACKTRACE=1 "$bin" $name --exact --nocapture --test-threads=1 > run.log 2>&1 \
+              || ! grep -qE "(test result: ok. 1 passed|split: 1 passed)" run.log; then
+              fails=$((fails + 1))
+              echo "::group::failed run $n ($name)"; cat run.log; echo "::endgroup::"
+            fi
+          done
+          echo "runs $n, failed $fails, $(( $(date +%s) - t0 )) s"
+          [ $fails -eq 0 ]

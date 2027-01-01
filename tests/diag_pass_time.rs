@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use nex_db::{AccountId, Database, RestorePoint};
 
-fn pass_seconds(accounts: usize, rounds: usize) -> f64 {
+fn pass_seconds(accounts: usize, rounds: usize, every: u64) -> f64 {
     let root = std::env::temp_dir().join(format!("nex-pass-time-{accounts}-{rounds}"));
     let _ = std::fs::remove_dir_all(&root);
     let (dir, backup, into) = (root.join("db"), root.join("backup"), root.join("into"));
     let point = {
-        let db = Database::builder(&dir).open().unwrap();
+        let db = Database::builder(&dir).checkpoint_every(every).open().unwrap();
         let hash = db.auth().hash_password("a long password").unwrap();
         let ids: Vec<AccountId> = db
             .commit(|tx| {
@@ -26,7 +26,10 @@ fn pass_seconds(accounts: usize, rounds: usize) -> f64 {
         // log still holds what came after the one before.
         for round in 0..rounds {
             if round > 0 && round % 40 == 0 {
-                let _ = db.backup(&backup).unwrap();
+                if let Err(e) = db.backup(&backup) {
+                    println!("PASSTIME backup at round {round}: {e}");
+                    return f64::NAN;
+                }
             }
             db.commit(|tx| {
                 for id in &ids {
@@ -36,7 +39,10 @@ fn pass_seconds(accounts: usize, rounds: usize) -> f64 {
             })
             .unwrap();
         }
-        let _ = db.backup(&backup).unwrap();
+        if let Err(e) = db.backup(&backup) {
+            println!("PASSTIME last backup: {e}");
+            return f64::NAN;
+        }
         point
     };
     let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
@@ -57,11 +63,21 @@ fn pass_seconds(accounts: usize, rounds: usize) -> f64 {
 
 #[test]
 fn diag_pass_time() {
-    for (accounts, rounds) in [(1000, 110), (1000, 440), (1000, 1760), (10_000, 110), (10_000, 440)] {
-        let s = pass_seconds(accounts, rounds);
+    // The default interval first, as far as a backup directory follows it;
+    // then a long interval, for passes past what the default keeps.
+    let mib = 1u64 << 20;
+    for (accounts, rounds, every) in [
+        (1000, 110, 64 * mib),
+        (1000, 200, 64 * mib),
+        (1000, 440, 16 * 1024 * mib),
+        (1000, 1760, 16 * 1024 * mib),
+        (10_000, 110, 16 * 1024 * mib),
+    ] {
+        let s = pass_seconds(accounts, rounds, every);
         println!(
-            "PASSTIME accounts {accounts} rounds {rounds} records {}: open {s:.2} s",
-            accounts * rounds
+            "PASSTIME accounts {accounts} rounds {rounds} records {} interval {} MiB: open {s:.2} s",
+            accounts * rounds,
+            every / mib
         );
     }
 }

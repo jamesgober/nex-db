@@ -201,6 +201,9 @@ impl<B> Turnstile<B> {
     /// instead of waiting for an item that will not be written or applied.
     /// Called with neither lock held.
     pub(crate) fn halt(&self) {
+        if !self.halted.load(Ordering::Acquire) {
+            eprintln!("DIAG HALT (first) on {:?}:\n{}", std::thread::current().name(), std::backtrace::Backtrace::force_capture());
+        }
         self.halted.store(true, Ordering::Release);
         {
             let _group = self.group.lock().unwrap_or_else(PoisonError::into_inner);

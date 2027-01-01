@@ -737,7 +737,7 @@ impl Core {
             span!("checkpoint.engine");
             match engine.checkpoint(upto) {
                 Ok(mark) => floor = floor.min(mark),
-                Err(err) => failed.push(err),
+                Err(err) => { eprintln!("DIAG CHECKPOINT ENGINE ERROR (core): {err:?}"); failed.push(err) }
             }
         });
         if !failed.is_empty() {
@@ -1716,6 +1716,7 @@ impl Frozen<'_> {
         let mut failed = Vec::new();
         engines.each(&mut |engine| {
             if let Err(err) = engine.checkpoint(self.last) {
+                eprintln!("DIAG CHECKPOINT ENGINE ERROR (frozen): {err:?}");
                 failed.push(err);
             }
         });

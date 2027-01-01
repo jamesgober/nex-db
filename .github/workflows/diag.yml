@@ -1,0 +1,63 @@
+name: Diag
+
+# One test run over and over, with the first halt and every failed engine
+# checkpoint printed, until it fails or the time is up.
+on:
+  push:
+    branches: ["diag/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  loop:
+    name: Loop (${{ matrix.name }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arm, os: ubuntu-24.04-arm, rust: "1.85", target: "", features: "" }
+          - { name: arm, os: ubuntu-24.04-arm, rust: stable, target: "", features: "" }
+          - { name: musl, os: ubuntu-latest, rust: "1.85", target: x86_64-unknown-linux-musl, features: "--no-default-features --features split-auth,totp,content" }
+          - { name: musl, os: ubuntu-latest, rust: stable, target: x86_64-unknown-linux-musl, features: "--no-default-features --features split-auth,totp,content" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          t=""
+          if [ -n "${{ matrix.target }}" ]; then
+            t="--target ${{ matrix.target }}"
+            # As the musl job in ci.yml: no C compiler at all.
+            export CC=/nonexistent/cc HOST_CC=/nonexistent/cc TARGET_CC=/nonexistent/cc CXX=/nonexistent/cc
+            export CC_x86_64_unknown_linux_musl=/nonexistent/cc CC_x86_64_unknown_linux_gnu=/nonexistent/cc
+          fi
+          cargo test ${{ matrix.features }} $t --test access --no-run --message-format=json \
+            | grep -o '"executable":"[^"]*access-[^"]*"' | sed 's/.*:"//; s/"$//' | tail -1 > bin.txt
+          cat bin.txt
+      - name: Loop
+        shell: bash
+        run: |
+          bin=$(cat bin.txt); n=0; fails=0; t0=$(date +%s)
+          nproc; cat /proc/cpuinfo | grep -m1 -E 'model name|CPU part' || true
+          while [ $(( $(date +%s) - t0 )) -lt 3300 ]; do
+            n=$((n + 1))
+            if ! RUST_BACKTRACE=1 "$bin" test_seals_beside_checkpoints_leave_writes_on --exact --nocapture --test-threads=1 > run.log 2>&1; then
+              fails=$((fails + 1))
+              echo "::group::failed run $n"; cat run.log; echo "::endgroup::"
+              [ $fails -ge 3 ] && break
+            elif grep -q DIAG run.log; then
+              echo "::group::passed run $n printed"; grep -A40 DIAG run.log | head -80; echo "::endgroup::"
+            fi
+          done
+          echo "runs $n, failed $fails, $(( $(date +%s) - t0 )) s"
+          [ $fails -eq 0 ]

@@ -3188,6 +3188,187 @@ fn test_a_split_backup_holds_no_key_of_an_account_it_has_erased() {
     assert_eq!(damaged.0.load(Ordering::Acquire), 0);
 }
 
+/// As in `tests/access.rs`, with split auth: seals and unseals, re-keys,
+/// backups, and content and auth writers, all at once, with a checkpoint at every commit. Every lock these take is
+/// met from every side: nothing waits on itself (the whole run ends within
+/// a minute of its 10 s), no call fails but for the reasons each one has
+/// (auth calls while sealed, a re-key while sealed, a backup that met a
+/// seal and is taken into a new directory), writes go on, and the database
+/// opens with the last key a re-key took.
+fn test_seals_rekeys_backups_and_writers_at_once_split() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let t = TempDir::new("all-at-once");
+    // Split auth reads its key from a file: two files, a re-key creates
+    // the one that is missing.
+    let keys = [t.at("keys").join("a"), t.at("keys").join("b")];
+    std::fs::create_dir_all(t.at("keys")).unwrap();
+    let db = std::sync::Arc::new(
+        Database::builder(t.0.join("db"))
+            .keys(Keys::file(&keys[0]))
+            .auth(AuthMode::separate_process())
+            .checkpoint_every(1)
+            .open()
+            .unwrap(),
+    );
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let hash = std::sync::Arc::new(db.auth().hash_password(PASSWORD).unwrap());
+    let limit = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let failed: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let current = std::sync::Arc::new(AtomicU32::new(0));
+    let fail = {
+        let failed = std::sync::Arc::clone(&failed);
+        let stop = std::sync::Arc::clone(&stop);
+        move |what: String| {
+            failed.lock().unwrap().get_or_insert(what);
+            stop.store(true, Ordering::Release);
+        }
+    };
+    let go = {
+        let stop = std::sync::Arc::clone(&stop);
+        move || started.elapsed() < limit && !stop.load(Ordering::Acquire)
+    };
+    let mut threads = Vec::new();
+    // Content writer: never refused.
+    threads.push(std::thread::spawn({
+        let (db, fail, go) = (std::sync::Arc::clone(&db), fail.clone(), go.clone());
+        move || {
+            let mut n = 0u32;
+            while go() {
+                n += 1;
+                if let Err(err) = db
+                    .content()
+                    .create(nex_db::Entity::new("page").path(format!("/p{n}")))
+                {
+                    fail(format!("content write {n}: {err}"));
+                }
+            }
+            ("content writes", n)
+        }
+    }));
+    // Auth writer: refused while sealed only.
+    threads.push(std::thread::spawn({
+        let (db, fail, go, hash) = (
+            std::sync::Arc::clone(&db),
+            fail.clone(),
+            go.clone(),
+            std::sync::Arc::clone(&hash),
+        );
+        move || {
+            let mut n = 0u32;
+            while go() {
+                match db.auth().set_password(ann, &hash) {
+                    Ok(()) => n += 1,
+                    Err(Error::Sealed) => {}
+                    Err(err) => fail(format!("auth write: {err}")),
+                }
+            }
+            ("auth writes", n)
+        }
+    }));
+    // Seals and unseals.
+    threads.push(std::thread::spawn({
+        let (db, fail, go) = (std::sync::Arc::clone(&db), fail.clone(), go.clone());
+        move || {
+            let mut n = 0u32;
+            while go() {
+                match db.seal().and_then(|()| db.unseal()) {
+                    Ok(()) => n += 1,
+                    Err(err) => fail(format!("seal or unseal: {err}")),
+                }
+            }
+            ("seals", n)
+        }
+    }));
+    // Re-keys, between the two keys: refused while sealed only.
+    threads.push(std::thread::spawn({
+        let (db, fail, go, current) = (
+            std::sync::Arc::clone(&db),
+            fail.clone(),
+            go.clone(),
+            std::sync::Arc::clone(&current),
+        );
+        let keys = keys.clone();
+        move || {
+            let mut n = 0u32;
+            while go() {
+                let next = 1 - current.load(Ordering::Acquire);
+                match db.rekey(Keys::file(&keys[next as usize])) {
+                    Ok(()) => {
+                        current.store(next, Ordering::Release);
+                        n += 1;
+                    }
+                    Err(Error::Sealed) => {}
+                    Err(err) => fail(format!("rekey: {err}")),
+                }
+            }
+            ("re-keys", n)
+        }
+    }));
+    // Backups: one that met a seal, or whose directory the log moved past,
+    // goes into a new directory.
+    threads.push(std::thread::spawn({
+        let (db, fail, go, root) = (
+            std::sync::Arc::clone(&db),
+            fail.clone(),
+            go.clone(),
+            t.0.clone(),
+        );
+        move || {
+            let (mut dir, mut n) = (0u32, 0u32);
+            while go() {
+                // Counted when it returns: one that met a seal still took
+                // every lock a backup takes.
+                match db.backup(root.join(format!("backup-{dir}"))) {
+                    Ok(_) => n += 1,
+                    Err(Error::Invalid { .. }) => {
+                        dir += 1;
+                        n += 1;
+                    }
+                    Err(err) => fail(format!("backup: {err}")),
+                }
+            }
+            ("backups ended", n)
+        }
+    }));
+    // Each thread ends within a minute of the limit, or something waits on
+    // itself.
+    let (done, ended) = std::sync::mpsc::channel();
+    let _watch = std::thread::spawn(move || {
+        let counts: Vec<(&str, u32)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let _ = done.send(counts);
+    });
+    let counts = ended
+        .recv_timeout(limit + Duration::from_secs(60))
+        .expect("still running a minute after the limit: a deadlock");
+    assert_eq!(*failed.lock().unwrap(), None);
+    // Every side ran.
+    assert!(counts.iter().all(|(_, n)| *n > 0), "{counts:?}");
+    // The sealer's last round unsealed: writes of both kinds go on.
+    assert!(!db.is_sealed());
+    let _ = db
+        .content()
+        .create(nex_db::Entity::new("page").path("/after"))
+        .unwrap();
+    db.auth().set_password(ann, &hash).unwrap();
+    drop(db);
+    let last = &keys[current.load(Ordering::Acquire) as usize];
+    let db = Database::builder(t.0.join("db"))
+        .keys(Keys::file(last))
+        .auth(AuthMode::separate_process())
+        .open()
+        .unwrap();
+    assert!(matches!(
+        db.auth()
+            .verify_password("ann@example.com", PASSWORD)
+            .unwrap(),
+        PasswordCheck::Verified(_)
+    ));
+}
+
 const TESTS: &[Test] = &[
     (
         "a_split_backup_holds_no_key_of_an_account_it_has_erased",
@@ -3359,6 +3540,10 @@ const TESTS: &[Test] = &[
         test_a_backup_taken_sealed_while_split_restores_sealed,
     ),
     ("rekey_while_split", test_rekey_while_split),
+    (
+        "seals_rekeys_backups_and_writers_at_once_split",
+        test_seals_rekeys_backups_and_writers_at_once_split,
+    ),
     (
         "a_missing_state_record_gives_the_same_error_while_split",
         test_a_missing_state_record_gives_the_same_error_while_split,

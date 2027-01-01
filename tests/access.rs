@@ -3166,6 +3166,172 @@ fn test_seals_beside_checkpoints_leave_writes_on() {
     assert_eq!(*failed.lock().unwrap(), None);
 }
 
+/// Seals and unseals, re-keys, backups, and content and auth writers, all
+/// at once, with a checkpoint at every commit. Every lock these take is
+/// met from every side: nothing waits on itself (the whole run ends within
+/// a minute of its 10 s), no call fails but for the reasons each one has
+/// (auth calls while sealed, a re-key while sealed, a backup that met a
+/// seal and is taken into a new directory), writes go on, and the database
+/// opens with the last key a re-key took.
+#[cfg(feature = "content")]
+#[test]
+fn test_seals_rekeys_backups_and_writers_at_once() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let t = TempDir::new("all-at-once");
+    let keys = [[3u8; 32], [4u8; 32]];
+    let db = Arc::new(
+        Database::builder(t.0.join("db"))
+            .keys(nex_db::Keys::secret(&mut keys[0].clone()))
+            .checkpoint_every(1)
+            .open()
+            .unwrap(),
+    );
+    let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let hash = Arc::new(db.auth().hash_password(PASSWORD).unwrap());
+    let limit = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let current = Arc::new(AtomicU32::new(0));
+    let fail = {
+        let failed = Arc::clone(&failed);
+        let stop = Arc::clone(&stop);
+        move |what: String| {
+            failed.lock().unwrap().get_or_insert(what);
+            stop.store(true, Ordering::Release);
+        }
+    };
+    let go = {
+        let stop = Arc::clone(&stop);
+        move || started.elapsed() < limit && !stop.load(Ordering::Acquire)
+    };
+    let mut threads = Vec::new();
+    // Content writer: never refused.
+    threads.push(std::thread::spawn({
+        let (db, fail, go) = (Arc::clone(&db), fail.clone(), go.clone());
+        move || {
+            let mut n = 0u32;
+            while go() {
+                n += 1;
+                if let Err(err) = db
+                    .content()
+                    .create(nex_db::Entity::new("page").path(format!("/p{n}")))
+                {
+                    fail(format!("content write {n}: {err}"));
+                }
+            }
+            ("content writes", n)
+        }
+    }));
+    // Auth writer: refused while sealed only.
+    threads.push(std::thread::spawn({
+        let (db, fail, go, hash) = (Arc::clone(&db), fail.clone(), go.clone(), Arc::clone(&hash));
+        move || {
+            let mut n = 0u32;
+            while go() {
+                match db.auth().set_password(ann, &hash) {
+                    Ok(()) => n += 1,
+                    Err(Error::Sealed) => {}
+                    Err(err) => fail(format!("auth write: {err}")),
+                }
+            }
+            ("auth writes", n)
+        }
+    }));
+    // Seals and unseals.
+    threads.push(std::thread::spawn({
+        let (db, fail, go) = (Arc::clone(&db), fail.clone(), go.clone());
+        move || {
+            let mut n = 0u32;
+            while go() {
+                match db.seal().and_then(|()| db.unseal()) {
+                    Ok(()) => n += 1,
+                    Err(err) => fail(format!("seal or unseal: {err}")),
+                }
+            }
+            ("seals", n)
+        }
+    }));
+    // Re-keys, between the two keys: refused while sealed only.
+    threads.push(std::thread::spawn({
+        let (db, fail, go, current) = (
+            Arc::clone(&db),
+            fail.clone(),
+            go.clone(),
+            Arc::clone(&current),
+        );
+        move || {
+            let mut n = 0u32;
+            while go() {
+                let next = 1 - current.load(Ordering::Acquire);
+                match db.rekey(nex_db::Keys::secret(&mut keys[next as usize].clone())) {
+                    Ok(()) => {
+                        current.store(next, Ordering::Release);
+                        n += 1;
+                    }
+                    Err(Error::Sealed) => {}
+                    Err(err) => fail(format!("rekey: {err}")),
+                }
+            }
+            ("re-keys", n)
+        }
+    }));
+    // Backups: one that met a seal, or whose directory the log moved past,
+    // goes into a new directory.
+    threads.push(std::thread::spawn({
+        let (db, fail, go, root) = (Arc::clone(&db), fail.clone(), go.clone(), t.0.clone());
+        move || {
+            let (mut dir, mut n) = (0u32, 0u32);
+            while go() {
+                // Counted when it returns: one that met a seal still took
+                // every lock a backup takes.
+                match db.backup(root.join(format!("backup-{dir}"))) {
+                    Ok(_) => n += 1,
+                    Err(Error::Invalid { .. }) => {
+                        dir += 1;
+                        n += 1;
+                    }
+                    Err(err) => fail(format!("backup: {err}")),
+                }
+            }
+            ("backups ended", n)
+        }
+    }));
+    // Each thread ends within a minute of the limit, or something waits on
+    // itself.
+    let (done, ended) = std::sync::mpsc::channel();
+    let _watch = std::thread::spawn(move || {
+        let counts: Vec<(&str, u32)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let _ = done.send(counts);
+    });
+    let counts = ended
+        .recv_timeout(limit + Duration::from_secs(60))
+        .expect("still running a minute after the limit: a deadlock");
+    assert_eq!(*failed.lock().unwrap(), None);
+    // Every side ran.
+    assert!(counts.iter().all(|(_, n)| *n > 0), "{counts:?}");
+    // The sealer's last round unsealed: writes of both kinds go on.
+    assert!(!db.is_sealed());
+    let _ = db
+        .content()
+        .create(nex_db::Entity::new("page").path("/after"))
+        .unwrap();
+    db.auth().set_password(ann, &hash).unwrap();
+    drop(db);
+    let last = keys[current.load(Ordering::Acquire) as usize];
+    let db = Database::builder(t.0.join("db"))
+        .keys(nex_db::Keys::secret(&mut last.clone()))
+        .open()
+        .unwrap();
+    assert!(matches!(
+        db.auth()
+            .verify_password("ann@example.com", PASSWORD)
+            .unwrap(),
+        PasswordCheck::Verified(_)
+    ));
+}
+
 /// An observer told during the pass (its commit, the unseal) that calls
 /// back into auth is answered as any other caller: nothing the pass is to
 /// remove is served to it, even on the pass's own thread.

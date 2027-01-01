@@ -733,8 +733,11 @@ pub(crate) fn before_seal_finish() {
 /// seal, with `"keyed"` when it found the keys held (before it fetches them
 /// for the mark) or `"sealed"` when it found none.
 #[cfg(test)]
-pub(crate) static CHECKPOINT_STEP: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> =
-    Mutex::new(None);
+pub(crate) static CHECKPOINT_STEP: Mutex<Option<StepHook>> = Mutex::new(None);
+
+/// Tests only: what [`CHECKPOINT_STEP`] holds.
+#[cfg(test)]
+pub(crate) type StepHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(test)]
 fn checkpoint_step(step: &str) {

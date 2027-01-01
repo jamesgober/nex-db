@@ -72,6 +72,10 @@ thread_local! {
     /// pass, just before writes are held for the log tail.
     static TEST_BEFORE_TAIL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: called by first backups on this thread once they have
+    /// looked for the sealed mark, before they copy it.
+    static TEST_BEFORE_MARK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Tests only: called by later backups on this thread at each step;
     /// an error ends the backup there, as a failed write would.
     static TEST_STEP: std::cell::RefCell<Option<StepHook>> =
@@ -130,6 +134,18 @@ fn before_tail() {
         if let Some(mut hook) = hook {
             hook();
             TEST_BEFORE_TAIL.with(|cell| *cell.borrow_mut() = Some(hook));
+        }
+    }
+}
+
+/// Tests only: run the sealed-mark hook set for this thread, if any.
+fn before_mark() {
+    #[cfg(test)]
+    {
+        let hook = TEST_BEFORE_MARK.with(std::cell::RefCell::take);
+        if let Some(mut hook) = hook {
+            hook();
+            TEST_BEFORE_MARK.with(|cell| *cell.borrow_mut() = Some(hook));
         }
     }
 }
@@ -860,9 +876,23 @@ impl BackupSink for Sink<'_> {
             return Ok(());
         }
         let rel = relative(self.root, path)?;
+        let mark = rel.starts_with("auth/sealed");
+        if mark {
+            before_mark();
+        }
         // Digested as written: the record vouches for these bytes, not for
         // whatever the backup directory holds when it is written.
-        let bytes = fs::read(path).map_err(io("reading a file to back up"))?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            // An unseal removes the sealed mark, and a seal renames the
+            // copy it writes first, and neither waits for a backup: a mark
+            // gone since it was found is the seal's turn, which ends the
+            // backup as its later look at the turn would.
+            Err(e) if mark && e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(sealed_changed());
+            }
+            Err(e) => return Err(io("reading a file to back up")(e)),
+        };
         write_synced(&under(&self.base, &rel), &bytes)?;
         self.written(&rel, rec::file_digest(&bytes));
         if !self.items.iter().any(|(_, r)| *r == rel) {
@@ -4828,6 +4858,65 @@ mod tests {
     /// it, and the backup restores under the key it was taken with, never
     /// the new one. The next backup into the same directory, after the
     /// re-key, leaves a backup that restores under one key or the other.
+    /// An unseal between a first backup's look for the sealed mark and its
+    /// copy of it (an unseal does not wait for a backup) ends the backup as
+    /// a seal's turn does, with `Invalid`, not as a failed read; with
+    /// writes held for all of it or not. The next backup is taken.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_an_unseal_while_a_first_backup_copies_the_mark_ends_it_as_a_turn() {
+        for frozen in [false, true] {
+            let root = temp_dir();
+            let live = root.join("live");
+            let db = crate::Database::builder(&live)
+                .keys(crate::Keys::secret(&mut [63; 32]))
+                .open()
+                .unwrap();
+            let _ = db
+                .auth()
+                .sign_up("ann@example.com", "the account's own password")
+                .unwrap();
+            db.seal().unwrap();
+            let result = std::thread::scope(|scope| {
+                let db = &db;
+                let (ask, asked) = std::sync::mpsc::channel::<()>();
+                let (done, unsealed) = std::sync::mpsc::channel::<()>();
+                TEST_BEFORE_MARK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        if ask.send(()).is_ok() {
+                            let _ = unsealed.recv();
+                        }
+                    }));
+                });
+                let unseal = scope.spawn(move || {
+                    asked.recv().unwrap();
+                    db.unseal().unwrap();
+                    done.send(()).unwrap();
+                });
+                TEST_FROZEN.with(|f| f.set(frozen));
+                let result = db.backup(root.join("backup"));
+                TEST_FROZEN.with(|f| f.set(false));
+                TEST_BEFORE_MARK.with(|cell| drop(cell.borrow_mut().take()));
+                unseal.join().unwrap();
+                result
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::Error::Invalid {
+                        field: "backup",
+                        ..
+                    })
+                ),
+                "{frozen}: {result:?}"
+            );
+            assert!(!db.is_sealed());
+            let _ = db.backup(root.join("again")).unwrap();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     #[cfg(all(feature = "auth", feature = "content"))]
     #[test]
     fn test_a_first_backup_running_when_a_rekey_starts_holds_it_until_it_ends() {

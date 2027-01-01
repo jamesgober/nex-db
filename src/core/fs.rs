@@ -56,13 +56,21 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match disk::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            run_hook(&AFTER_READ_MISS);
             let next = next_of(path);
             match disk::rename(&next, path) {
                 Ok(()) => {
                     sync_dir(parent(path)).map_err(err)?;
                     disk::read(path).map(Some).map_err(err)
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                // No `.next` either, or a write under way took it to the
+                // file's name since the first read: read once more.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match disk::read(path) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(err(e)),
+                },
                 Err(e) => Err(err(e)),
             }
         }
@@ -324,7 +332,18 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         cut_rename_if_asked(&next)?;
         disk::rename(&*name, &next)?;
         crash_point!();
-        disk::rename(&next, path)?;
+        #[cfg(test)]
+        run_hook(&BETWEEN_RENAMES);
+        match disk::rename(&next, path) {
+            Ok(()) => {}
+            // A read that found no file took the `.next` to the file's
+            // name itself (`read_optional`): done, when it holds these
+            // bytes.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && disk::read(path).is_ok_and(|held| held == bytes) => {}
+            Err(e) => return Err(e),
+        }
         sync_dir(parent(path))
     };
     write().map_err(|e| {
@@ -349,12 +368,32 @@ fn put_next_in_place(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Tests only: a hook run once by a file operation on this thread.
+#[cfg(test)]
+type Hook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
+
 #[cfg(test)]
 thread_local! {
+    /// Tests only: called by `write_atomic` on this thread between its
+    /// rename to the `.next` name and its rename to the file's own name.
+    static BETWEEN_RENAMES: Hook = const { std::cell::RefCell::new(None) };
+    /// Tests only: called by `read_optional` on this thread once it found
+    /// no file, before it looks for a `.next`.
+    static AFTER_READ_MISS: Hook = const { std::cell::RefCell::new(None) };
     /// Whether the next rename to a `.next` name on this thread stops
     /// halfway, as a two-step rename cut by a crash: the file it replaces
     /// removed, the new one not renamed.
     static CUT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: run the hook in `cell` once, if set (taken while it runs,
+/// so a hook that reads or writes does not call itself).
+#[cfg(test)]
+fn run_hook(cell: &'static std::thread::LocalKey<Hook>) {
+    let hook = cell.with(std::cell::RefCell::take);
+    if let Some(mut hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
@@ -892,6 +931,48 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A read that finds no file while a write is between its two renames
+    /// takes the `.next` to the file's name; the write still succeeds, and
+    /// both see the new file. (The sealed mark is written while backups
+    /// look for it.)
+    #[test]
+    fn test_a_read_between_a_writes_renames_leaves_the_write_done() {
+        let dir = temp_dir("read-between");
+        let path = dir.join("mark");
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (seen, path) = (seen.clone(), path.clone());
+            BETWEEN_RENAMES.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    *seen.borrow_mut() = Some(read_optional(&path).unwrap());
+                }));
+            });
+        }
+        write_atomic(&path, b"sealed\n").unwrap();
+        assert_eq!(seen.take(), Some(Some(b"sealed\n".to_vec())));
+        assert_eq!(read_optional(&path).unwrap(), Some(b"sealed\n".to_vec()));
+        assert!(!next_of(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A read that found no file, and then no `.next` because a write put
+    /// it in place meanwhile, reads the file rather than answer none.
+    #[test]
+    fn test_a_read_that_missed_a_file_written_meanwhile_reads_it() {
+        let dir = temp_dir("read-missed");
+        let path = dir.join("mark");
+        {
+            let path = path.clone();
+            AFTER_READ_MISS.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    write_atomic(&path, b"sealed\n").unwrap();
+                }));
+            });
+        }
+        assert_eq!(read_optional(&path).unwrap(), Some(b"sealed\n".to_vec()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -81,3 +81,53 @@ fn diag_pass_time() {
         );
     }
 }
+
+/// A seal after a checkpoint interval of writes (64 MiB of log, nothing
+/// checkpointed yet): its own checkpoint writes all of it. A seal that
+/// meets a running checkpoint waits for about as long again.
+#[test]
+fn diag_seal_time() {
+    let root = std::env::temp_dir().join("nex-seal-time");
+    let _ = std::fs::remove_dir_all(&root);
+    let mib = 1u64 << 20;
+    let db = Database::builder(root.join("db"))
+        .checkpoint_every(16 * 1024 * mib)
+        .open()
+        .unwrap();
+    let hash = db.auth().hash_password("a long password").unwrap();
+    let ids: Vec<AccountId> = db
+        .commit(|tx| {
+            (0..10_000)
+                .map(|n| tx.auth().create_account(&format!("u{n}"), &hash))
+                .collect()
+        })
+        .unwrap();
+    let body = "x".repeat(16 * 1024);
+    let mut written = 0u64;
+    let mut n = 0u32;
+    while written < 64 * mib {
+        db.commit(|tx| {
+            for id in ids.iter().skip((n as usize * 100) % 10_000).take(100) {
+                tx.auth().set_password(*id, &hash)?;
+            }
+            for k in 0..8 {
+                let _ = tx.content().create(
+                    nex_db::Entity::new("page")
+                        .path(format!("/s/{n}/{k}"))
+                        .field("body", format!("{n}-{k}-{body}")),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        written += 8 * 16 * 1024 + 100 * 200;
+        n += 1;
+    }
+    let started = Instant::now();
+    db.seal().unwrap();
+    let took = started.elapsed().as_secs_f64();
+    println!("SEALTIME after about 64 MiB of log in {n} commits: seal {took:.2} s");
+    db.unseal().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}

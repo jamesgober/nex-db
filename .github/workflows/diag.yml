@@ -26,4 +26,4 @@ jobs:
         shell: bash
         run: |
           nproc || true
-          cargo test --release --test diag_pass_time -- --nocapture --test-threads=1
+          cargo test --release --test diag_pass_time -- --nocapture --test-threads=1 diag_

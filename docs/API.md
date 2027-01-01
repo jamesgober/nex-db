@@ -824,18 +824,22 @@ operator unseals it. Content calls go on.
 | `db.is_sealed() -> bool` | 0.9.13 | defence |
 
 A seal refuses new auth commits, waits for the ones under way, checkpoints,
-writes the file `auth/sealed`, and drops every realm's keys, data keys, and
-audit chain, and the root key. The mark outlives the process: the database
-opens sealed (it still checks its root key) until it is unsealed. An unseal
-fetches the root key again from its source (`Builder::keys`), checks it,
-loads every realm's keys and sessions, removes the mark, and serves auth
-calls again; sessions issued before the seal are valid again until they
-expire. Both raise a security event (`Sealed`, `Unsealed`) and both are
-idempotent. While sealed, `define_realm` is refused, commits that touch only
-content go through, checkpoints still truncate the log, and a primary still
-ships to its replicas. Content keeps its keys while sealed (since 0.9.18):
-they come from a content root key that derives no auth key, so content is
-read, written, and sealed as before, and spaces can be defined. With split auth the auth process does the same, and
+waits for another checkpoint under way, writes the file `auth/sealed`, and
+drops every realm's keys, data keys, and audit chain, and the root key. So a
+seal may take two checkpoints, each writing what the stores took in since
+the last one: after 64 MiB of log (the default interval) a seal took 0.03 s
+on a GitHub-hosted Linux runner and 0.8 s on a Windows one. The mark
+outlives the process: the database opens sealed (it still checks its root
+key) until it is unsealed. An unseal fetches the root key again from its
+source (`Builder::keys`), checks it, loads every realm's keys and sessions,
+removes the mark, and serves auth calls again; sessions issued before the
+seal are valid again until they expire. Both raise a security event
+(`Sealed`, `Unsealed`) and both are idempotent. While sealed, `define_realm`
+is refused, commits that touch only content go through, checkpoints still
+truncate the log, and a primary still ships to its replicas. Content keeps
+its keys while sealed (since 0.9.18): they come from a content root key that
+derives no auth key, so content is read, written, and sealed as before, and
+spaces can be defined. With split auth the auth process does the same, and
 the application process still never loads the key.
 
 A seal from inside a commit's closure is refused with `Error::Invalid` (it

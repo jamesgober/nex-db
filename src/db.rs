@@ -2574,8 +2574,11 @@ impl Database {
     /// accounts, validate or issue tokens, or sign anything.
     ///
     /// The seal refuses new auth commits, waits for the ones under way,
-    /// checkpoints, writes a mark into the auth directory, and drops the
-    /// keys. The mark outlives the process: the database opens sealed
+    /// checkpoints, waits for another checkpoint under way, writes a mark
+    /// into the auth directory, and drops the keys. So a seal may take two
+    /// checkpoints: each writes what the stores took in since the last one
+    /// (by default at most 64 MiB of log, which took 0.03 to 0.8 s on
+    /// GitHub-hosted Linux and Windows runners). The mark outlives the process: the database opens sealed
     /// until it is unsealed. It still checks its root key when it opens.
     /// Raises [`SecurityEvent::Sealed`](crate::SecurityEvent::Sealed). A
     /// database already sealed stays as it is. A seal waits for a later

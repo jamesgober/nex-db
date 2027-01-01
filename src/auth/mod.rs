@@ -713,6 +713,40 @@ fn before_save() {
     }
 }
 
+/// Tests only: called by a seal after its checkpoint, before it holds
+/// checkpoints off and drops the keys.
+#[cfg(test)]
+pub(crate) static BEFORE_SEAL_FINISH: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn before_seal_finish() {
+    let hook = BEFORE_SEAL_FINISH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Tests only: called by a realm's checkpoint once it has looked at the
+/// seal, with `"keyed"` when it found the keys held (before it fetches them
+/// for the mark) or `"sealed"` when it found none.
+#[cfg(test)]
+pub(crate) static CHECKPOINT_STEP: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn checkpoint_step(step: &str) {
+    let hook = CHECKPOINT_STEP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook(step);
+    }
+}
+
 /// What only the root key opens: the realm's keys, its accounts' data keys,
 /// and its audit chain. Dropped whole when the database is sealed, and every
 /// key is wiped when the last holder lets go.
@@ -4934,11 +4968,15 @@ impl Engine for AuthEngine {
             let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
             let applied = self.applied.load(Ordering::Acquire);
             if self.sealed() {
+                #[cfg(test)]
+                checkpoint_step("sealed");
                 // No key to authenticate a new mark with, and no auth commit
                 // while sealed: the mark stays, and the log keeps what is
                 // above it until the unseal.
                 applied
             } else {
+                #[cfg(test)]
+                checkpoint_step("keyed");
                 let mark = upto.max(applied);
                 let mut batch = Batch::new();
                 batch.put(META_APPLIED, mark.to_le_bytes());

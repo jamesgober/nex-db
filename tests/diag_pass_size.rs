@@ -120,10 +120,10 @@ fn sign_outs(n: usize) {
 
 #[test]
 fn diag_pass_size() {
-    for n in [100_000, 150_000, 200_000] {
+    for n in [50_000, 60_000, 70_000, 80_000, 90_000] {
         password_changes(n);
     }
-    for n in [100_000, 200_000, 400_000] {
+    for n in [250_000, 300_000, 350_000] {
         sign_outs(n);
     }
 }

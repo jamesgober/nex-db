@@ -319,6 +319,7 @@ fn parent(path: &Path) -> &Path {
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let next = next_of(path);
     let mut tmp = None;
+    let mut changed = false;
     let mut write = || -> io::Result<()> {
         // Must stay before the rename to `.next`.
         put_next_in_place(path)?;
@@ -338,15 +339,29 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             Ok(()) => {}
             // A read that found no file took the `.next` to the file's
             // name itself (`read_optional`): done, when it holds these
-            // bytes.
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    && disk::read(path).is_ok_and(|held| held == bytes) => {}
+            // bytes, once the name is flushed as below. The writers of one
+            // file take turns, so other bytes there were written from
+            // outside the database.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match disk::read(path) {
+                Ok(held) if held == bytes => {}
+                Ok(_) => {
+                    changed = true;
+                    return Err(e);
+                }
+                Err(_) => return Err(e),
+            },
             Err(e) => return Err(e),
         }
         sync_dir(parent(path))
     };
-    write().map_err(|e| {
+    let result = write();
+    if changed {
+        return Err(Error::corrupt(
+            "a database file (written from outside the database while it was replaced)",
+            0,
+        ));
+    }
+    result.map_err(|e| {
         // Never past the rename to `.next`: then the name is gone.
         if let Some(tmp) = &tmp {
             let _ = disk::remove_file(tmp);
@@ -954,6 +969,29 @@ mod tests {
         assert_eq!(seen.take(), Some(Some(b"sealed\n".to_vec())));
         assert_eq!(read_optional(&path).unwrap(), Some(b"sealed\n".to_vec()));
         assert!(!next_of(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `.next` taken away and other bytes put under the file's name
+    /// between a write's two renames (from outside the database, as the
+    /// writers of one file take turns) fail the write as a file that failed
+    /// a check, not as a failed disk.
+    #[test]
+    fn test_a_write_whose_file_was_replaced_from_outside_midway_says_so() {
+        let dir = temp_dir("replaced-midway");
+        let path = dir.join("mark");
+        {
+            let path = path.clone();
+            BETWEEN_RENAMES.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = disk::remove_file(next_of(&path));
+                    disk::write(&path, b"other").unwrap();
+                }));
+            });
+        }
+        let err = write_atomic(&path, b"sealed\n").unwrap_err();
+        assert!(matches!(err, Error::Unreadable { .. }), "{err:?}");
+        assert!(!err.to_string().contains("Check the disk"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

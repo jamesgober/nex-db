@@ -4927,7 +4927,7 @@ impl Engine for AuthEngine {
                 && self.last_old.load(Ordering::Acquire) > self.resealed.load(Ordering::Acquire)
             {
                 drop(unsealed);
-                self.reseal()?;
+                self.reseal().inspect_err(|e| eprintln!("DIAG AUTH CKPT STEP reseal: {e:?}"))?;
             }
         }
         let mark = {
@@ -4942,7 +4942,7 @@ impl Engine for AuthEngine {
                 let mark = upto.max(applied);
                 let mut batch = Batch::new();
                 batch.put(META_APPLIED, mark.to_le_bytes());
-                self.write_store(batch)?;
+                self.write_store(batch).inspect_err(|e| eprintln!("DIAG AUTH CKPT STEP mark write: {e:?}"))?;
                 self.applied.store(mark, Ordering::Release);
                 // Debug builds count the set hash again from every row at
                 // each checkpoint: the running one must equal it.
@@ -4951,8 +4951,8 @@ impl Engine for AuthEngine {
                 mark
             }
         };
-        self.accounts.flush()?;
-        fs::sync_names(&self.dir)?;
+        self.accounts.flush().inspect_err(|e| eprintln!("DIAG AUTH CKPT STEP flush: {e:?}"))?;
+        fs::sync_names(&self.dir).inspect_err(|e| eprintln!("DIAG AUTH CKPT STEP sync names: {e:?}"))?;
         let _ = self.accounts_durable.fetch_max(mark, Ordering::AcqRel);
         if self.sealed() {
             // No session changed since the seal's checkpoint, and none
@@ -4962,9 +4962,9 @@ impl Engine for AuthEngine {
             return Ok(self.durable_through());
         }
         crash_point!();
-        self.drop_orphan_keys(now_ms().saturating_sub(ORPHAN_KEY_MS))?;
+        self.drop_orphan_keys(now_ms().saturating_sub(ORPHAN_KEY_MS)).inspect_err(|e| eprintln!("DIAG AUTH CKPT STEP orphan keys: {e:?}"))?;
         crash_point!();
-        self.save_sessions(upto)?;
+        self.save_sessions(upto).inspect_err(|e| eprintln!("DIAG AUTH CKPT STEP save sessions: {e:?}"))?;
         Ok(self.durable_through())
     }
 

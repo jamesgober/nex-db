@@ -1082,7 +1082,11 @@ impl Core {
             record.end_section()?;
         }
         let bytes = record.finish()?;
-        if bytes.len() > MAX_RECORD {
+        #[cfg(test)]
+        let max_record = TEST_MAX_RECORD.with(std::cell::Cell::get).min(MAX_RECORD);
+        #[cfg(not(test))]
+        let max_record = MAX_RECORD;
+        if bytes.len() > max_record {
             return Err(Attempt::Failed(Error::invalid(
                 "commit",
                 "larger than 16 MiB",
@@ -1827,6 +1831,11 @@ thread_local! {
     /// below the real one.
     pub(crate) static TEST_SNAPSHOT_AGE: std::cell::Cell<Duration> =
         const { std::cell::Cell::new(MAX_SNAPSHOT_AGE) };
+
+    /// Tests only: the largest commit this thread's transactions may make,
+    /// below the real one.
+    pub(crate) static TEST_MAX_RECORD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_RECORD) };
 }
 
 impl Drop for SnapshotGuard<'_> {

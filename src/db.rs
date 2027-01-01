@@ -4782,6 +4782,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A pass larger than one commit may be fails the open with an error
+    /// that names the size and the way back, before anything is written:
+    /// the removals still wait, the next open with room applies every one,
+    /// and a restore to the latest point opens without a pass.
+    #[test]
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn test_a_pass_too_large_says_so_and_applies_nothing() {
+        let (root, into, key) = restore_before_password_changes("pass-size", 2, 1, 0);
+        let cap = |n: usize| crate::core::pipeline::TEST_MAX_RECORD.with(|c| c.set(n));
+        cap(64);
+        let opened = crate::open(&into).map(|_| ());
+        cap(crate::core::log::MAX_RECORD);
+        let Err(err) = opened else {
+            panic!("the pass was not refused");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::Error::Invalid {
+                    field: "restored database",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("16 MiB") && text.contains("not damaged") && text.contains("later point"),
+            "{text}"
+        );
+        assert!(crate::backup::removals_waiting(&into).unwrap());
+        let db = crate::open(&into).unwrap();
+        applied_once(&db, &key);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Whether `password` signs `u1` in.
     #[cfg(all(feature = "auth", feature = "content"))]
     fn works(db: &Database, password: &str) -> bool {

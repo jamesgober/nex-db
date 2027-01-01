@@ -2781,13 +2781,25 @@ fn reapply_records(
         Ok(())
     })
     // Nothing else commits while the pass runs: a conflict on every try is
-    // the snapshot age limit, never damage.
+    // the snapshot age limit, never damage. A commit too large is refused
+    // before anything is written. Either way a restore to a later point
+    // applies fewer again, and one to the latest point none.
     .map_err(|err| match err {
         Error::Conflict => Error::invalid(
             "restored database",
             "the revocations made after the restore point took longer to apply \
              again than a commit may run (60 s); nothing was applied and the \
              backup is not damaged; a restore to the latest point applies none",
+        ),
+        Error::Invalid {
+            field: "commit",
+            reason: "larger than 16 MiB",
+        } => Error::invalid(
+            "restored database",
+            "the revocations made after the restore point are larger than one \
+             commit may be (16 MiB); nothing was applied and the backup is not \
+             damaged; restore again, into a new directory, to a later point: \
+             the latest point applies none",
         ),
         err => err,
     })

@@ -11,11 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(windows)]
-use nex_db::Entity;
 use nex_db::{
-    AccountId, ApiKeyCheck, Database, Error, Observer, Purpose, RestorePoint, SecurityEvent,
-    SessionSpec, Validation,
+    AccountId, ApiKeyCheck, Database, Entity, Error, Observer, Purpose, RestorePoint,
+    SecurityEvent, SessionSpec, Validation,
 };
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -965,9 +963,25 @@ fn test_removals_that_cannot_be_looked_at_count_as_waiting() {
     assert!(!key && !session, "served with the removals waiting");
 }
 
+/// `len` bytes of letters that do not repeat in any short pattern, a
+/// different run for each `seed`.
+fn filler(seed: u64, len: usize) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b'a' + (x % 26) as u8)
+        })
+        .collect()
+}
+
 /// A restore whose records fill two segment files, the password of each
-/// account changed many times after the point. Returns the restored
-/// directory.
+/// account changed a few times after the point. Each change commits with
+/// a page of 2 MiB, so the records fill the files while the pass applies
+/// few: its time stays far below the limit on a slow machine. Returns the
+/// restored directory.
 fn two_segments(t: &TempDir) -> PathBuf {
     let (dir, backup, into) = (t.at("db"), t.at("backup"), t.at("restored"));
     let point = {
@@ -983,12 +997,19 @@ fn two_segments(t: &TempDir) -> PathBuf {
         let point = db.backup(&backup).unwrap().position();
         let old = db.auth().hash_password("a password given up").unwrap();
         let last = db.auth().hash_password("the last long password").unwrap();
-        for round in 0..110 {
-            let to = if round < 109 { &old } else { &last };
+        const ROUNDS: u64 = 12;
+        for round in 0..ROUNDS {
+            let to = if round + 1 < ROUNDS { &old } else { &last };
             db.commit(|tx| {
                 for id in &ids {
                     tx.auth().set_password(*id, to)?;
                 }
+                let _ = tx.content().create(
+                    Entity::new("page")
+                        .path(format!("/fill/{round}"))
+                        .field("a", filler(2 * round, 1 << 20))
+                        .field("b", filler(2 * round + 1, 1 << 20)),
+                )?;
                 Ok(())
             })
             .unwrap();

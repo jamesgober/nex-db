@@ -6065,12 +6065,90 @@ enum StagedOp {
 }
 
 /// One transaction's auth work.
+/// What a transaction staged, in order. Test builds count every op a scan
+/// visits ([`STAGED_VISITS`]), so a test can bound a pass's work by its
+/// size rather than by the time it takes.
+#[derive(Default)]
+struct Ops(Vec<StagedOp>);
+
+#[cfg(test)]
+type OpsIter<'a> = std::iter::Inspect<std::slice::Iter<'a, StagedOp>, fn(&&'a StagedOp)>;
+#[cfg(not(test))]
+type OpsIter<'a> = std::slice::Iter<'a, StagedOp>;
+#[cfg(test)]
+type OpsIterMut<'a> = std::iter::Inspect<std::slice::IterMut<'a, StagedOp>, fn(&&'a mut StagedOp)>;
+#[cfg(not(test))]
+type OpsIterMut<'a> = std::slice::IterMut<'a, StagedOp>;
+
+#[cfg(test)]
+thread_local! {
+    /// Staged ops visited by scans on this thread.
+    pub(crate) static STAGED_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn visited(n: usize) {
+    STAGED_VISITS.with(|v| v.set(v.get() + n as u64));
+}
+
+impl Ops {
+    fn push(&mut self, op: StagedOp) {
+        self.0.push(op);
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get_mut(&mut self, at: usize) -> Option<&mut StagedOp> {
+        self.0.get_mut(at)
+    }
+
+    fn iter(&self) -> OpsIter<'_> {
+        #[cfg(test)]
+        return self.0.iter().inspect(|_| visited(1));
+        #[cfg(not(test))]
+        self.0.iter()
+    }
+
+    fn iter_mut(&mut self) -> OpsIterMut<'_> {
+        #[cfg(test)]
+        return self.0.iter_mut().inspect(|_| visited(1));
+        #[cfg(not(test))]
+        self.0.iter_mut()
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&StagedOp) -> bool) {
+        #[cfg(test)]
+        visited(self.0.len());
+        self.0.retain(keep);
+    }
+
+    /// Every op, for the commit's section: once per commit.
+    fn as_slice(&self) -> &[StagedOp] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Ops {
+    type Item = &'a StagedOp;
+    type IntoIter = OpsIter<'a>;
+
+    fn into_iter(self) -> OpsIter<'a> {
+        self.iter()
+    }
+}
+
 pub(crate) struct AuthStaged<'e> {
     engine: &'e AuthEngine,
     /// The realm's keys when this work began: every value it seals, and its
     /// section, are under one key generation.
     keys: Option<Arc<Unsealed>>,
-    ops: Vec<StagedOp>,
+    ops: Ops,
     /// Conflict-table keys this work writes.
     writes: Vec<Vec<u8>>,
     identifiers: HashSet<[u8; 32]>,
@@ -6082,6 +6160,14 @@ pub(crate) struct AuthStaged<'e> {
     raised: HashMap<AccountId, u32>,
     /// Account records this work replaced, by account.
     updated: HashMap<AccountId, AccountRecord>,
+    /// Where in `ops` each account's last `UpdateAccount` and `RaiseEpoch`
+    /// are, so a later one replaces it without a scan of `ops`: a restore's
+    /// pass stages hundreds of thousands. Built again after every removal
+    /// from `ops` ([`retain_ops`](Self::retain_ops)).
+    update_at: HashMap<AccountId, usize>,
+    raise_at: HashMap<AccountId, usize>,
+    /// The accounts an `EraseAccount` in `ops` erases.
+    erased: HashSet<AccountId>,
     /// The commits after a restore point being applied again: a record
     /// whose data key a later erasure destroyed reads as gone, as the
     /// erasure will leave it.
@@ -6125,7 +6211,7 @@ impl<'e> AuthStaged<'e> {
         AuthStaged {
             engine,
             keys: engine.unsealed.get(),
-            ops: Vec::new(),
+            ops: Ops::default(),
             writes: Vec::new(),
             identifiers: HashSet::new(),
             accounts: HashSet::new(),
@@ -6133,6 +6219,9 @@ impl<'e> AuthStaged<'e> {
             issued: HashSet::new(),
             raised: HashMap::new(),
             updated: HashMap::new(),
+            update_at: HashMap::new(),
+            raise_at: HashMap::new(),
+            erased: HashSet::new(),
             replaying: false,
             unapplied: Vec::new(),
             second_factor_removed: Vec::new(),
@@ -6141,6 +6230,95 @@ impl<'e> AuthStaged<'e> {
             serializable: false,
             reads: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Remove the ops `keep` refuses, and find the accounts' last updates,
+    /// epoch raises, and erasures again: the only way anything leaves
+    /// `ops`.
+    fn retain_ops(&mut self, keep: impl FnMut(&StagedOp) -> bool) {
+        self.ops.retain(keep);
+        self.update_at.clear();
+        self.raise_at.clear();
+        self.erased.clear();
+        for (at, op) in self.ops.iter().enumerate() {
+            match op {
+                StagedOp::EraseAccount { account, .. } => {
+                    let _ = self.erased.insert(*account);
+                }
+                StagedOp::UpdateAccount { account, .. } => {
+                    let _ = self.update_at.insert(*account, at);
+                }
+                StagedOp::RaiseEpoch { account, .. } => {
+                    let _ = self.raise_at.insert(*account, at);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Stage the account's record as `value`, in place of an update this
+    /// work staged for it before (`what` becomes `UPDATE_SEVERAL` when they
+    /// differ): one update per account and commit, as before, found
+    /// without a scan. It stays where the first one was; no other op
+    /// writes the account's record, so the order among them is unchanged.
+    fn stage_update(&mut self, account: AccountId, what: u8, value: Vec<u8>, at_ms: u64) {
+        if let Some(&at) = self.update_at.get(&account) {
+            if let Some(StagedOp::UpdateAccount {
+                what: earlier,
+                value: staged,
+                at_ms: when,
+                ..
+            }) = self.ops.get_mut(at)
+            {
+                if *earlier != what {
+                    *earlier = UPDATE_SEVERAL;
+                }
+                *staged = value;
+                *when = at_ms;
+                return;
+            }
+        }
+        let _ = self.update_at.insert(account, self.ops.len());
+        self.ops.push(StagedOp::UpdateAccount {
+            account,
+            what,
+            value,
+            at_ms,
+        });
+    }
+
+    /// Stage the account's epoch as `epoch`, in place of a raise this work
+    /// staged for it before: epochs only rise, and the last one is what
+    /// lands, so one raise per account and commit holds the same.
+    fn stage_raise(&mut self, account: AccountId, epoch: u32, at_ms: u64) {
+        if let Some(&at) = self.raise_at.get(&account) {
+            if let Some(StagedOp::RaiseEpoch {
+                epoch: staged,
+                at_ms: when,
+                ..
+            }) = self.ops.get_mut(at)
+            {
+                *staged = epoch;
+                *when = at_ms;
+                return;
+            }
+        }
+        let _ = self.raise_at.insert(account, self.ops.len());
+        self.ops.push(StagedOp::RaiseEpoch {
+            account,
+            epoch,
+            at_ms,
+        });
+    }
+
+    /// Stage the erasure of `account`.
+    fn stage_erase(&mut self, account: AccountId, identifiers: Vec<[u8; 32]>, at_ms: u64) {
+        let _ = self.erased.insert(account);
+        self.ops.push(StagedOp::EraseAccount {
+            account,
+            identifiers,
+            at_ms,
+        });
     }
 
     /// The keys this work seals under.
@@ -6257,7 +6435,7 @@ impl Staged for AuthStaged<'_> {
         let engine = self.engine;
         let mut plain = Zeroizing::new(Vec::with_capacity(PAD_BUCKET));
         plain.extend_from_slice(&[0; 4]);
-        write_ops(&self.ops, &mut plain)?;
+        write_ops(self.ops.as_slice(), &mut plain)?;
         // A seal started since this work began: refused, and the seal,
         // waiting for this work to end, then finds no commit of it.
         if engine.sealing.load(Ordering::Acquire) {
@@ -7982,10 +8160,7 @@ impl LocalTx<'_, '_> {
 
     /// True when this work erases `account`.
     fn erased_here(&self, account: AccountId) -> bool {
-        self.staged
-            .ops
-            .iter()
-            .any(|op| matches!(op, StagedOp::EraseAccount { account: a, .. } if *a == account))
+        self.staged.erased.contains(&account)
     }
 
     fn create_account(&mut self, identifier: &str, password: &HashedPassword) -> Result<AccountId> {
@@ -8262,7 +8437,7 @@ impl LocalTx<'_, '_> {
         let stored = engine
             .accounts
             .get(device_key(engine.collection, account, &device))?;
-        self.staged.ops.retain(|op| !mine(op));
+        self.staged.retain_ops(|op| !mine(op));
         if stored.is_none() {
             return Ok(true);
         }
@@ -8452,7 +8627,7 @@ impl LocalTx<'_, '_> {
             .min(MAX_SESSIONS_PER_ACCOUNT);
         self.staged.writes.push(per_account_key(&account));
         let epoch = self.epoch(account);
-        let ending = |ops: &[StagedOp], digest: &[u8; 32]| {
+        let ending = |ops: &Ops, digest: &[u8; 32]| {
             ops.iter().any(|op| {
                 matches!(op, StagedOp::RevokeSession { digest: d, .. }
                     | StagedOp::EvictSession { digest: d, .. } if d == digest)
@@ -8488,7 +8663,7 @@ impl LocalTx<'_, '_> {
             over -= 1;
         }
         // Staged in order: the first are the oldest.
-        self.staged.ops.retain(|op| {
+        self.staged.retain_ops(|op| {
             if over > 0 && issued(op) {
                 over -= 1;
                 false
@@ -8608,17 +8783,16 @@ impl LocalTx<'_, '_> {
         let next = epoch
             .checked_add(1)
             .ok_or(Error::invalid("account", "signed out too many times"))?;
-        // Sessions staged earlier in this transaction end too.
-        self.staged
-            .ops
-            .retain(|op| !matches!(op, StagedOp::IssueSession { session, .. } if session.account == account));
+        // Sessions staged earlier in this transaction end too (none when
+        // it issued none: no scan then).
+        if !self.staged.issued.is_empty() {
+            self.staged.retain_ops(
+                |op| !matches!(op, StagedOp::IssueSession { session, .. } if session.account == account),
+            );
+        }
         let _ = self.staged.raised.insert(account, next);
         self.staged.writes.push(epoch_key(&account));
-        self.staged.ops.push(StagedOp::RaiseEpoch {
-            account,
-            epoch: next,
-            at_ms: now_ms(),
-        });
+        self.staged.stage_raise(account, next, now_ms());
         Ok(live)
     }
 
@@ -8767,7 +8941,7 @@ impl LocalTx<'_, '_> {
             Err(err) => return Err(err),
         };
         // Nothing else this work staged for the account lands.
-        self.staged.ops.retain(|op| match op {
+        self.staged.retain_ops(|op| match op {
             StagedOp::IssueSession { session, .. } => session.account != account,
             StagedOp::UpdateAccount { account: a, .. }
             | StagedOp::PutTotp { account: a, .. }
@@ -8793,16 +8967,8 @@ impl LocalTx<'_, '_> {
             let _ = self.staged.removed.insert(*digest);
         }
         let at_ms = now_ms();
-        self.staged.ops.push(StagedOp::RaiseEpoch {
-            account,
-            epoch: ERASED_EPOCH,
-            at_ms,
-        });
-        self.staged.ops.push(StagedOp::EraseAccount {
-            account,
-            identifiers,
-            at_ms,
-        });
+        self.staged.stage_raise(account, ERASED_EPOCH, at_ms);
+        self.staged.stage_erase(account, identifiers, at_ms);
         Ok(())
     }
 
@@ -8913,11 +9079,7 @@ impl LocalTx<'_, '_> {
                 } if epoch != ERASED_EPOCH && epoch > self.epoch(account) => {
                     let _ = self.staged.raised.insert(account, epoch);
                     self.staged.writes.push(epoch_key(&account));
-                    self.staged.ops.push(StagedOp::RaiseEpoch {
-                        account,
-                        epoch,
-                        at_ms,
-                    });
+                    self.staged.stage_raise(account, epoch, at_ms);
                 }
                 Op::EraseAccount {
                     account,
@@ -9162,9 +9324,9 @@ impl LocalTx<'_, '_> {
         self.staged.second_factor_removed.retain(|a| *a != account);
         // A sign-out everywhere earlier in these commits is replaced: the
         // erasure ends every session, and they read as erased.
-        self.staged
-            .ops
-            .retain(|op| !matches!(op, StagedOp::RaiseEpoch { account: a, .. } if *a == account));
+        self.staged.retain_ops(
+            |op| !matches!(op, StagedOp::RaiseEpoch { account: a, .. } if *a == account),
+        );
         let _ = self.staged.raised.remove(&account);
         match self.record(account) {
             Ok(Some(_)) => return self.erase_account(account),
@@ -9202,16 +9364,8 @@ impl LocalTx<'_, '_> {
             freed.push(digest);
         }
         let identifiers = freed;
-        self.staged.ops.push(StagedOp::RaiseEpoch {
-            account,
-            epoch: ERASED_EPOCH,
-            at_ms,
-        });
-        self.staged.ops.push(StagedOp::EraseAccount {
-            account,
-            identifiers,
-            at_ms,
-        });
+        self.staged.stage_raise(account, ERASED_EPOCH, at_ms);
+        self.staged.stage_erase(account, identifiers, at_ms);
         Ok(())
     }
 
@@ -9320,30 +9474,11 @@ impl LocalTx<'_, '_> {
         };
         change(&mut record)?;
         let value = record.seal(engine, account)?;
-        let mut what = what;
-        self.staged.ops.retain(|op| match op {
-            StagedOp::UpdateAccount {
-                account: a,
-                what: earlier,
-                ..
-            } if *a == account => {
-                if *earlier != what {
-                    what = UPDATE_SEVERAL;
-                }
-                false
-            }
-            _ => true,
-        });
         let _ = self.staged.updated.insert(account, record);
         self.staged
             .writes
             .push(account_key(engine.collection, account));
-        self.staged.ops.push(StagedOp::UpdateAccount {
-            account,
-            what,
-            value,
-            at_ms: now_ms(),
-        });
+        self.staged.stage_update(account, what, value, now_ms());
         Ok(())
     }
 
@@ -12429,6 +12564,91 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transaction stages one update and one epoch raise per account,
+    /// the last of each, found by the account and not by a scan of every
+    /// staged op: a restore's pass stages one per password change it
+    /// applies again, and a scan for each made the pass quadratic. The
+    /// positions stay right after ops are removed.
+    #[test]
+    fn test_one_update_and_one_raise_per_account_are_staged() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-auth-staged-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::core::keys::KEY_FILE);
+        crate::core::keys::create_file_if_missing(&path).unwrap();
+        let root = crate::core::keys::RealmKeys {
+            root: crate::core::keys::load_file(&path).unwrap(),
+            generation: 0,
+            lasting: None,
+            retiring: None,
+            id: Default::default(),
+        };
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            Some(&root),
+            1,
+            1_000,
+            lsm_db::LsmConfig::default(),
+        )
+        .unwrap();
+        let ann = AccountId::from_bytes([1; 16]);
+        let bob = AccountId::from_bytes([2; 16]);
+        let mut staged = AuthStaged::new(&engine);
+        staged.stage_raise(bob, 1, 10);
+        staged.stage_raise(ann, 1, 10);
+        staged.stage_update(ann, UPDATE_PASSWORD, vec![1], 10);
+        staged.stage_raise(ann, 2, 20);
+        staged.stage_update(ann, UPDATE_STANDING, vec![2], 20);
+        let raise_of = |staged: &AuthStaged<'_>, account| {
+            staged.ops.iter().find_map(|op| match op {
+                StagedOp::RaiseEpoch {
+                    account: a,
+                    epoch,
+                    at_ms,
+                } if *a == account => Some((*epoch, *at_ms)),
+                _ => None,
+            })
+        };
+        assert_eq!(staged.ops.len(), 3);
+        assert_eq!(raise_of(&staged, ann), Some((2, 20)));
+        assert!(staged.ops.iter().any(|op| matches!(
+            op,
+            StagedOp::UpdateAccount { account, what: UPDATE_SEVERAL, value, at_ms: 20 }
+                if *account == ann && value == &[2]
+        )));
+        // Bob's raise goes: Ann's ops move, and are still found.
+        staged.retain_ops(
+            |op| !matches!(op, StagedOp::RaiseEpoch { account, .. } if *account == bob),
+        );
+        staged.stage_raise(ann, 3, 30);
+        staged.stage_update(ann, UPDATE_PASSWORD, vec![3], 30);
+        assert_eq!(staged.ops.len(), 2);
+        assert_eq!(raise_of(&staged, ann), Some((3, 30)));
+        assert_eq!(raise_of(&staged, bob), None);
+        staged.stage_raise(bob, 4, 40);
+        assert_eq!(staged.ops.len(), 3);
+        // An erasure is found, and still after a removal.
+        staged.stage_erase(bob, Vec::new(), 50);
+        staged.retain_ops(|op| !matches!(op, StagedOp::UpdateAccount { .. }));
+        assert!(staged.erased.contains(&bob) && !staged.erased.contains(&ann));
+        assert_eq!(staged.ops.len(), 3);
+        staged.stage_update(ann, UPDATE_ROLES, vec![5], 60);
+        assert!(staged.ops.iter().any(|op| matches!(
+            op,
+            StagedOp::UpdateAccount {
+                what: UPDATE_ROLES,
+                ..
+            }
+        )));
+        assert_eq!(staged.ops.len(), 4);
+        drop(staged);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

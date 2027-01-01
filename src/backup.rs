@@ -4872,4 +4872,67 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// The ops a restore's pass visits in what it staged, for `accounts`
+    /// accounts whose password changed `rounds` times after the point.
+    #[cfg(feature = "auth")]
+    fn pass_visits(accounts: usize, rounds: usize) -> u64 {
+        let root = std::env::temp_dir().join(format!(
+            "nex-db-pass-work-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (dir, backup, into) = (root.join("db"), root.join("backup"), root.join("into"));
+        let point = {
+            let db = crate::open(&dir).unwrap();
+            let hash = db.auth().hash_password("a long password").unwrap();
+            let ids: Vec<crate::AccountId> = db
+                .commit(|tx| {
+                    (0..accounts)
+                        .map(|n| tx.auth().create_account(&format!("u{n}"), &hash))
+                        .collect()
+                })
+                .unwrap();
+            let point = db.backup(&backup).unwrap().position();
+            let other = db.auth().hash_password("another long password").unwrap();
+            for _ in 0..rounds {
+                db.commit(|tx| {
+                    for id in &ids {
+                        tx.auth().set_password(*id, &other)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let _ = db.backup(&backup).unwrap();
+            point
+        };
+        let _ = crate::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+        // The pass runs on the opening thread.
+        crate::auth::STAGED_VISITS.with(|v| v.set(0));
+        let db = crate::open(&into).unwrap();
+        let visits = crate::auth::STAGED_VISITS.with(std::cell::Cell::get);
+        assert!(!removals_waiting(&into).unwrap());
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+        visits
+    }
+
+    /// A restore's pass stages one update and one epoch raise per account,
+    /// each found without a scan of what it staged before: the ops its
+    /// scans visit stay below the records it applies, however many
+    /// accounts. Counted, not timed, so a slow machine cannot fail it. A
+    /// scan per update visits about the square of the accounts (160,000
+    /// here).
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_pass_visits_what_it_staged_a_bounded_number_of_times() {
+        let (accounts, rounds) = (400, 2);
+        let visits = pass_visits(accounts, rounds);
+        assert!(
+            visits <= (accounts * rounds) as u64,
+            "{visits} ops visited for {} records",
+            accounts * rounds
+        );
+    }
 }

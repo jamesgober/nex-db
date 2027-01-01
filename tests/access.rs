@@ -2020,6 +2020,52 @@ fn test_a_backup_from_before_a_rekey_and_back_is_refused_as_from_before_a_rekey(
     assert!(!verified("bob@example.com"));
 }
 
+/// Later backups into a directory taken in the same key generation are
+/// taken as before: of a database never re-keyed (no key ring in the live
+/// directory or the backup, generation 0), and of one re-keyed before its
+/// first backup. Each restores with every account.
+#[test]
+fn test_later_backups_in_the_same_key_generation_are_taken() {
+    let (first, second) = ([3u8; 32], [4u8; 32]);
+    for rekeyed in [false, true] {
+        let t = TempDir::new(&format!("same-generation-{rekeyed}"));
+        let (dir, backup) = (t.0.join("db"), t.0.join("backup"));
+        let db = Database::builder(&dir)
+            .keys(nex_db::Keys::secret(&mut first.clone()))
+            .open()
+            .unwrap();
+        let key = if rekeyed {
+            db.rekey(nex_db::Keys::secret(&mut second.clone())).unwrap();
+            second
+        } else {
+            first
+        };
+        assert_eq!(dir.join("auth").join("keyring").exists(), rekeyed);
+        let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let _ = db.backup(&backup).unwrap();
+        for name in ["bob@example.com", "cy@example.com"] {
+            let _ = db.auth().sign_up(name, PASSWORD).unwrap();
+            let _ = db.backup(&backup).unwrap();
+        }
+        drop(db);
+        let into = t.0.join("restored");
+        let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Latest).unwrap();
+        let db = Database::builder(&into)
+            .keys(nex_db::Keys::secret(&mut key.clone()))
+            .open()
+            .unwrap();
+        for name in ["ann@example.com", "bob@example.com", "cy@example.com"] {
+            assert!(
+                matches!(
+                    db.auth().verify_password(name, PASSWORD),
+                    Ok(nex_db::PasswordCheck::Verified(_))
+                ),
+                "{rekeyed}: {name}"
+            );
+        }
+    }
+}
+
 /// Thousands of accounts erased one after another while later backups and
 /// re-keys check every slot: an account erased between the read of the
 /// accounts and the read of the key file is not damage. No backup tells of

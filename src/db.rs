@@ -533,9 +533,10 @@ impl Engines {
     /// Unseal every realm with `root`. `undo` for a seal that failed, where
     /// realms may still hold their keys; else a failure seals again the
     /// realms it unsealed, so none holds its keys while the database is
-    /// sealed.
-    fn unseal_with(&self, root: keys::Root, undo: bool) -> Result<()> {
-        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+    /// sealed. `core` is given for an unseal (not an undo): the keys a
+    /// failure drops go with checkpoints held off, as in a seal.
+    fn unseal_with(&self, root: keys::Root, core: Option<&Core>) -> Result<()> {
+        let hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         let done = self
             .local_realms(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))
             .and_then(|()| {
@@ -543,7 +544,12 @@ impl Engines {
                 crate::auth::clear_sealed(&self.dir.join("auth"))
             });
         if let Err(err) = done {
-            if !undo {
+            if let Some(core) = core {
+                // Checkpoints before hosting, the order a checkpoint and a
+                // re-key take them in.
+                drop(hosting);
+                let _held = core.hold_checkpoints();
+                let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = self.local_realms(&mut |engine| {
                     engine.seal_finish();
                     Ok(())
@@ -561,9 +567,12 @@ impl Engines {
 
     /// Unseal: fetch the root key again from its source and check it.
     #[cfg(feature = "auth")]
-    fn unseal(&self) -> Result<()> {
+    fn unseal(&self, core: &Core) -> Result<()> {
         #[cfg(feature = "split-auth")]
         if let Some(channel) = &self.channel {
+            // A failed unseal in the auth process drops the keys it took:
+            // no checkpoint may run there meanwhile.
+            let _held = core.hold_checkpoints();
             crate::auth::split::unseal(channel)?;
             self.sealed.store(false, Ordering::Release);
             return Ok(());
@@ -573,7 +582,10 @@ impl Engines {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        self.unseal_with(keys::root_key(&keys, &self.dir.join("auth"), false)?, false)
+        self.unseal_with(
+            keys::root_key(&keys, &self.dir.join("auth"), false)?,
+            Some(core),
+        )
     }
 
     /// Re-key: a new root key from `keys`, and new encryption keys for
@@ -922,7 +934,7 @@ impl Engines {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         match root {
-            Some(root) => self.unseal_with(root, true),
+            Some(root) => self.unseal_with(root, None),
             // The keys were dropped: the seal took effect.
             None => Ok(()),
         }
@@ -2609,10 +2621,20 @@ impl Database {
             crash_point!();
             self.inner.core.checkpoint(engines, false)?;
             crash_point!();
+            #[cfg(test)]
+            crate::auth::before_seal_finish();
+            // The keys go with checkpoints held off. A checkpoint that
+            // started after the one above still fetches the keys for its
+            // mark and the session checkpoint; finding them gone midway, it
+            // failed and stopped writes.
+            let _held = self.inner.core.hold_checkpoints();
             engines.seal_finish()
         });
         if done.is_err() {
-            // Back to serving auth calls, when the keys are still held.
+            // Back to serving auth calls, when the keys are still held. An
+            // undo in the auth process that fails drops what it fetched:
+            // checkpoints are held off, as for every drop of the keys.
+            let _held = self.inner.core.hold_checkpoints();
             let _ = engines.seal_undo();
         }
         // Observers are told with the seal lock let go: one may seal,
@@ -3193,7 +3215,7 @@ impl Database {
         if crate::backup::removals_waiting(self.path()).unwrap_or(true) {
             engines.set_pass(true);
         }
-        engines.unseal()?;
+        engines.unseal(&self.inner.core)?;
         // With the seal lock let go: the commit below and the event tell
         // observers, and one may seal, unseal, or re-key. A restored
         // database opened sealed applies its removals now.
@@ -3230,6 +3252,8 @@ impl Database {
             .unwrap_or_else(PoisonError::into_inner);
         // A failure to tell counts as removals waiting: the keys go.
         if crate::backup::removals_waiting(self.path()).unwrap_or(true) {
+            // With checkpoints held off, as a seal drops them.
+            let _checkpoints = self.inner.core.hold_checkpoints();
             engines.drop_keys();
         }
         drop(held);
@@ -5096,6 +5120,257 @@ mod tests {
         ));
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Held by the tests that set the checkpoint and seal hooks, which are
+    /// shared by every test in the process.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    static SEAL_HOOKS: Mutex<()> = Mutex::new(());
+
+    /// A checkpoint that starts after a seal's own checkpoint and finds the
+    /// keys held, then pauses before it fetches them for its mark, while the
+    /// seal goes on to drop them. Before 0.9.59 the seal dropped the keys
+    /// under it: the checkpoint failed with `Sealed` and stopped every later
+    /// write. Now the seal waits for it (held up to 2 s here, then let go)
+    /// and drops the keys after: both succeed and writes go on.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_checkpoint_that_found_the_keys_keeps_them_through_a_seal() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const RACING: &str = "nex-test-checkpoint-beside-seal";
+        const SEALING: &str = "nex-test-seal-beside-checkpoint";
+        let _hooks = SEAL_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-seal-race-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = Arc::new(crate::open(&dir).unwrap());
+        let _ = db.auth().sign_up("ann", "a long password").unwrap();
+        let (arrive, arrived) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        // The racing checkpoint stops where it has found the keys, until
+        // the seal has returned or 2 s passed.
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = Some(Arc::new(move |step| {
+            if step == "keyed" && std::thread::current().name() == Some(RACING) {
+                let _ = arrive.send(());
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+        }));
+        // After the seal's checkpoint, once: start the racing checkpoint
+        // and wait until it has found the keys.
+        let racing = Arc::new(Mutex::new(None));
+        let arrived = Mutex::new(Some(arrived));
+        {
+            let racing = Arc::clone(&racing);
+            let db = Arc::downgrade(&db);
+            *crate::auth::BEFORE_SEAL_FINISH.lock().unwrap() = Some(Arc::new(move || {
+                if std::thread::current().name() != Some(SEALING) {
+                    return;
+                }
+                let Some(arrived) = arrived.lock().unwrap().take() else {
+                    return;
+                };
+                let Some(db) = db.upgrade() else {
+                    return;
+                };
+                let handle = std::thread::Builder::new()
+                    .name(RACING.into())
+                    .spawn(move || db.checkpoint_now())
+                    .unwrap();
+                *racing.lock().unwrap() = Some(handle);
+                arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        }
+        let sealed = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name(SEALING.into())
+                .spawn_scoped(scope, || db.seal())
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        *crate::auth::BEFORE_SEAL_FINISH.lock().unwrap() = None;
+        let _ = release.send(());
+        let checkpointed = racing.lock().unwrap().take().unwrap().join().unwrap();
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = None;
+        sealed.unwrap();
+        checkpointed.unwrap();
+        // Writes go on, and the database is sealed.
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/after-the-seal"))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        assert!(db.is_sealed());
+        assert!(matches!(
+            db.auth().sign_up("bob", "a long password"),
+            Err(crate::Error::Sealed)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A checkpoint paused at `step` on its own thread while `meet` runs on
+    /// this one: `meet` gets whether the checkpoint had ended when it
+    /// returned. The checkpoint is let go after `meet`, or after 2 s.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn beside_a_paused_checkpoint<T>(
+        db: &Database,
+        step: &'static str,
+        meet: impl FnOnce(&dyn Fn() -> bool) -> T,
+    ) -> (T, crate::Result<()>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const PAUSED: &str = "nex-test-paused-checkpoint";
+        let _hooks = SEAL_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (arrive, arrived) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let once = AtomicBool::new(false);
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = Some(Arc::new(move |at| {
+            if at == step
+                && std::thread::current().name() == Some(PAUSED)
+                && !once.swap(true, Ordering::AcqRel)
+            {
+                let _ = arrive.send(());
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+        }));
+        let ended = AtomicBool::new(false);
+        let out = std::thread::scope(|scope| {
+            let checkpoint = std::thread::Builder::new()
+                .name(PAUSED.into())
+                .spawn_scoped(scope, || {
+                    let done = db.checkpoint_now();
+                    ended.store(true, Ordering::Release);
+                    done
+                })
+                .unwrap();
+            arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            let met = meet(&|| ended.load(Ordering::Acquire));
+            let _ = release.send(());
+            (met, checkpoint.join().unwrap())
+        });
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = None;
+        out
+    }
+
+    /// A checkpoint that found the database sealed pauses; an unseal runs
+    /// to the end meanwhile (it does not wait), and a session is revoked.
+    /// The checkpoint then finds the keys for the session checkpoint, those
+    /// the unseal installed. Both succeed, writes go on, and after a
+    /// checkpoint that cuts the log and a reopen the revocation holds.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_an_unseal_beside_a_checkpoint_that_found_the_database_sealed() {
+        use crate::{SessionSpec, Validation};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-unseal-beside-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = crate::open(&dir).unwrap();
+        let ann = db.auth().sign_up("ann", "a long password").unwrap();
+        let kept = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let revoked = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let revoked_id = match db.auth().validate(&revoked).unwrap() {
+            Validation::Valid(session) => session.id(),
+            other => panic!("{other:?}"),
+        };
+        db.seal().unwrap();
+        let (ended_first, checkpointed) = beside_a_paused_checkpoint(&db, "sealed", |ended| {
+            db.unseal().unwrap();
+            assert!(db.auth().revoke_session(ann, revoked_id).unwrap());
+            ended()
+        });
+        assert!(!ended_first, "the checkpoint was not held at its step");
+        checkpointed.unwrap();
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/after-the-unseal"))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        drop(db);
+        let db = crate::open(&dir).unwrap();
+        assert!(matches!(
+            db.auth().validate(&kept).unwrap(),
+            Validation::Valid(_)
+        ));
+        assert!(!matches!(
+            db.auth().validate(&revoked).unwrap(),
+            Validation::Valid(_)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A re-key meets a checkpoint that found the keys held and pauses
+    /// before it fetches them: the re-key's switch waits for it (its
+    /// writes hold checkpoints off), so the checkpoint writes its mark and
+    /// session checkpoint under one generation. Both succeed, and the
+    /// database opens with the new key only.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_rekey_waits_for_a_checkpoint_that_found_the_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-rekey-beside-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (old, new) = ([3u8; 32], [4u8; 32]);
+        let db = Database::builder(&dir)
+            .keys(crate::Keys::secret(&mut old.clone()))
+            .open()
+            .unwrap();
+        let _ = db.auth().sign_up("ann", "a long password").unwrap();
+        let (ended_first, checkpointed) = beside_a_paused_checkpoint(&db, "keyed", |ended| {
+            db.rekey(crate::Keys::secret(&mut new.clone())).unwrap();
+            ended()
+        });
+        assert!(
+            ended_first,
+            "the re-key ended while the checkpoint held its keys"
+        );
+        checkpointed.unwrap();
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/after-the-rekey"))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        drop(db);
+        assert!(
+            Database::builder(&dir)
+                .keys(crate::Keys::secret(&mut old.clone()))
+                .open()
+                .is_err()
+        );
+        let db = Database::builder(&dir)
+            .keys(crate::Keys::secret(&mut new.clone()))
+            .open()
+            .unwrap();
+        assert!(matches!(
+            db.auth().verify_password("ann", "a long password").unwrap(),
+            crate::PasswordCheck::Verified(_)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An unseal's save of the session checkpoint and a checkpoint's save

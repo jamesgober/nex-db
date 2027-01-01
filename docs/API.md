@@ -1029,7 +1029,8 @@ What it does not do:
   files until compaction rewrites them, and freed file blocks keep what they
   held until the disk reuses them.
 - A backup taken before a re-key still opens with the previous key, and an
-  incremental backup into its directory is refused: back up into a new one.
+  incremental backup into its directory is refused, also after a re-key
+  back to the key it was taken under: back up into a new one.
   Whoever holds the previous key can still read such a backup.
 - Since 0.9.57 the records that authenticate the files (the state record,
   each account store's state row, the session checkpoint, and a backup's

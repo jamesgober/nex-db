@@ -2234,7 +2234,14 @@ impl Database {
     ///   directory and keep this one until the damage is repaired, since it
     ///   may hold the only good copy of the slot. Since 0.9.59, on a
     ///   restored database opened sealed whose removals made after the
-    ///   restore point are not applied yet: [`unseal`](Self::unseal)
+    #[cfg_attr(
+        feature = "auth",
+        doc = "  restore point are not applied yet: [`unseal`](Self::unseal)"
+    )]
+    #[cfg_attr(
+        not(feature = "auth"),
+        doc = "  restore point are not applied yet: `unseal` (auth builds)"
+    )]
     ///   applies them; nothing was written.
     /// - [`Error::Locked`] when another backup into `to`, or a restore from
     ///   it, is running, from this process or another: the directory was

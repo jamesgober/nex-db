@@ -2024,6 +2024,14 @@ fn test_a_backup_from_before_a_rekey_and_back_is_refused_as_from_before_a_rekey(
 /// taken as before: of a database never re-keyed (no key ring in the live
 /// directory or the backup, generation 0), and of one re-keyed before its
 /// first backup. Each restores with every account.
+///
+/// Directories written by earlier versions are covered by reasoning, not by
+/// a fixture (none pairs a database with its backup): only a re-key moves
+/// the generation a key ring's header names; the other writes of the ring
+/// (retiring the previous keys, a replica's shipment key, a promotion) keep
+/// it, and no ring counts as generation 0, as the state key has it. A
+/// backup from before 0.9.57 holds no record and is refused as before
+/// (`BackupBeforeAuthentication`).
 #[test]
 fn test_later_backups_in_the_same_key_generation_are_taken() {
     let (first, second) = ([3u8; 32], [4u8; 32]);

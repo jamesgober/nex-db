@@ -1969,6 +1969,57 @@ fn test_a_restore_with_a_damaged_slot_gives_no_used_recovery_code_back() {
     assert!(!db.auth().use_recovery_code(ann, &used).unwrap());
 }
 
+/// After a re-key and a re-key back to the first root key, a later backup
+/// into a directory taken before them is refused as one from before a
+/// re-key, the same as after one re-key, not as a failed check. The
+/// directory is left as it was: it restores, and opens with the key it was
+/// taken under; a backup into a new directory is taken.
+#[test]
+fn test_a_backup_from_before_a_rekey_and_back_is_refused_as_from_before_a_rekey() {
+    let t = TempDir::new("rekey-and-back");
+    let (dir, backup) = (t.0.join("db"), t.0.join("backup"));
+    let (first, second) = ([3u8; 32], [4u8; 32]);
+    let db = Database::builder(&dir)
+        .keys(nex_db::Keys::secret(&mut first.clone()))
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+    let _ = db.backup(&backup).unwrap();
+    db.rekey(nex_db::Keys::secret(&mut second.clone())).unwrap();
+    db.rekey(nex_db::Keys::secret(&mut first.clone())).unwrap();
+    let _ = db.auth().sign_up("bob@example.com", PASSWORD).unwrap();
+    let before = std::fs::read(backup.join("AUTH")).ok();
+    let err = db.backup(&backup).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Invalid {
+                field: "backup directory",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("re-key"), "{err}");
+    assert_eq!(std::fs::read(backup.join("AUTH")).ok(), before);
+    let _ = db.backup(t.0.join("new")).unwrap();
+    drop(db);
+    let into = t.0.join("restored");
+    let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Latest).unwrap();
+    let db = Database::builder(&into)
+        .keys(nex_db::Keys::secret(&mut first.clone()))
+        .open()
+        .unwrap();
+    let verified = |name| {
+        matches!(
+            db.auth().verify_password(name, PASSWORD),
+            Ok(nex_db::PasswordCheck::Verified(_))
+        )
+    };
+    assert!(verified("ann@example.com"));
+    assert!(!verified("bob@example.com"));
+}
+
 /// Thousands of accounts erased one after another while later backups and
 /// re-keys check every slot: an account erased between the read of the
 /// accounts and the read of the key file is not damage. No backup tells of

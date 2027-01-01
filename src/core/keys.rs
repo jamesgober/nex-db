@@ -757,6 +757,22 @@ fn ring_header_of(format: u16, generation: u32) -> [u8; RING_HEADER] {
     header
 }
 
+/// The key generation the key ring at `path` names, read from its header
+/// without the key: 0 when there is none (a database never re-keyed). A
+/// re-key moves it on even when it goes back to an earlier root key, which
+/// the key check (of the root key alone) does not tell.
+pub(crate) fn ring_generation(path: &Path) -> Result<u32> {
+    let Some(bytes) = fs::read_optional(path)? else {
+        return Ok(0);
+    };
+    match bytes.get(..RING_HEADER) {
+        Some(header) if &header[..8] == RING_MAGIC => Ok(u32::from_le_bytes([
+            header[10], header[11], header[12], header[13],
+        ])),
+        _ => Err(Error::corrupt("the key ring", 0)),
+    }
+}
+
 /// The key ring in `auth_dir`, opened with `root`: `None` when there is
 /// none (a database never re-keyed).
 ///

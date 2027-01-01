@@ -2043,7 +2043,13 @@ fn another_database() -> Error {
 fn same_keys(to: &Path, key_check: &Path) -> Result<()> {
     let theirs = nfs::read_optional(&under(&to.join(BASE), "auth/key.check"))?;
     let ours = nfs::read_optional(key_check)?;
-    if theirs != ours {
+    // The check names the root key alone; after a re-key back to an
+    // earlier root key only the ring's generation differs, and the
+    // backup's record is under the key of the generation it was taken in.
+    let ring =
+        |auth: &Path| crate::core::keys::ring_generation(&auth.join(crate::core::keys::RING_FILE));
+    let live_auth = key_check.parent().unwrap_or(key_check);
+    if theirs != ours || ring(&under(&to.join(BASE), "auth"))? != ring(live_auth)? {
         return Err(Error::invalid(
             "backup directory",
             "a backup of another database, or from before a re-key: back up into a new directory",

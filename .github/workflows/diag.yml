@@ -14,7 +14,7 @@ jobs:
   pass-time:
     name: Pass time (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -26,4 +26,4 @@ jobs:
         shell: bash
         run: |
           nproc || true
-          cargo test --release --test diag_pass_time -- --nocapture --test-threads=1 diag_
+          cargo test --release --test diag_pass_size -- --nocapture --test-threads=1

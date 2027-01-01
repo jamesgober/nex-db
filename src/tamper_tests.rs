@@ -83,8 +83,8 @@ fn digest_of(dir: &Path, account: AccountId) -> [u8; 32] {
     found.expect("the account's identifier row")
 }
 
-/// Copy a database's files as they are, open or not: what a power cut
-/// leaves.
+/// Copy a closed database's files as they are. An open database renames
+/// and removes files while the copy runs: copy it with [`image_of`].
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -442,7 +442,7 @@ fn test_a_raised_applied_mark_keeps_the_database_closed() {
         db.auth()
             .set_standing(ann, Standing::Banned { reason: 7 }, None)
             .unwrap();
-        copy_dir(&d.0, &copy.0);
+        image_of(&d.0, &copy.0);
         db.position().get()
     };
     edit(&accounts(&copy.0), |lsm| {
@@ -951,7 +951,7 @@ fn test_records_forged_with_a_key_two_generations_back_are_refused_during_a_reke
         // the previous generation's keys (b's) and nothing older.
         db.rekey_switch_only(&crate::Keys::secret(&mut c.clone()))
             .unwrap();
-        copy_dir(&d.0, &d.0.with_extension("cut"));
+        image_of(&d.0, &d.0.with_extension("cut"));
         ann
     };
     let cut = d.0.with_extension("cut");
@@ -2374,7 +2374,7 @@ fn test_an_older_copy_rolled_forward_with_one_record_emptied_opens_as_documented
             .set_standing(ann, Standing::Banned { reason: 7 }, None)
             .unwrap();
         let _ = db.auth().sign_up(CAROL, PASSWORD).unwrap();
-        copy_dir(&d.0.join("core").join("log"), &log.0);
+        image_of(&d.0.join("core").join("log"), &log.0);
         let keys = Path::new("auth").join("account-keys");
         let _ = std::fs::copy(d.0.join(&keys), older.0.join(&keys)).unwrap();
     }
@@ -2724,7 +2724,7 @@ fn test_a_rekey_refuses_an_account_store_changed_while_the_database_runs() {
             std::mem::forget(db);
         }
         let image = Dir(d.0.with_extension("image"));
-        copy_dir(&d.0, &image.0);
+        image_of(&d.0, &image.0);
         assert!(open_with(&image.0, a).is_err(), "rekey {rekey}");
         assert!(open_with(&image.0, b).is_err(), "rekey {rekey}");
     }
@@ -3002,7 +3002,7 @@ fn test_two_rekeys_in_a_row_and_back_to_the_first_secret() {
             let db = open_with(&d.0, a).unwrap();
             let _ = db.auth().sign_up(ANN, PASSWORD).unwrap();
             db.checkpoint_now().unwrap();
-            copy_dir(&d.0, &saved.0);
+            image_of(&d.0, &saved.0);
             db.rekey(crate::Keys::secret(&mut b.clone())).unwrap();
             db.checkpoint_now().unwrap();
             assert!(!db.key_status().unwrap().finishing());

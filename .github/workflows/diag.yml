@@ -1,0 +1,76 @@
+name: Diag
+
+# The seal test run over and over for 55 minutes on the jobs where it
+# failed, and the time of a restore's pass in release builds.
+on:
+  push:
+    branches: ["diag/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  loop:
+    name: Loop (${{ matrix.name }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arm, os: ubuntu-24.04-arm, rust: "1.85", target: "", features: "" }
+          - { name: arm, os: ubuntu-24.04-arm, rust: stable, target: "", features: "" }
+          - { name: musl, os: ubuntu-latest, rust: "1.85", target: x86_64-unknown-linux-musl, features: "--no-default-features --features split-auth,totp,content" }
+          - { name: musl, os: ubuntu-latest, rust: stable, target: x86_64-unknown-linux-musl, features: "--no-default-features --features split-auth,totp,content" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          t=""
+          if [ -n "${{ matrix.target }}" ]; then
+            t="--target ${{ matrix.target }}"
+            export CC=/nonexistent/cc HOST_CC=/nonexistent/cc TARGET_CC=/nonexistent/cc CXX=/nonexistent/cc
+            export CC_x86_64_unknown_linux_musl=/nonexistent/cc CC_x86_64_unknown_linux_gnu=/nonexistent/cc
+          fi
+          cargo test ${{ matrix.features }} $t --test access --no-run --message-format=json \
+            | grep -o '"executable":"[^"]*access-[^"]*"' | sed 's/.*:"//; s/"$//' | tail -1 > bin.txt
+          cat bin.txt
+      - name: Loop
+        shell: bash
+        run: |
+          bin=$(cat bin.txt); n=0; fails=0; t0=$(date +%s)
+          nproc
+          while [ $(( $(date +%s) - t0 )) -lt 3300 ]; do
+            n=$((n + 1))
+            if ! RUST_BACKTRACE=1 "$bin" test_seals_beside_checkpoints_leave_writes_on --exact --nocapture --test-threads=1 > run.log 2>&1; then
+              fails=$((fails + 1))
+              echo "::group::failed run $n"; cat run.log; echo "::endgroup::"
+            fi
+          done
+          echo "runs $n, failed $fails, $(( $(date +%s) - t0 )) s"
+          [ $fails -eq 0 ]
+
+  pass-time:
+    name: Pass time (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Time
+        shell: bash
+        run: |
+          nproc || true
+          cargo test --release --test diag_pass_time -- --nocapture --test-threads=1

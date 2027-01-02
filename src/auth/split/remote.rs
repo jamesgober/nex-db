@@ -56,6 +56,10 @@ pub(crate) struct RemoteAuth {
     reclaimed: AtomicU64,
     /// When the realm's storage events were last asked for, in ms.
     reported: AtomicU64,
+    /// Set while a restored database applies the removals made after its
+    /// restore point: every caller but the pass is answered
+    /// [`Error::Sealed`] here, before anything reaches the auth process.
+    gated: AtomicBool,
 }
 
 impl std::fmt::Debug for RemoteAuth {
@@ -80,6 +84,7 @@ impl RemoteAuth {
             policy: Mutex::new(None),
             reclaimed: AtomicU64::new(0),
             reported: AtomicU64::new(0),
+            gated: AtomicBool::new(false),
         };
         remote.adopt(definition)?;
         Ok(remote)
@@ -110,6 +115,17 @@ impl RemoteAuth {
 
     pub(crate) fn collection(&self) -> u32 {
         self.collection
+    }
+
+    /// Hold every caller but the restore's pass, or let them through again.
+    pub(crate) fn set_gated(&self, on: bool) {
+        self.gated.store(on, Ordering::Release);
+    }
+
+    /// [`Error::Sealed`] while a restore's pass holds the realm, for any
+    /// caller but the pass.
+    pub(crate) fn serving(&self) -> Result<()> {
+        crate::auth::gate(&self.gated)
     }
 
     /// The realm's public key for its audit exports, from the auth process.
@@ -433,6 +449,14 @@ impl Engine for RemoteAuth {
         self.call(op::DURABLE, |_| Ok(()), |r| r.u64()).unwrap_or(0)
     }
 
+    /// As embedded, so an open whose state record is missing gives the same
+    /// error in both modes. False when the auth process cannot be asked:
+    /// the open then stays closed as `Unauthenticated`.
+    fn holds_state(&self) -> bool {
+        self.call(op::HOLDS_STATE, |_| Ok(()), |r| r.u8())
+            .is_ok_and(|held| held != 0)
+    }
+
     /// A mark of 0 when the auth process cannot be asked: below any mark
     /// the record holds, so the open stays closed.
     fn state_fact(&self) -> Option<(u32, crate::core::state::Fact)> {
@@ -601,6 +625,11 @@ impl<'db> RemoteStaged<'db> {
             snapshot: AtomicU64::new(0),
             check_reads: AtomicBool::new(false),
         }
+    }
+
+    /// As [`RemoteAuth::serving`].
+    pub(crate) fn serving(&self) -> Result<()> {
+        self.remote.serving()
     }
 
     pub(crate) fn collection(&self) -> u32 {
@@ -821,7 +850,7 @@ impl<'db> RemoteStaged<'db> {
         &mut self,
         seq: Seq,
         section: &Section<'_>,
-    ) -> Result<Vec<(AccountId, Seq, bool)>> {
+    ) -> Result<crate::auth::Reapplied> {
         self.tx(
             op::REAPPLY,
             |w| {
@@ -832,9 +861,13 @@ impl<'db> RemoteStaged<'db> {
                 w.bytes32(section.body)
             },
             |r| {
-                (0..r.u16()?)
+                let left = (0..r.u16()?)
                     .map(|_| Ok((wire::get_account(r)?, r.u64()?, r.u8()? != 0)))
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?;
+                let removed = (0..r.u16()?)
+                    .map(|_| wire::get_account(r))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((left, removed))
             },
         )
     }

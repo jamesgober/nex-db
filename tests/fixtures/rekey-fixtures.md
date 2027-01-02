@@ -67,3 +67,19 @@ taken right after it.
   `[2; 32]`, the process ends right after the switch) for `-switched`, the
   `checkpoint` step on a copy for `-pass`, and the `finish` step on a copy of
   that for `-pass-finished`.
+
+## Gone back in the middle of a 0.9.57 re-key
+
+`rekey-0.9.57-switched-then-0.9.56` and `-0.9.55`, for `tests/rollback.rs`:
+
+1. Check out `v0.9.57` into a clean directory and apply
+   `rekey-back-0.9.57.patch`. Run
+   `NEX_STEP=switched NEX_DIR=run cargo test --features totp --lib -- --nocapture zz_fixture_step`
+   (Rust 1.101.0): Ann, Bob and two pages under `[1; 32]`, a checkpoint,
+   then the re-key's switch to `[2; 32]` alone, and the process ends.
+2. Copy `run` once for each earlier version. Check out `v0.9.56` or
+   `v0.9.55`, apply `rekey-back-earlier.patch`, and run the `back` step
+   with `NEX_DIR` that copy: opened under `[2; 32]`, Cy and a third page,
+   checkpoints until the re-key has finished (one was enough), and
+   `compact`.
+3. Remove the LOCK files.

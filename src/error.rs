@@ -65,7 +65,9 @@ pub enum Error {
     /// removed. A sync that failed once can pass the next time without the
     /// data it was to make durable, so what the database reported as saved
     /// may not be on disk. Copy the whole directory first, then follow
-    /// `docs/RECOVERY.md`; removing `core/SYNC_FAILED` opens it again.
+    /// `docs/RECOVERY.md`; removing `core/SYNC_FAILED` (and
+    /// `core/SYNC_FAILED.next`, which a crash can leave alone) opens it
+    /// again.
     SyncFailed,
     /// The commit log stops at a damaged record and whole records follow
     /// it (0.9.40). A power cut while a group of commits was being written
@@ -134,8 +136,10 @@ pub enum Error {
         oldest: u64,
     },
     /// The database was written by a newer nex-db, in a format this version
-    /// does not know (0.9.29). The data is not damaged: open it with that
-    /// version or a later one. The database stays closed.
+    /// does not know (0.9.29): its catalog, or from 0.9.59 an auth operation
+    /// in the log (`format` is the operation's number) or the session
+    /// checkpoint. The data is not damaged: open it with that version or a
+    /// later one. The database stays closed.
     NewerFormat {
         /// What is in the newer format.
         what: &'static str,
@@ -255,7 +259,8 @@ pub enum Error {
     /// it), which has not finished: with that version, open the database
     /// under the new key and call `encrypt_content` once (`compact` without
     /// the `content` feature), so that `key_status().finishing()` is false,
-    /// then open it with this one.
+    /// then run [`reauthenticate`](crate::reauthenticate) on it with this
+    /// one, as after any write by an earlier version.
     ///
     /// With `replica` true, the directory is a read replica's whose re-key
     /// has not finished: open it as a replica, which finishes it once its
@@ -375,7 +380,7 @@ impl fmt::Display for Error {
                 "{code}: a write or sync to disk failed while the database was open, so data it \
                  reported as saved may not be on disk; the database stays closed. Copy the whole \
                  database directory before anything else, then follow the recovery steps; remove \
-                 core/SYNC_FAILED to open it again"
+                 core/SYNC_FAILED and core/SYNC_FAILED.next to open it again"
             ),
             Error::LogDamaged { at } => write!(
                 f,
@@ -451,7 +456,8 @@ impl fmt::Display for Error {
                 "{code}: the key ring holds the previous keys of a re-key a version before 0.9.57 \
                  began, which has not finished. With that version, open the database under the \
                  new key and call encrypt_content() once (compact() without the content \
-                 feature), then open it with this one (docs/RECOVERY.md). No data was changed; \
+                 feature), then run nex_db::reauthenticate on it with this one \
+                 (docs/RECOVERY.md). No data was changed; \
                  like any open, this one first finished what a stop left in the log (a torn tail \
                  cut, unsynced bytes written again, its synced mark), removed temporary files and \
                  a stale lock file, and can have completed a key check a stop left unfinished"

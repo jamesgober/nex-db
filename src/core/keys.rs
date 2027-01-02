@@ -485,6 +485,39 @@ fn check(root: &RootKey, auth_dir: &Path) -> Result<Option<KeyRing>> {
     }
 }
 
+/// The key ring's checks at open, before any store opens: one function
+/// for the application process and the auth process, so split auth refuses
+/// what an embedded open refuses (D-338).
+///
+/// - A re-key a version before 0.9.57 began and did not finish (see
+///   [`KeyRing::begun_by_an_earlier_version`]). That version finishes it;
+///   taken over here, the previous keys could go while values still need
+///   them. Refused under `reauthenticate` too.
+/// - A replica's directory whose re-key has not finished: its ring still
+///   holds the previous seal keys. Only a replica opens it
+///   (`opens_replica`), or `reauthenticate`, which makes it a primary's
+///   (`opens_replica` too: it accepts the directory).
+///
+/// # Errors
+///
+/// [`Error::RekeyUnfinished`] for either.
+pub(crate) fn check_ring_at_open(
+    ring: Option<&KeyRing>,
+    new_database: bool,
+    opens_replica: bool,
+) -> Result<()> {
+    let Some(ring) = ring else {
+        return Ok(());
+    };
+    if !new_database && ring.begun_by_an_earlier_version() {
+        return Err(Error::RekeyUnfinished { replica: false });
+    }
+    if !opens_replica && ring.replica {
+        return Err(Error::RekeyUnfinished { replica: true });
+    }
+    Ok(())
+}
+
 /// The keys one realm keeps across re-keys, in the order the auth engine
 /// names them.
 #[derive(Clone)]
@@ -724,6 +757,22 @@ fn ring_header_of(format: u16, generation: u32) -> [u8; RING_HEADER] {
     header
 }
 
+/// The key generation the key ring at `path` names, read from its header
+/// without the key: 0 when there is none (a database never re-keyed). A
+/// re-key moves it on even when it goes back to an earlier root key, which
+/// the key check (of the root key alone) does not tell.
+pub(crate) fn ring_generation(path: &Path) -> Result<u32> {
+    let Some(bytes) = fs::read_optional(path)? else {
+        return Ok(0);
+    };
+    match bytes.get(..RING_HEADER) {
+        Some(header) if &header[..8] == RING_MAGIC => Ok(u32::from_le_bytes([
+            header[10], header[11], header[12], header[13],
+        ])),
+        _ => Err(Error::corrupt("the key ring", 0)),
+    }
+}
+
 /// The key ring in `auth_dir`, opened with `root`: `None` when there is
 /// none (a database never re-keyed).
 ///
@@ -772,6 +821,24 @@ pub(crate) struct Root {
     pub(crate) ring: Option<KeyRing>,
     /// The database id, read from `auth/id` with the key.
     pub(crate) id: DbId,
+}
+
+/// Label of the shipment key a primary's re-key takes from the new root
+/// key (0.9.59). Before the first re-key the root key gives it under the
+/// first label (`replica::KEY_LABEL`), as before.
+pub(crate) const SHIP_LABEL_NEXT: &[u8] = b"nex-db replication stream v2";
+
+/// The shipment keys of a database (see [`Root::ship_keys`]).
+#[derive(Clone)]
+pub(crate) struct ShipKeys {
+    /// The key shipments are written under.
+    pub(crate) current: Zeroizing<[u8; 32]>,
+    /// True when `current` is one a re-key took ([`SHIP_LABEL_NEXT`]):
+    /// shipments under it say so in their version, so that a replica
+    /// without it answers that it needs a re-key.
+    pub(crate) taken_at_rekey: bool,
+    /// The other key a replica takes, if any.
+    pub(crate) next: Option<Zeroizing<[u8; 32]>>,
 }
 
 /// Label of the content root key, derived from the database's root key.
@@ -869,11 +936,29 @@ impl Root {
         }
     }
 
-    /// The shipment key: kept in the ring from the first generation.
+    /// The shipment key: the root key's until the first re-key, then the
+    /// one the ring keeps. Up to 0.9.58 a re-key kept it; since 0.9.59 a
+    /// primary's re-key replaces it with one from the new root key
+    /// ([`SHIP_LABEL_NEXT`]).
     pub(crate) fn ship_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
         match &self.ring {
             Some(ring) => ring.ship.clone(),
             None => self.key.derive(label),
+        }
+    }
+
+    /// The shipment keys a replica takes: the ring's (or the root key's),
+    /// and, after a re-key, the one a primary of 0.9.59 or later re-keyed
+    /// with the same root key uses, when it differs. A shipment under the
+    /// second makes it the ring's ([`KeyRing::ship`]).
+    pub(crate) fn ship_keys(&self, label: &[u8]) -> ShipKeys {
+        let current = self.ship_key(label);
+        let taken = self.ring.as_ref().map(|_| self.key.derive(SHIP_LABEL_NEXT));
+        let taken_at_rekey = taken.as_ref().is_some_and(|t| t[..] == current[..]);
+        ShipKeys {
+            current,
+            taken_at_rekey,
+            next: taken.filter(|_| !taken_at_rekey),
         }
     }
 

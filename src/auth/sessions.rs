@@ -598,6 +598,16 @@ impl SessionTable {
         self.drop_before(w, &mut links, kept);
     }
 
+    /// The session whose token `last` was rotated out ended there, with no
+    /// token replacing it (the commit also signed its account out, or the
+    /// new token found no room): its chain is trimmed as
+    /// [`trim_ended`](Self::trim_ended) trims one, `last` and the two
+    /// before it kept.
+    pub(crate) fn end_rotated(&self, last: [u8; 32]) {
+        let mut w = self.writer();
+        self.trim_ended(&mut w, last);
+    }
+
     /// For a rotated token's `digest`: the live session its rotations lead
     /// to at `now_ms`, if it is still live. Reads the links under their
     /// read lock: only for a token already refused.
@@ -1778,6 +1788,36 @@ mod tests {
             .unwrap();
         table.insert(digest(to), kind, 0).unwrap();
         table.link(digest(from), digest(to), at);
+    }
+
+    /// The limit for a session not bound to a device, as `rotate`'s docs
+    /// state it: a copy of the owner's token rotated twice at once, then once
+    /// more an hour later, takes the owner's token out of the chain, so the
+    /// owner's copy is no longer found as reuse while the session lives.
+    /// Within the hour it still is.
+    #[test]
+    fn test_an_unbound_owners_token_is_found_only_within_the_hour_of_the_last_burst() {
+        let table = table();
+        table.insert(digest(0), month(false), 0).unwrap();
+        rotate_as(&table, month(false), 0, 1, 1_000);
+        rotate_as(&table, month(false), 1, 2, 2_000);
+        assert_eq!(
+            table.reuse_of(&digest(0), 3_000).map(|r| r.current),
+            Some(digest(2))
+        );
+        // A rotation within the hour of the burst keeps it.
+        rotate_as(&table, month(false), 2, 3, 1_000 + ROTATED_RECENT_MS - 1);
+        assert_eq!(
+            table
+                .reuse_of(&digest(0), 1_000 + ROTATED_RECENT_MS)
+                .map(|r| r.current),
+            Some(digest(3))
+        );
+        // The first one an hour after the burst does not.
+        rotate_as(&table, month(false), 3, 4, 2_000 + ROTATED_RECENT_MS);
+        assert_eq!(table.reuse_of(&digest(0), 3 * ROTATED_RECENT_MS), None);
+        assert!(table.get(&digest(0)).is_none());
+        assert!(matches!(table.get(&digest(4)), Some(Slot::Live(_))));
     }
 
     /// A token replaced more than two rotations ago, presented 59 minutes

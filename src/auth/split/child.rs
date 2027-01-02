@@ -125,22 +125,9 @@ impl Host {
         fs::create_dir(&auth_dir)?;
         let lock = crate::auth::lock_auth(&auth_dir)?;
         let root = keys::root_key(&keys, &auth_dir, new_database)?;
-        // A re-key a version before 0.9.57 began and did not finish, as
-        // the application process checks it without split auth (see
-        // `KeyRing::begun_by_an_earlier_version`).
-        if !new_database
-            && root
-                .ring
-                .as_ref()
-                .is_some_and(keys::KeyRing::begun_by_an_earlier_version)
-        {
-            return Err(Error::RekeyUnfinished { replica: false });
-        }
-        // A replica's directory in its own re-key still holds the previous
-        // seal keys: the auth process never opens a replica, nor accepts.
-        if root.ring.as_ref().is_some_and(|ring| ring.replica) {
-            return Err(Error::RekeyUnfinished { replica: true });
-        }
+        // The checks the application process makes without split auth.
+        // The auth process never opens a replica, nor accepts.
+        keys::check_ring_at_open(root.ring.as_ref(), new_database, false)?;
         #[cfg(feature = "content")]
         let content = crate::core::content_keys::ContentRoot::of(&root);
         // Sealed: the key is checked above, then dropped.
@@ -287,6 +274,25 @@ impl Host {
                 .take(),
         );
         Ok(())
+    }
+
+    /// Drop every key from memory, with no checkpoint, mark, or other
+    /// write: the application process's restore pass did not end well and
+    /// a seal could not be written. The next open applies the removals.
+    fn drop_keys(&self) {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sealed.store(true, Ordering::Release);
+        let _ = self.each(&mut |engine| {
+            engine.seal_begin_flag();
+            engine.seal_finish();
+            Ok(())
+        });
+        drop(
+            self.root
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
     }
 
     /// Prepare a re-key of every realm under the root key from `keys`, with
@@ -599,6 +605,10 @@ impl<'h> State<'h> {
             }
             op::SEAL_BEGIN => return self.host.seal_begin(),
             op::SEAL_FINISH => return self.host.seal_finish(),
+            op::DROP_KEYS => {
+                self.host.drop_keys();
+                return Ok(());
+            }
             op::UNSEAL => return self.host.unseal(),
             op::REKEY_READY => {
                 let kind = r.u8()?;
@@ -673,6 +683,7 @@ impl<'h> State<'h> {
             }
             op::DURABLE => w.u64(engine.durable_through()),
             op::STATE_FACT => w.u64(engine.state_fact().map_or(0, |(_, fact)| fact.floor)),
+            op::HOLDS_STATE => w.u8(u8::from(engine.holds_state())),
             op::CHECKPOINT => w.u64(engine.checkpoint(r.u64()?)?),
             op::RECLAIM => engine.reclaim(r.u64()?),
             op::COMPACT => engine.compact()?,
@@ -1051,12 +1062,20 @@ impl<'h> State<'h> {
                 };
                 // The accounts whose change could not be read so far: the
                 // parent refuses the open while any is left at the end.
-                let left = tx.reapply(seq, &section)?;
-                w.u16(u16::try_from(left.len()).map_err(|_| Error::invalid("reply", "too long"))?);
+                // Then those whose second factor was removed again so far
+                // and that no later commit erases: the parent raises an
+                // event for each once every commit is staged.
+                let (left, removed) = tx.reapply(seq, &section)?;
+                let too_long = |_| Error::invalid("reply", "too long");
+                w.u16(u16::try_from(left.len()).map_err(too_long)?);
                 for (account, last, live) in left {
                     wire::put_account(w, account);
                     w.u64(last);
                     w.u8(u8::from(live));
+                }
+                w.u16(u16::try_from(removed.len()).map_err(too_long)?);
+                for account in removed {
+                    wire::put_account(w, account);
                 }
             }
             op::SET_PASSWORD => {

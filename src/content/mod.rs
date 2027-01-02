@@ -167,6 +167,15 @@ const META_PATHS: &[u8] = b"\0meta/paths";
 /// them, or one an older build wrote to, has them written again at open.
 const META_ASSETS: &[u8] = b"\0meta/assets";
 
+/// Where the pass that seals values again stood at the last checkpoint
+/// (since 0.9.59): the generation it seals under (u32), whether its round
+/// had sealed anything (a byte), and the key it goes on from. An open under
+/// that generation goes on from there rather than from the first key.
+/// Written with the checkpoint's flush, after the values it sealed, so a
+/// position on disk never runs ahead of them; gone once a round finds
+/// nothing left. Earlier versions ignore it.
+const META_RESEAL: &[u8] = b"\0meta/reseal";
+
 /// Heads read at a time when a store opens, and listing rows written at a
 /// time when they are built.
 const OPEN_PAGE: usize = 4096;
@@ -537,6 +546,9 @@ pub(crate) struct ContentEngine {
 /// The pass that seals the store's values under the current file key.
 #[derive(Default)]
 struct Sweep {
+    /// The position last written as [`META_RESEAL`], to write it only when
+    /// it moved.
+    saved: Option<Vec<u8>>,
     /// The key the pass goes on from.
     at: Vec<u8>,
     /// The generation the round under way seals under, and whether it has
@@ -545,6 +557,40 @@ struct Sweep {
     found: bool,
     /// The generation a whole round found nothing to seal under.
     clean: Option<u32>,
+}
+
+impl Sweep {
+    /// The pass as the last checkpoint left it ([`META_RESEAL`]), when it
+    /// stood under the store's current generation and that generation is
+    /// not known clean; else from the start.
+    fn resumed(clean: Option<u32>, store: &Store) -> Result<Sweep> {
+        let saved = store.get(META_RESEAL)?;
+        let mut sweep = Sweep {
+            clean,
+            saved: saved.clone(),
+            ..Sweep::default()
+        };
+        let current = store.keys().map(|k| k.generation);
+        if let Some(bytes) = saved.filter(|b| b.len() >= 5) {
+            let generation = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if Some(generation) == current && clean != current {
+                sweep.round = Some(generation);
+                sweep.found = bytes[4] != 0;
+                sweep.at = bytes[5..].to_vec();
+            }
+        }
+        Ok(sweep)
+    }
+
+    /// The position to keep as [`META_RESEAL`]: `None` once no round is
+    /// under way.
+    fn position(&self) -> Option<Vec<u8>> {
+        let generation = self.round?;
+        let mut bytes = generation.to_le_bytes().to_vec();
+        bytes.push(u8::from(self.found));
+        bytes.extend_from_slice(&self.at);
+        Some(bytes)
+    }
 }
 
 /// Batches of the pass one checkpoint runs, at most: about 4,000 values.
@@ -847,6 +893,7 @@ impl ContentEngine {
             store.took_due(due);
         }
         let sealed_on_disk = store.is_sealed();
+        let sweep = Sweep::resumed(clean, &store)?;
         Ok(ContentEngine {
             collection,
             dir: dir.to_path_buf(),
@@ -874,10 +921,7 @@ impl ContentEngine {
             clean_at: AtomicU64::new(if clean.is_some() { 0 } else { u64::MAX }),
             switched: AtomicBool::new(false),
             switched_at: AtomicU64::new(crate::core::state::NOT_SWITCHED),
-            sweep: Mutex::new(Sweep {
-                clean,
-                ..Sweep::default()
-            }),
+            sweep: Mutex::new(sweep),
             resealed: AtomicU64::new(0),
             sealed_on_disk: AtomicBool::new(sealed_on_disk),
         })
@@ -955,6 +999,24 @@ impl ContentEngine {
             }
         }
         Ok(false)
+    }
+
+    /// Write where the pass stands as [`META_RESEAL`] when it moved since
+    /// the last write, in the batch the checkpoint's flush makes durable.
+    fn save_sweep(&self) -> Result<()> {
+        let mut sweep = self.sweep.lock().unwrap_or_else(PoisonError::into_inner);
+        let position = sweep.position();
+        if position == sweep.saved {
+            return Ok(());
+        }
+        let mut batch = Batch::new();
+        match &position {
+            Some(bytes) => batch.put(META_RESEAL, bytes),
+            None => batch.delete(META_RESEAL),
+        }
+        self.store.write(batch)?;
+        sweep.saved = position;
+        Ok(())
     }
 
     /// Seal every value of the store under the current file key now
@@ -1051,6 +1113,18 @@ impl ContentEngine {
         sweep.clean = None;
         sweep.round = None;
         Ok(true)
+    }
+
+    /// Tests only: where the pass stands (as [`META_RESEAL`] keeps it),
+    /// and the row on disk.
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) fn pass_position(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let held = self
+            .sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .position();
+        (held, self.store.get(META_RESEAL).unwrap())
     }
 
     /// Tests only: the pass says it is done, after a flush, and the
@@ -2484,7 +2558,9 @@ impl Engine for ContentEngine {
         }
         // Go on sealing values a conversion or a re-key left, a few
         // thousand at a time; once none is left, record it with this flush.
-        if self.sweep(CHECKPOINT_BATCHES)? && self.store.keys().is_some() {
+        let swept = self.sweep(CHECKPOINT_BATCHES)?;
+        self.save_sweep()?;
+        if swept && self.store.keys().is_some() {
             match self.store.sealed_from() {
                 Some(from) if !self.store.mark_is_current() => self.store.mark_sealed(from)?,
                 None if self.last_plain.load(Ordering::Acquire) <= mark => {
@@ -5010,6 +5086,11 @@ impl Content<'_> {
 
     /// The route at `path` on `site`, or `None`. Only published entities
     /// are routed. Reads memory only and allocates nothing.
+    ///
+    /// A deleted entity's paths resolve as [`RouteKind::Gone`], and a moved
+    /// entity's old path as [`RouteKind::Redirect`], both naming that entity
+    /// ([`RouteEntry::entity`]): only [`RouteKind::Page`] means the entity
+    /// is served at `path`.
     ///
     /// ```no_run
     /// # fn main() -> nex_db::Result<()> {

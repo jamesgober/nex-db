@@ -154,3 +154,61 @@ fn went_back(version: &str) {
     let _ = nex_db::reauthenticate(&into, nex_db::Keys::default()).unwrap();
     everything(&Database::open(&into).unwrap());
 }
+
+/// A re-key 0.9.57 began (Ann, Bob and two pages under `[1; 32]`, then the
+/// switch to `[2; 32]` alone), then an earlier version opened the
+/// directory under the new key: it finished the re-key, and wrote Cy and a
+/// third page. This version takes the directory back through
+/// `reauthenticate` under the new key, with everything both versions wrote,
+/// and the re-key finished; the previous key opens nothing.
+///
+/// `rekey-0.9.57-switched-then-0.9.56` and `-0.9.55` were written by 0.9.57
+/// and then by that version, built from their tags (see
+/// `rekey-fixtures.md`).
+#[test]
+fn test_a_rekey_0_9_57_began_and_0_9_56_finished() {
+    rekey_went_back("0.9.56");
+}
+
+#[test]
+fn test_a_rekey_0_9_57_began_and_0_9_55_finished() {
+    rekey_went_back("0.9.55");
+}
+
+fn rekey_went_back(version: &str) {
+    const PASSWORD: &str = "the account's own password";
+    let dir = TempDir::new(&format!("rekey-back-{version}"));
+    let at = fixture(&dir, &format!("rekey-0.9.57-switched-then-{version}"));
+    let key = |k: u8| nex_db::Keys::secret(&mut [k; 32]);
+    let open = |k: u8| Database::builder(&at).keys(key(k)).open();
+    assert!(matches!(
+        open(2),
+        Err(nex_db::Error::WrittenByOlderVersion { .. })
+    ));
+    assert!(nex_db::reauthenticate(&at, key(1)).is_err());
+    let _ = nex_db::reauthenticate(&at, key(2)).unwrap();
+    let db = open(2).unwrap();
+    for who in ["ann@example.com", "bob@example.com", "cy@example.com"] {
+        assert!(
+            matches!(
+                db.auth().verify_password(who, PASSWORD),
+                Ok(nex_db::PasswordCheck::Verified(_))
+            ),
+            "{who}"
+        );
+    }
+    for page in ["/0/0", "/0/1", "/0/2"] {
+        assert!(
+            db.content()
+                .resolve_draft(DEFAULT_SITE, page)
+                .unwrap()
+                .is_some(),
+            "{page}"
+        );
+    }
+    let status = db.key_status().unwrap();
+    assert_eq!((status.generation(), status.finishing()), (1, false));
+    drop(db);
+    assert!(open(1).is_err());
+    assert!(open(2).is_ok());
+}

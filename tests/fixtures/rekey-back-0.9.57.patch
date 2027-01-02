@@ -1,0 +1,54 @@
+diff --git a/src/db.rs b/src/db.rs
+index cf4cde7..e87944a 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -4693,3 +4693,49 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
++
++// Fixture maker only: a directory in the middle of this version's re-key,
++// for the going-back tests of later versions. One step a process (NEX_STEP).
++#[cfg(all(test, feature = "auth", feature = "content"))]
++mod zz_fixture_back {
++    fn key(k: u8) -> crate::Keys {
++        crate::Keys::secret(&mut [k; 32])
++    }
++    #[test]
++    fn zz_fixture_step() {
++        let dir = std::path::PathBuf::from(std::env::var("NEX_DIR").unwrap());
++        match std::env::var("NEX_STEP").unwrap().as_str() {
++            // Ann, Bob and two pages under [1; 32], a checkpoint, then the
++            // re-key's switch to [2; 32] alone, and the process ends.
++            "switched" => {
++                let db = crate::Database::builder(&dir)
++                    .keys(key(1))
++                    .checkpoint_every(1 << 40)
++                    .open()
++                    .unwrap();
++                for who in ["ann@example.com", "bob@example.com"] {
++                    let _ = db.auth().sign_up(who, "the account's own password").unwrap();
++                }
++                for j in 0..2 {
++                    db.commit(|tx| {
++                        let _ = tx.content().create(
++                            crate::Entity::new("page")
++                                .field("body", "ok words")
++                                .path(format!("/0/{j}")),
++                        )?;
++                        Ok(())
++                    })
++                    .unwrap();
++                }
++                db.checkpoint_now().unwrap();
++                db.rekey_switch_only(&key(2)).unwrap();
++                println!(
++                    "switched: finishing {}",
++                    db.key_status().unwrap().finishing()
++                );
++                std::process::exit(0);
++            }
++            other => panic!("no step {other}"),
++        }
++    }
++}

@@ -517,6 +517,84 @@ impl Observer for Events {
     }
 }
 
+/// A rotation and a sign-out everywhere in one transaction end the
+/// session there: the tokens its rotations replaced go but the last two, as
+/// at any other end, rather than holding an entry each for up to a day.
+/// It keeps as many entries as the same session rotated and signed out in
+/// two commits (where the third is the new token's tombstone): the token
+/// rotated out and the two before it answer as rotated, the older ones as
+/// unknown, as for any session that ended, and none is taken for reuse.
+#[test]
+fn test_a_rotation_signed_out_in_the_same_commit_trims_its_chain() {
+    let dir = TempDir::new("rotate-signed-out");
+    let events = Events::default();
+    let db = Database::builder(&dir.0)
+        .observer(events.clone())
+        .open()
+        .unwrap();
+    let password = db.auth().hash_password(PASSWORD).unwrap();
+    let rotated = Validation::Revoked {
+        reason: RevokeReason::Rotated,
+    };
+    // Ten rotations, then one more and a sign-out everywhere: in one
+    // commit, or in two. Returns every token, the last one rotated out.
+    let run = |who: &str, one_commit: bool| {
+        let account = db.auth().create_account(who, &password).unwrap();
+        let mut tokens = vec![
+            db.auth()
+                .issue_session(account, SessionSpec::web())
+                .unwrap(),
+        ];
+        let base = db.memory().sessions();
+        for _ in 0..10 {
+            let next = db.auth().rotate(tokens.last().unwrap()).unwrap();
+            tokens.push(next);
+        }
+        assert_eq!(db.memory().sessions(), base + 10);
+        if one_commit {
+            db.commit(|tx| {
+                let _ = tx.auth().rotate(tokens.last().unwrap())?;
+                let _ = tx.auth().revoke_all(account)?;
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            let _ = db.auth().rotate(tokens.last().unwrap()).unwrap();
+            let _ = db.auth().revoke_all(account).unwrap();
+        }
+        (base, tokens)
+    };
+    let (base, ann) = run("ann@example.com", true);
+    // The token rotated out and the two before it, as tombstones; the
+    // live session is gone.
+    assert_eq!(db.memory().sessions(), base + 2);
+    let (base, bob) = run("bob@example.com", false);
+    assert_eq!(db.memory().sessions(), base + 2);
+    // Kept: ann's last three; bob's last two and the new token.
+    for (n, (a, b)) in ann.iter().zip(&bob).enumerate() {
+        let answer = |kept| if kept { rotated } else { Validation::Unknown };
+        let last = ann.len() - 1;
+        assert_eq!(
+            db.auth().validate(a).unwrap(),
+            answer(n + 2 >= last),
+            "ann {n}"
+        );
+        assert_eq!(
+            db.auth().validate(b).unwrap(),
+            answer(n + 1 >= last),
+            "bob {n}"
+        );
+    }
+    assert!(
+        !events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SecurityEvent::RotatedTokenReused { .. }))
+    );
+}
+
 /// A session rotated on every request (as after each device proof) holds
 /// itself and the tokens it replaced in the last hour, at most 64: the
 /// sixty-fifth rotation within the hour waits, also after a reopen; a
@@ -2309,4 +2387,154 @@ fn test_api_keys_are_listed_per_account() {
     // Erased: none listed.
     db.auth().erase_account(ann).unwrap();
     assert!(db.auth().api_keys(ann).unwrap().is_empty());
+}
+
+/// A sign-in with a passkey removed after the restore point, tried while
+/// the unseal that removes it again is under way: refused until the pass
+/// ends, and no session of it is left after.
+#[cfg(feature = "passkey")]
+#[test]
+fn test_a_removed_passkey_cannot_sign_in_while_the_pass_runs() {
+    use nex_db::{PasskeyAssertion, RelyingParty};
+    let t = TempDir::new("passkey-window");
+    let (live, backup, into) = (t.0.join("live"), t.0.join("backup"), t.0.join("restored"));
+    let origin = "https://example.com";
+    let rp = RelyingParty::new("example.com", origin);
+    let mut device = passkey_device();
+    let (point, ann) = {
+        let db = Database::open(&live).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let hash = db.auth().hash_password(PASSWORD).unwrap();
+        let others: Vec<_> = (0..300)
+            .map(|n| {
+                db.auth()
+                    .create_account(&format!("u{n}@example.com"), &hash)
+                    .unwrap()
+            })
+            .collect();
+        let id = register_passkey(&db, &rp, origin, &mut device, ann);
+        let point = db.backup(&backup).unwrap().position();
+        for id in &others {
+            let _ = db.auth().revoke_all(*id).unwrap();
+        }
+        assert!(db.auth().remove_passkey(ann, id).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        (point, ann)
+    };
+    let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Position(point)).unwrap();
+    std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+    let db = Database::open(&into).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let token = std::thread::scope(|s| {
+        let thief = s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(challenge) = db.auth().passkey_sign_in() else {
+                    continue;
+                };
+                let (data, client, sig) = device.assert(&challenge, origin, 0x05);
+                let assertion = PasskeyAssertion::new(&device.id, &client, &data, &sig);
+                if let Ok(SignIn::Success { token, .. }) =
+                    db.auth()
+                        .verify_passkey(&rp, &assertion, SessionSpec::web())
+                {
+                    return Some(token);
+                }
+            }
+            None
+        });
+        db.unseal().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        thief.join().unwrap()
+    });
+    assert!(db.auth().passkeys(ann).unwrap().is_empty());
+    assert!(token.is_none(), "signed in during the pass");
+}
+
+#[cfg(feature = "passkey")]
+fn passkey_device() -> Authenticator {
+    Authenticator::new("example.com")
+}
+
+#[cfg(feature = "passkey")]
+fn register_passkey(
+    db: &Database,
+    rp: &nex_db::RelyingParty,
+    origin: &str,
+    device: &mut Authenticator,
+    account: nex_db::AccountId,
+) -> nex_db::PasskeyId {
+    let challenge = db.auth().passkey_registration(account).unwrap();
+    let (data, client) = device.register(&challenge, origin);
+    db.auth()
+        .add_passkey(
+            account,
+            rp,
+            &nex_db::PasskeyRegistration::new(&client, &data),
+        )
+        .unwrap()
+}
+
+/// A passkey removed after the restore point whose row is damaged in one
+/// byte, or whose index row is missing: the open is not refused, and the
+/// passkey is gone.
+#[cfg(feature = "passkey")]
+#[test]
+fn test_no_byte_of_a_removed_passkeys_row_stops_the_open() {
+    let mut bad = Vec::new();
+    for at in 0..10usize {
+        let t = TempDir::new("passkey-byte");
+        let (live, backup, into) = (t.0.join("live"), t.0.join("backup"), t.0.join("restored"));
+        let origin = "https://example.com";
+        let rp = nex_db::RelyingParty::new("example.com", origin);
+        let mut device = passkey_device();
+        let (point, ann) = {
+            let db = Database::open(&live).unwrap();
+            let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+            let id = register_passkey(&db, &rp, origin, &mut device, ann);
+            db.compact().unwrap();
+            let point = db.backup(&backup).unwrap().position();
+            assert!(db.auth().remove_passkey(ann, id).unwrap());
+            let _ = db.backup(&backup).unwrap();
+            (point, ann)
+        };
+        let _ = nex_db::restore(&backup, &into, nex_db::RestorePoint::Position(point)).unwrap();
+        {
+            let store = lsm_db::Lsm::open(into.join("auth").join("accounts")).unwrap();
+            let rows: Vec<(Vec<u8>, Vec<u8>)> =
+                store.scan(vec![0u8]..vec![0xffu8]).unwrap().collect();
+            if at == 9 {
+                let (key, _) = rows
+                    .into_iter()
+                    .find(|(k, _)| k.get(4) == Some(&b'W'))
+                    .unwrap();
+                store.delete(key).unwrap();
+            } else {
+                let (key, mut value) = rows
+                    .into_iter()
+                    .find(|(k, _)| k.get(4) == Some(&b'w'))
+                    .unwrap();
+                value[at] ^= 1;
+                store.put(key, value).unwrap();
+            }
+            store.flush().unwrap();
+        }
+        let accepted = nex_db::reauthenticate(&into, nex_db::Keys::default());
+        let said = match Database::open(&into) {
+            Ok(db) => {
+                if !db.auth().passkeys(ann).unwrap().is_empty() {
+                    bad.push(at);
+                }
+                format!(
+                    "opens, passkeys {:?}",
+                    db.auth().passkeys(ann).map(|p| p.len())
+                )
+            }
+            Err(e) => {
+                bad.push(at);
+                format!("REFUSED {e}")
+            }
+        };
+        eprintln!("{at}: accepted {:?}; {said}", accepted.map(|_| ()));
+    }
+    assert!(bad.is_empty(), "{bad:?}");
 }

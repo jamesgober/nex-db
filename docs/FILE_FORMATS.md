@@ -72,10 +72,13 @@ Three more entries can appear:
 
 - `core/SYNC_FAILED` (0.9.40): left when a write or sync to disk failed
   while the database was open. It holds a short text note; only its
-  presence counts. An open that finds it fails with `Error::SyncFailed`
-  until it is removed (see `RECOVERY.md`).
+  presence counts. An open that finds it, or `core/SYNC_FAILED.next` alone
+  (a crash between its two renames), fails with `Error::SyncFailed` until
+  it is removed (see `RECOVERY.md`).
 - `core/reapply/` (0.5): a restored database holds it until it first
-  opens: see [Backups](#backups).
+  opens (or, opened sealed, until its unseal): see [Backups](#backups).
+  `core/reapply/DONE` (0.9.59) marks it applied; `core/reapply.done/`
+  (0.9.59) is the folder renamed for its removal. Neither is read.
 - Value files (0.9.44): once the catalog holds feature bit 5 (value files),
   each content store (`content/store/`, `content/spaces/<id>/store/`) opens
   with lsm-db's value files. Each value of 8 KiB or more, as stored
@@ -241,7 +244,11 @@ XChaCha20-Poly1305 under `keyed BLAKE3(root key, "nex-db 2026 key ring")`,
 the first 14 bytes as associated data. The plaintext:
 
 ```text
-shipment key [32]         as derived from the first root key
+shipment key [32]         as derived from the first root key; since
+                          0.9.59 a primary's re-key writes the one it
+                          takes from the new root key (see "Replica
+                          shipments"), and a replica the one its primary
+                          uses
 realm count u16           at most 64
 realm count times:        collection u32, then the realm's nine lasting keys
                           [32] each, in this order: token digest,
@@ -788,7 +795,27 @@ differs).
 A restore writes the archived records up to its point as the new log, and
 the records after it of the priority class into `core/reapply/` (a wal-db
 log of whole records). The first open applies their revocations again in
-one commit and then removes the directory.
+one commit and then removes the directory. Since 0.9.59 the removal is in
+steps: once that commit is synced, the file `DONE` (a short text note;
+only its presence counts) is written into `core/reapply/` and synced, with
+the directory synced where the system can, before anyone is served. A
+`core/reapply/` holding `DONE` is never read again: it is renamed to
+`core/reapply.done/`, `core/` is synced, and that directory is removed.
+An open (for a database opened sealed, its unseal) finishes a removal a
+stop or a held file left: it removes `core/reapply.done/` and renames a
+`core/reapply/` that holds `DONE`.
+0.9.58 and earlier know neither name: they ignore `core/reapply.done/`,
+and read a `core/reapply/` holding `DONE` as removals waiting (wal-db
+lists only segment files), so they would apply its records again. Before
+going back, open the database once with 0.9.59, unsealed, and close it.
+A `core/reapply.done/` still there after that may be deleted at any time.
+A `core/reapply/` that holds `DONE` is renamed to `core/reapply.done/`
+(delete a `core/reapply.done/` that is there first, or the rename is
+refused), never deleted in place: a deletion that stops part way can
+remove `DONE` first and leave records that would be applied again. While
+another program holds one of its files the rename is refused and nothing
+changes. A `core/reapply/`
+without `DONE` is never removed by hand.
 
 ## Replica shipments
 
@@ -798,7 +825,8 @@ not a file nex-db keeps; the application carries the bytes.
 
 ```text
 magic "NXDBSHIP" [8]
-version u16               2 (1 before 0.9.49)
+version u16               2 (1 before 0.9.49), or 3 under a shipment
+                          key a re-key took (0.9.59), the same layout
 shipment id [16]          random, new for each shipment
 frames, one after another:
     length u32            of what follows: nonce, ciphertext, and tag
@@ -811,7 +839,14 @@ Each frame is XChaCha20-Poly1305 under the shipment key, with associated
 data the 26 bytes before the frames and the frame's number (`u64`, from 0).
 The shipment key is `keyed BLAKE3(root key, "nex-db replication stream
 v1")`; once a database has been re-keyed it is the one `auth/keyring`
-holds, so it does not change with the root key. A frame's length is at
+holds. Up to 0.9.58 a re-key kept it. Since 0.9.59 a primary's re-key
+writes `keyed BLAKE3(new root key, "nex-db replication stream v2")` there,
+and shipments under it are version 3: a replica that cannot open frame 0 of
+a version 3 shipment answers `KeyUnavailable` (it needs the same re-key),
+of a version 2 shipment `Invalid` (another database). A re-keyed replica
+opens frame 0 under the key its ring holds and, if that fails, under the
+"v2" key of its own root key; the first shipment that opens under the
+second writes it to the ring in place of the first. A frame's length is at
 least 40 and at most 16 MiB plus 40.
 
 Frame 0's plaintext is `after u64` (the position the shipment continues

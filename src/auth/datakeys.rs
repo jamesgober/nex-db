@@ -2067,6 +2067,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A re-key's switch cut inside its rename over the file, where that
+    /// takes two steps: the file removed, the copy not yet renamed. The open
+    /// under the new generation takes the copy, and every key reads back.
+    #[test]
+    fn test_a_rekeys_copy_is_taken_when_the_switch_lost_the_files_name() {
+        let dir = reseal_dir("rekeyed-lost-name");
+        let path = dir.join("account-keys");
+        let ann = AccountId::from_bytes([1; 16]);
+        let next = SlotKeys {
+            generation: 1,
+            current: Zeroizing::new([7; 32]),
+            retiring: None,
+        };
+        let made = {
+            let keys = DataKeys::open(&path, slot_keys(3)).unwrap();
+            let made = keys.get_or_make(ann, 5).unwrap();
+            keys.write_rekeyed(1, &[7; 32]).unwrap();
+            keys.finish_rekeyed().unwrap();
+            made
+        };
+        std::fs::remove_file(&path).unwrap();
+        let keys = DataKeys::open(&path, next).unwrap();
+        assert!(!path.with_extension(REKEYED).exists());
+        assert_eq!(keys.generation(), 1);
+        assert_eq!(*keys.get(ann).unwrap().unwrap(), *made);
+        drop(keys);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn reseal_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "nex-db-datakeys-{name}-{}-{}",

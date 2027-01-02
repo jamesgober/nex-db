@@ -56,13 +56,21 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match disk::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            run_hook(&AFTER_READ_MISS);
             let next = next_of(path);
             match disk::rename(&next, path) {
                 Ok(()) => {
                     sync_dir(parent(path)).map_err(err)?;
                     disk::read(path).map(Some).map_err(err)
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                // No `.next` either, or a write under way took it to the
+                // file's name since the first read: read once more.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match disk::read(path) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(err(e)),
+                },
                 Err(e) => Err(err(e)),
             }
         }
@@ -302,28 +310,114 @@ fn parent(path: &Path) -> &Path {
 /// rename over `path` is not one step (FAT and exFAT remove the old file
 /// first) and a crash leaves the new file alone, [`read_optional`] takes it.
 /// Read these files only through [`read_optional`].
+///
+/// A `.next` left alone that way is given the file's name first, as
+/// [`read_optional`] does: the rename to `.next` replaces what is there, and
+/// where that too is two steps, a crash between them would otherwise take
+/// the only copy and leave the new one under its temporary name. Cost: one
+/// look-up of the name per write.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let next = next_of(path);
     let mut tmp = None;
+    let mut changed = false;
     let mut write = || -> io::Result<()> {
+        // Must stay before the rename to `.next`.
+        put_next_in_place(path)?;
         let name = tmp.insert(temp_name(path)?);
         let mut file = create_new(name)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         crash_point!();
+        #[cfg(test)]
+        cut_rename_if_asked(&next)?;
         disk::rename(&*name, &next)?;
         crash_point!();
-        disk::rename(&next, path)?;
+        #[cfg(test)]
+        run_hook(&BETWEEN_RENAMES);
+        match disk::rename(&next, path) {
+            Ok(()) => {}
+            // A read that found no file took the `.next` to the file's
+            // name itself (`read_optional`): done, when it holds these
+            // bytes, once the name is flushed as below. The writers of one
+            // file take turns, so other bytes there were written from
+            // outside the database.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match disk::read(path) {
+                Ok(held) if held == bytes => {}
+                Ok(_) => {
+                    changed = true;
+                    return Err(e);
+                }
+                Err(_) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
         sync_dir(parent(path))
     };
-    write().map_err(|e| {
+    let result = write();
+    if changed {
+        return Err(Error::corrupt(
+            "a database file (written from outside the database while it was replaced)",
+            0,
+        ));
+    }
+    result.map_err(|e| {
         // Never past the rename to `.next`: then the name is gone.
         if let Some(tmp) = &tmp {
             let _ = disk::remove_file(tmp);
         }
         Error::storage("replacing a database file", e)
     })
+}
+
+/// Give a `.next` that has no file beside it under `path` the file's name
+/// (see [`write_atomic`]); nothing when the file is there or no `.next` is.
+fn put_next_in_place(path: &Path) -> io::Result<()> {
+    if disk::exists(path)? {
+        return Ok(());
+    }
+    match disk::rename(next_of(path), path) {
+        Ok(()) => sync_dir(parent(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Tests only: a hook run once by a file operation on this thread.
+#[cfg(test)]
+type Hook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: called by `write_atomic` on this thread between its
+    /// rename to the `.next` name and its rename to the file's own name.
+    static BETWEEN_RENAMES: Hook = const { std::cell::RefCell::new(None) };
+    /// Tests only: called by `read_optional` on this thread once it found
+    /// no file, before it looks for a `.next`.
+    static AFTER_READ_MISS: Hook = const { std::cell::RefCell::new(None) };
+    /// Whether the next rename to a `.next` name on this thread stops
+    /// halfway, as a two-step rename cut by a crash: the file it replaces
+    /// removed, the new one not renamed.
+    static CUT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: run the hook in `cell` once, if set (taken while it runs,
+/// so a hook that reads or writes does not call itself).
+#[cfg(test)]
+fn run_hook(cell: &'static std::thread::LocalKey<Hook>) {
+    let hook = cell.with(std::cell::RefCell::take);
+    if let Some(mut hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn cut_rename_if_asked(next: &Path) -> io::Result<()> {
+    if CUT_RENAME.with(|cut| cut.replace(false)) {
+        let _ = disk::remove_file(next);
+        return Err(io::Error::other("the rename stopped halfway"));
+    }
+    Ok(())
 }
 
 /// Make a rename in `dir` durable. Windows offers no way to open a directory
@@ -437,17 +531,23 @@ pub(crate) fn mark_sync_failed(database: &Path) {
     );
 }
 
-/// True when [`mark_sync_failed`] marked the database in `database`.
+/// True when [`mark_sync_failed`] marked the database in `database`: the
+/// mark under its own name, or under its `.next` name alone, where a stop
+/// between the two renames of [`write_atomic`] leaves it.
 ///
 /// # Errors
 ///
 /// [`Error::Storage`] when the mark cannot be looked for.
 pub(crate) fn sync_failed_marked(database: &Path) -> Result<bool> {
-    match disk::metadata(database.join("core").join(SYNC_FAILED)) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(Error::storage("looking for a failed sync's mark", e)),
+    let mark = database.join("core").join(SYNC_FAILED);
+    for path in [next_of(&mark), mark] {
+        match disk::metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::storage("looking for a failed sync's mark", e)),
+        }
     }
+    Ok(false)
 }
 
 /// The database directory a store directory is in: the nearest directory
@@ -848,6 +948,71 @@ mod tests {
         dir
     }
 
+    /// A read that finds no file while a write is between its two renames
+    /// takes the `.next` to the file's name; the write still succeeds, and
+    /// both see the new file. (The sealed mark is written while backups
+    /// look for it.)
+    #[test]
+    fn test_a_read_between_a_writes_renames_leaves_the_write_done() {
+        let dir = temp_dir("read-between");
+        let path = dir.join("mark");
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (seen, path) = (seen.clone(), path.clone());
+            BETWEEN_RENAMES.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    *seen.borrow_mut() = Some(read_optional(&path).unwrap());
+                }));
+            });
+        }
+        write_atomic(&path, b"sealed\n").unwrap();
+        assert_eq!(seen.take(), Some(Some(b"sealed\n".to_vec())));
+        assert_eq!(read_optional(&path).unwrap(), Some(b"sealed\n".to_vec()));
+        assert!(!next_of(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `.next` taken away and other bytes put under the file's name
+    /// between a write's two renames (from outside the database, as the
+    /// writers of one file take turns) fail the write as a file that failed
+    /// a check, not as a failed disk.
+    #[test]
+    fn test_a_write_whose_file_was_replaced_from_outside_midway_says_so() {
+        let dir = temp_dir("replaced-midway");
+        let path = dir.join("mark");
+        {
+            let path = path.clone();
+            BETWEEN_RENAMES.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let _ = disk::remove_file(next_of(&path));
+                    disk::write(&path, b"other").unwrap();
+                }));
+            });
+        }
+        let err = write_atomic(&path, b"sealed\n").unwrap_err();
+        assert!(matches!(err, Error::Unreadable { .. }), "{err:?}");
+        assert!(!err.to_string().contains("Check the disk"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A read that found no file, and then no `.next` because a write put
+    /// it in place meanwhile, reads the file rather than answer none.
+    #[test]
+    fn test_a_read_that_missed_a_file_written_meanwhile_reads_it() {
+        let dir = temp_dir("read-missed");
+        let path = dir.join("mark");
+        {
+            let path = path.clone();
+            AFTER_READ_MISS.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    write_atomic(&path, b"sealed\n").unwrap();
+                }));
+            });
+        }
+        assert_eq!(read_optional(&path).unwrap(), Some(b"sealed\n".to_vec()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_write_atomic_replaces_contents() {
         let dir = temp_dir("atomic");
@@ -1056,6 +1221,27 @@ mod tests {
         // Written again from there as usual.
         write_atomic(&path, b"three").unwrap();
         assert_eq!(read_optional(&path).unwrap().unwrap(), b"three");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write to a file whose name a crash took, leaving its copy under
+    /// `.next` alone, never takes that copy, even when its own rename to
+    /// `.next` stops halfway.
+    #[test]
+    fn test_a_write_after_a_lost_name_keeps_the_copy_under_next() {
+        let dir = temp_dir("lost-name-write");
+        let path = dir.join("catalog.ckpt");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        fs::rename(&path, next_of(&path)).unwrap();
+        CUT_RENAME.with(|cut| cut.set(true));
+        assert!(write_atomic(&path, b"three").is_err());
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"two");
+        // And written from there as usual.
+        fs::rename(&path, next_of(&path)).unwrap();
+        write_atomic(&path, b"three").unwrap();
+        assert_eq!(read_optional(&path).unwrap().unwrap(), b"three");
+        assert!(!next_of(&path).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

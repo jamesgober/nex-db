@@ -169,6 +169,11 @@ const DEVICE_REMOVED: u8 = 2;
 /// Issue a session bound to a device: what [`OP_ISSUE_SESSION_AT_EPOCH`]
 /// carries, then device [16] and every_ms u64. Only bound sessions use it.
 const OP_ISSUE_BOUND_SESSION: u8 = 21;
+/// The highest auth operation this version knows: a section holding a
+/// higher one was written by a newer version, and is refused as
+/// [`Error::NewerFormat`], not as damage (0.9.59). Sections are sealed, so
+/// only a writer holding the keys put it there.
+const OP_LAST: u8 = OP_ISSUE_BOUND_SESSION;
 /// Most devices one account binds.
 #[cfg(feature = "device")]
 const MAX_DEVICES: usize = 32;
@@ -293,6 +298,9 @@ const SESSIONS_FORMAT: u16 = 2;
 const SESSIONS_FORMAT_BOUND: u16 = 3;
 /// The session checkpoint before it held lock-outs (0.1 to 0.7).
 const SESSIONS_FORMAT_1: u16 = 1;
+/// The highest session checkpoint format this version knows: a higher one
+/// was written by a newer version ([`Error::NewerFormat`], 0.9.59).
+const SESSIONS_FORMAT_LAST: u16 = SESSIONS_FORMAT_BOUND;
 
 /// Slot kinds in the session checkpoint.
 const SLOT_LIVE: u8 = 1;
@@ -705,6 +713,43 @@ fn before_save() {
     }
 }
 
+/// Tests only: called by a seal after its checkpoint, before it holds
+/// checkpoints off and drops the keys.
+#[cfg(test)]
+pub(crate) static BEFORE_SEAL_FINISH: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn before_seal_finish() {
+    let hook = BEFORE_SEAL_FINISH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Tests only: called by a realm's checkpoint once it has looked at the
+/// seal, with `"keyed"` when it found the keys held (before it fetches them
+/// for the mark) or `"sealed"` when it found none.
+#[cfg(test)]
+pub(crate) static CHECKPOINT_STEP: Mutex<Option<StepHook>> = Mutex::new(None);
+
+/// Tests only: what [`CHECKPOINT_STEP`] holds.
+#[cfg(test)]
+pub(crate) type StepHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+fn checkpoint_step(step: &str) {
+    let hook = CHECKPOINT_STEP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook(step);
+    }
+}
+
 /// What only the root key opens: the realm's keys, its accounts' data keys,
 /// and its audit chain. Dropped whole when the database is sealed, and every
 /// key is wiped when the last holder lets go.
@@ -960,6 +1005,66 @@ fn session_id_of(unsealed: &Unsealed, digest: &[u8; 32]) -> SessionId {
 /// writes every stripe.
 const KEY_STRIPES: usize = 32;
 
+thread_local! {
+    /// Above zero on the thread applying a restore's removals
+    /// ([`PassScope`]).
+    static IN_PASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held by the thread that applies the removals a restore kept aside: its
+/// calls pass the gate every other caller meets until the pass has ended
+/// well ([`AuthEngine::gated`]).
+pub(crate) struct PassScope {
+    was: usize,
+}
+
+impl PassScope {
+    /// Enter the pass on this thread.
+    pub(crate) fn enter() -> PassScope {
+        let was = IN_PASS.with(|c| c.replace(c.get() + 1));
+        PassScope { was }
+    }
+
+    /// Leave it while an observer is told: an observer is any other
+    /// caller, even on the pass's thread.
+    pub(crate) fn suspend() -> PassScope {
+        let was = IN_PASS.with(|c| c.replace(0));
+        PassScope { was }
+    }
+}
+
+impl Drop for PassScope {
+    fn drop(&mut self) {
+        IN_PASS.with(|c| c.set(self.was));
+    }
+}
+
+/// [`Error::Sealed`] while `gated` is set, unless this thread runs the pass.
+pub(crate) fn gate(gated: &AtomicBool) -> Result<()> {
+    if gated.load(Ordering::Acquire) && IN_PASS.with(std::cell::Cell::get) == 0 {
+        return Err(Error::Sealed);
+    }
+    #[cfg(test)]
+    past_gate();
+    Ok(())
+}
+
+/// Tests only: called by each call the gate lets through, before it reads
+/// any key.
+#[cfg(test)]
+pub(crate) static PAST_GATE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn past_gate() {
+    let hook = PAST_GATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// The stripe each new thread takes next.
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1137,6 +1242,11 @@ pub(crate) struct AuthEngine {
     /// Set from the start of a seal to the end of an unseal: auth commits
     /// are refused.
     sealing: AtomicBool,
+    /// Set while a restored database applies the removals made after its
+    /// restore point: every call through [`Auth`], [`AuthRead`], and
+    /// [`AuthTx`] answers [`Error::Sealed`], except the pass's own
+    /// ([`PassScope`]). Checkpoints and the commit path are not held.
+    gated: AtomicBool,
     /// Transactions with an auth part on this realm: a seal waits for them.
     in_flight: InFlight,
     /// Whether the session checkpoint was read into the tables: not yet,
@@ -1309,6 +1419,7 @@ impl AuthEngine {
         };
         let engine = AuthEngine {
             unreadable: Mutex::default(),
+            gated: AtomicBool::new(false),
             collection,
             dir: dir.to_path_buf(),
             sessions_file,
@@ -1468,6 +1579,18 @@ impl AuthEngine {
     /// hot paths. `f` must not call back into the engine.
     fn with_keys<T>(&self, f: impl FnOnce(&Unsealed) -> T) -> Result<T> {
         self.unsealed.with(f).ok_or(Error::Sealed)
+    }
+
+    /// Hold every caller but the restore's pass ([`PassScope`]), or let
+    /// them through again.
+    pub(crate) fn set_gated(&self, on: bool) {
+        self.gated.store(on, Ordering::Release);
+    }
+
+    /// [`Error::Sealed`] while a restore's pass holds the realm, for any
+    /// caller but the pass.
+    pub(crate) fn serving(&self) -> Result<()> {
+        gate(&self.gated)
     }
 
     /// Start a seal: refuse auth commits from now on.
@@ -3622,6 +3745,15 @@ impl AuthSlot {
         self.get().collection()
     }
 
+    /// Hold every caller but a restore's pass, or let them through again.
+    pub(crate) fn set_gated(&self, on: bool) {
+        match self {
+            AuthSlot::Local(engine) => engine.set_gated(on),
+            #[cfg(feature = "split-auth")]
+            AuthSlot::Remote(remote) => remote.set_gated(on),
+        }
+    }
+
     /// The engine, when it runs in this process.
     pub(crate) fn local(&self) -> Option<&AuthEngine> {
         match self {
@@ -3663,8 +3795,19 @@ impl AuthRef<'_> {
         }
     }
 
+    /// [`Error::Sealed`] while a restore's pass holds the realm, for any
+    /// caller but the pass. Every call below checks it first.
+    pub(crate) fn serving(self) -> Result<()> {
+        match self {
+            AuthRef::Local(engine) => engine.serving(),
+            #[cfg(feature = "split-auth")]
+            AuthRef::Remote(remote) => remote.serving(),
+        }
+    }
+
     /// The validation, and whether the token was a decoy.
     fn validate(self, token: &str) -> Result<(Validation, bool)> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.validate_checked(token),
             #[cfg(feature = "split-auth")]
@@ -3673,6 +3816,7 @@ impl AuthRef<'_> {
     }
 
     fn hash_password(self, password: &str) -> Result<HashedPassword> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.hash_password(password),
             #[cfg(feature = "split-auth")]
@@ -3681,6 +3825,7 @@ impl AuthRef<'_> {
     }
 
     fn check(self, identifier: &str, password: &str) -> Result<Checked> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.check(identifier, password),
             #[cfg(feature = "split-auth")]
@@ -3689,6 +3834,7 @@ impl AuthRef<'_> {
     }
 
     fn clear_failures(self, key: [u8; 16]) -> Result<()> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => {
                 engine.clear_failures(key);
@@ -3700,6 +3846,7 @@ impl AuthRef<'_> {
     }
 
     fn count_failure(self, key: [u8; 16], now: u64) -> Result<Option<u64>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => Ok(engine.count_failure(key, now)),
             #[cfg(feature = "split-auth")]
@@ -3709,6 +3856,7 @@ impl AuthRef<'_> {
 
     #[cfg(feature = "totp")]
     fn locked_until(self, key: [u8; 16], now: u64) -> Result<Option<u64>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => Ok(engine.locked_until(key, now)),
             #[cfg(feature = "split-auth")]
@@ -3717,6 +3865,7 @@ impl AuthRef<'_> {
     }
 
     fn needs_second_factor(self, account: AccountId) -> Result<bool> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.needs_second_factor(account),
             #[cfg(feature = "split-auth")]
@@ -3725,6 +3874,7 @@ impl AuthRef<'_> {
     }
 
     fn account_view(self, account: AccountId, at: Option<Seq>) -> Result<Option<AccountView>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.account_view(account, at),
             #[cfg(feature = "split-auth")]
@@ -3733,6 +3883,7 @@ impl AuthRef<'_> {
     }
 
     fn account_named(self, identifier: &str) -> Result<Option<AccountId>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.account_named(identifier),
             #[cfg(feature = "split-auth")]
@@ -3741,6 +3892,7 @@ impl AuthRef<'_> {
     }
 
     fn account_external(self, provider: &str, subject: &str) -> Result<Option<AccountId>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.account_external(provider, subject),
             #[cfg(feature = "split-auth")]
@@ -3749,6 +3901,7 @@ impl AuthRef<'_> {
     }
 
     fn sessions(self, account: AccountId) -> Result<Vec<types::SessionInfo>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.session_list(account),
             #[cfg(feature = "split-auth")]
@@ -3757,6 +3910,7 @@ impl AuthRef<'_> {
     }
 
     fn api_key_check(self, text: &str) -> Result<keys::ApiKeyCheck> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.api_key_check(text),
             #[cfg(feature = "split-auth")]
@@ -3765,6 +3919,7 @@ impl AuthRef<'_> {
     }
 
     fn api_keys(self, account: AccountId) -> Result<Vec<keys::ApiKeyInfo>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.api_key_list(account),
             #[cfg(feature = "split-auth")]
@@ -3774,6 +3929,7 @@ impl AuthRef<'_> {
 
     #[cfg(feature = "passkey")]
     fn passkeys(self, account: AccountId) -> Result<Vec<passkey::PasskeyInfo>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.passkey_list(account),
             #[cfg(feature = "split-auth")]
@@ -3783,6 +3939,7 @@ impl AuthRef<'_> {
 
     #[cfg(feature = "device")]
     fn devices(self, account: AccountId) -> Result<Vec<device::DeviceInfo>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.device_list(account),
             #[cfg(feature = "split-auth")]
@@ -3793,6 +3950,7 @@ impl AuthRef<'_> {
     /// A device challenge, and whether the token was a decoy.
     #[cfg(feature = "device")]
     fn device_challenge(self, token: &str) -> Result<(Option<device::DeviceChallenge>, bool)> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.device_challenge(token),
             #[cfg(feature = "split-auth")]
@@ -3808,6 +3966,7 @@ impl AuthRef<'_> {
         challenge: &[u8; 32],
         signature: &[u8],
     ) -> Result<(Validation, Option<SecurityEvent>)> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => engine.prove_device(token, challenge, signature),
             #[cfg(feature = "split-auth")]
@@ -3817,6 +3976,7 @@ impl AuthRef<'_> {
 
     /// The realm's roles as last applied.
     fn policy(self) -> Result<Arc<Policy>> {
+        self.serving()?;
         match self {
             AuthRef::Local(engine) => Ok(engine.policy()),
             #[cfg(feature = "split-auth")]
@@ -4269,6 +4429,12 @@ fn decode_ops(seq: Seq, body: &[u8]) -> Result<Vec<Op<'_>>> {
                     at_ms,
                 }
             }
+            newer if newer > OP_LAST => {
+                return Err(Error::NewerFormat {
+                    what: "an auth operation",
+                    format: u16::from(newer),
+                });
+            }
             _ => return Err(Error::corrupt("an auth operation", seq)),
         };
         ops.push(op);
@@ -4555,12 +4721,17 @@ impl AuthEngine {
                     // room first, and the table has several times that;
                     // past even that, the session is dropped and its token
                     // reads as never issued.
-                    let _ = self.sessions.insert(digest, session, epoch);
+                    let inserted = self.sessions.insert(digest, session, epoch).is_ok();
                     if session.idle_ms != sessions::SINGLE_USE_IDLE {
                         if let Some(at) = replaced.iter().position(|(a, ..)| *a == session.account)
                         {
                             let (_, old, at_ms) = replaced.remove(at);
-                            self.sessions.link(old, digest, at_ms);
+                            if inserted {
+                                self.sessions.link(old, digest, at_ms);
+                            } else {
+                                // No session replaces it: it ended there.
+                                self.sessions.end_rotated(old);
+                            }
                         }
                     }
                     if let Some(bound) = session.bound {
@@ -4631,6 +4802,13 @@ impl AuthEngine {
                 | Op::PutDevice { .. }
                 | Op::Rekeyed { .. } => {}
             }
+        }
+        // A token rotated out that no session of the commit replaces (its
+        // account was signed out everywhere in the same transaction, which
+        // drops the new session): its session ended here, and its chain is
+        // trimmed as at any other end.
+        for (_, old, _) in replaced {
+            self.sessions.end_rotated(old);
         }
         Ok(())
     }
@@ -4793,11 +4971,15 @@ impl Engine for AuthEngine {
             let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
             let applied = self.applied.load(Ordering::Acquire);
             if self.sealed() {
+                #[cfg(test)]
+                checkpoint_step("sealed");
                 // No key to authenticate a new mark with, and no auth commit
                 // while sealed: the mark stays, and the log keeps what is
                 // above it until the unseal.
                 applied
             } else {
+                #[cfg(test)]
+                checkpoint_step("keyed");
                 let mark = upto.max(applied);
                 let mut batch = Batch::new();
                 batch.put(META_APPLIED, mark.to_le_bytes());
@@ -5655,6 +5837,22 @@ pub(crate) fn forged_session(
     (token.as_str().to_owned(), body)
 }
 
+/// Tests only: an auth section holding `plain` as its operations, sealed
+/// under `realm`'s keys as this database seals one at `seq`: what a newer
+/// version, or anyone holding the keys, could write.
+#[cfg(all(test, feature = "content"))]
+pub(crate) fn sealed_ops(realm: &RealmKeys, collection: u32, seq: Seq, plain: &[u8]) -> Vec<u8> {
+    let enc = GenKeys {
+        retiring: None,
+        ..GenKeys::of(realm)
+    };
+    let mut plain = Zeroizing::new([&[0u8; 4][..], plain].concat());
+    let mut body = Vec::new();
+    let id = generation_id(SEAL_KEY_ID, enc.generation);
+    seal(&enc.seal_key, id, seq, collection, &mut plain, &mut body).unwrap();
+    body
+}
+
 /// Tests only: the state row whoever holds `realm`'s keys would write for
 /// the account store `store` of realm `collection` as it is: what someone
 /// with an older root key could forge.
@@ -5870,12 +6068,90 @@ enum StagedOp {
 }
 
 /// One transaction's auth work.
+/// What a transaction staged, in order. Test builds count every op a scan
+/// visits ([`STAGED_VISITS`]), so a test can bound a pass's work by its
+/// size rather than by the time it takes.
+#[derive(Default)]
+struct Ops(Vec<StagedOp>);
+
+#[cfg(test)]
+type OpsIter<'a> = std::iter::Inspect<std::slice::Iter<'a, StagedOp>, fn(&&'a StagedOp)>;
+#[cfg(not(test))]
+type OpsIter<'a> = std::slice::Iter<'a, StagedOp>;
+#[cfg(test)]
+type OpsIterMut<'a> = std::iter::Inspect<std::slice::IterMut<'a, StagedOp>, fn(&&'a mut StagedOp)>;
+#[cfg(not(test))]
+type OpsIterMut<'a> = std::slice::IterMut<'a, StagedOp>;
+
+#[cfg(test)]
+thread_local! {
+    /// Staged ops visited by scans on this thread.
+    pub(crate) static STAGED_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn visited(n: usize) {
+    STAGED_VISITS.with(|v| v.set(v.get() + n as u64));
+}
+
+impl Ops {
+    fn push(&mut self, op: StagedOp) {
+        self.0.push(op);
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get_mut(&mut self, at: usize) -> Option<&mut StagedOp> {
+        self.0.get_mut(at)
+    }
+
+    fn iter(&self) -> OpsIter<'_> {
+        #[cfg(test)]
+        return self.0.iter().inspect(|_| visited(1));
+        #[cfg(not(test))]
+        self.0.iter()
+    }
+
+    fn iter_mut(&mut self) -> OpsIterMut<'_> {
+        #[cfg(test)]
+        return self.0.iter_mut().inspect(|_| visited(1));
+        #[cfg(not(test))]
+        self.0.iter_mut()
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&StagedOp) -> bool) {
+        #[cfg(test)]
+        visited(self.0.len());
+        self.0.retain(keep);
+    }
+
+    /// Every op, for the commit's section: once per commit.
+    fn as_slice(&self) -> &[StagedOp] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Ops {
+    type Item = &'a StagedOp;
+    type IntoIter = OpsIter<'a>;
+
+    fn into_iter(self) -> OpsIter<'a> {
+        self.iter()
+    }
+}
+
 pub(crate) struct AuthStaged<'e> {
     engine: &'e AuthEngine,
     /// The realm's keys when this work began: every value it seals, and its
     /// section, are under one key generation.
     keys: Option<Arc<Unsealed>>,
-    ops: Vec<StagedOp>,
+    ops: Ops,
     /// Conflict-table keys this work writes.
     writes: Vec<Vec<u8>>,
     identifiers: HashSet<[u8; 32]>,
@@ -5887,6 +6163,14 @@ pub(crate) struct AuthStaged<'e> {
     raised: HashMap<AccountId, u32>,
     /// Account records this work replaced, by account.
     updated: HashMap<AccountId, AccountRecord>,
+    /// Where in `ops` each account's last `UpdateAccount` and `RaiseEpoch`
+    /// are, so a later one replaces it without a scan of `ops`: a restore's
+    /// pass stages hundreds of thousands. Built again after every removal
+    /// from `ops` ([`retain_ops`](Self::retain_ops)).
+    update_at: HashMap<AccountId, usize>,
+    raise_at: HashMap<AccountId, usize>,
+    /// The accounts an `EraseAccount` in `ops` erases.
+    erased: HashSet<AccountId>,
     /// The commits after a restore point being applied again: a record
     /// whose data key a later erasure destroyed reads as gone, as the
     /// erasure will leave it.
@@ -5898,6 +6182,9 @@ pub(crate) struct AuthStaged<'e> {
     /// later refuses nothing, but a restore to a later point would meet its
     /// change.
     unapplied: Vec<(AccountId, Seq, bool)>,
+    /// While replaying: the accounts whose TOTP secret or passkey was
+    /// removed again, in the commits staged so far.
+    second_factor_removed: Vec<AccountId>,
     /// Identifiers this work removed.
     removed: HashSet<[u8; 32]>,
     /// The role policy as this work left it.
@@ -5927,7 +6214,7 @@ impl<'e> AuthStaged<'e> {
         AuthStaged {
             engine,
             keys: engine.unsealed.get(),
-            ops: Vec::new(),
+            ops: Ops::default(),
             writes: Vec::new(),
             identifiers: HashSet::new(),
             accounts: HashSet::new(),
@@ -5935,13 +6222,106 @@ impl<'e> AuthStaged<'e> {
             issued: HashSet::new(),
             raised: HashMap::new(),
             updated: HashMap::new(),
+            update_at: HashMap::new(),
+            raise_at: HashMap::new(),
+            erased: HashSet::new(),
             replaying: false,
             unapplied: Vec::new(),
+            second_factor_removed: Vec::new(),
             removed: HashSet::new(),
             policy: None,
             serializable: false,
             reads: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Remove the ops `keep` refuses, and find the accounts' last updates,
+    /// epoch raises, and erasures again: the only way anything leaves
+    /// `ops`.
+    fn retain_ops(&mut self, keep: impl FnMut(&StagedOp) -> bool) {
+        self.ops.retain(keep);
+        self.update_at.clear();
+        self.raise_at.clear();
+        self.erased.clear();
+        for (at, op) in self.ops.iter().enumerate() {
+            match op {
+                StagedOp::EraseAccount { account, .. } => {
+                    let _ = self.erased.insert(*account);
+                }
+                StagedOp::UpdateAccount { account, .. } => {
+                    let _ = self.update_at.insert(*account, at);
+                }
+                StagedOp::RaiseEpoch { account, .. } => {
+                    let _ = self.raise_at.insert(*account, at);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Stage the account's record as `value`, in place of an update this
+    /// work staged for it before (`what` becomes `UPDATE_SEVERAL` when they
+    /// differ): one update per account and commit, as before, found
+    /// without a scan. It stays where the first one was; no other op
+    /// writes the account's record, so the order among them is unchanged.
+    fn stage_update(&mut self, account: AccountId, what: u8, value: Vec<u8>, at_ms: u64) {
+        if let Some(&at) = self.update_at.get(&account) {
+            if let Some(StagedOp::UpdateAccount {
+                what: earlier,
+                value: staged,
+                at_ms: when,
+                ..
+            }) = self.ops.get_mut(at)
+            {
+                if *earlier != what {
+                    *earlier = UPDATE_SEVERAL;
+                }
+                *staged = value;
+                *when = at_ms;
+                return;
+            }
+        }
+        let _ = self.update_at.insert(account, self.ops.len());
+        self.ops.push(StagedOp::UpdateAccount {
+            account,
+            what,
+            value,
+            at_ms,
+        });
+    }
+
+    /// Stage the account's epoch as `epoch`, in place of a raise this work
+    /// staged for it before: epochs only rise, and the last one is what
+    /// lands, so one raise per account and commit holds the same.
+    fn stage_raise(&mut self, account: AccountId, epoch: u32, at_ms: u64) {
+        if let Some(&at) = self.raise_at.get(&account) {
+            if let Some(StagedOp::RaiseEpoch {
+                epoch: staged,
+                at_ms: when,
+                ..
+            }) = self.ops.get_mut(at)
+            {
+                *staged = epoch;
+                *when = at_ms;
+                return;
+            }
+        }
+        let _ = self.raise_at.insert(account, self.ops.len());
+        self.ops.push(StagedOp::RaiseEpoch {
+            account,
+            epoch,
+            at_ms,
+        });
+    }
+
+    /// Stage the erasure of `account`.
+    fn stage_erase(&mut self, account: AccountId, identifiers: Vec<[u8; 32]>, at_ms: u64) {
+        let _ = self.erased.insert(account);
+        self.ops.push(StagedOp::EraseAccount {
+            account,
+            identifiers,
+            at_ms,
+        });
     }
 
     /// The keys this work seals under.
@@ -6008,6 +6388,10 @@ impl Staged for AuthStaged<'_> {
                         what: DEVICE_REMOVED,
                         ..
                     }
+                    | StagedOp::PutTotp {
+                        what: TOTP_REMOVED,
+                        ..
+                    }
             )
         })
     }
@@ -6054,7 +6438,7 @@ impl Staged for AuthStaged<'_> {
         let engine = self.engine;
         let mut plain = Zeroizing::new(Vec::with_capacity(PAD_BUCKET));
         plain.extend_from_slice(&[0; 4]);
-        write_ops(&self.ops, &mut plain)?;
+        write_ops(self.ops.as_slice(), &mut plain)?;
         // A seal started since this work began: refused, and the seal,
         // waiting for this work to end, then finds no commit of it.
         if engine.sealing.load(Ordering::Acquire) {
@@ -6605,6 +6989,12 @@ fn read_checkpoint(path: &Path, enc: &GenKeys) -> Result<Option<Checkpoint>> {
     };
     let mut r = Reader::new(&bytes, "the session checkpoint", 0);
     let format = r.u16()?;
+    if format > SESSIONS_FORMAT_LAST {
+        return Err(Error::NewerFormat {
+            what: "the session checkpoint",
+            format,
+        });
+    }
     if !matches!(
         format,
         SESSIONS_FORMAT_1 | SESSIONS_FORMAT | SESSIONS_FORMAT_BOUND
@@ -6775,6 +7165,12 @@ fn unpad(plain: &[u8], seq: Seq) -> Result<&[u8]> {
     Ok(ops)
 }
 
+/// What [`AuthTx::reapply`] answers for one section: the accounts whose
+/// change could not be read so far (each with its last commit, and whether
+/// it is there at the restore point), and the accounts that section first
+/// removed a second factor of.
+pub(crate) type Reapplied = (Vec<(AccountId, Seq, bool)>, Vec<AccountId>);
+
 /// Auth operations inside a [`Transaction`](crate::Transaction).
 ///
 /// Returned by [`Transaction::auth`](crate::Transaction::auth). Nothing is
@@ -6811,6 +7207,16 @@ pub(crate) enum AuthPart<'db> {
 }
 
 impl<'db> AuthPart<'db> {
+    /// [`Error::Sealed`] while a restore's pass holds the realm, for any
+    /// caller but the pass.
+    pub(crate) fn serving(&self) -> Result<()> {
+        match self {
+            AuthPart::Local(staged) => staged.engine.serving(),
+            #[cfg(feature = "split-auth")]
+            AuthPart::Remote(remote) => remote.serving(),
+        }
+    }
+
     /// A new part for the realm `engine` holds.
     pub(crate) fn new(engine: AuthRef<'db>, serializable: bool) -> Self {
         match engine {
@@ -6850,7 +7256,14 @@ pub(crate) struct LocalTx<'t, 'e> {
     pub(crate) staged: &'t mut AuthStaged<'e>,
 }
 
-impl AuthTx<'_, '_> {
+impl<'db> AuthTx<'_, 'db> {
+    /// The staged part, or [`Error::Sealed`] while a restore's pass holds
+    /// the realm (for any caller but the pass).
+    fn part(&mut self) -> Result<&mut AuthPart<'db>> {
+        self.part.serving()?;
+        Ok(&mut *self.part)
+    }
+
     /// Create an account for `identifier` (an email address or a user name)
     /// with a password hashed by [`Auth::hash_password`].
     ///
@@ -6878,7 +7291,7 @@ impl AuthTx<'_, '_> {
         identifier: &str,
         password: &HashedPassword,
     ) -> Result<AccountId> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.create_account(identifier, password),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.create_account(identifier, password),
@@ -6897,7 +7310,7 @@ impl AuthTx<'_, '_> {
     ///   (`reason = "no such device"`).
     /// - [`Error::Busy`] when the session table is full.
     pub fn issue_session(&mut self, account: AccountId, spec: SessionSpec) -> Result<Token> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.issue_session(account, spec),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.issue_session(account, spec),
@@ -6919,7 +7332,7 @@ impl AuthTx<'_, '_> {
         account: AccountId,
         spec: SessionSpec,
     ) -> Result<(Token, SessionId)> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.issue_session_with_id(account, spec),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.issue_session_with_id(account, spec),
@@ -6942,7 +7355,7 @@ impl AuthTx<'_, '_> {
         mark: &PasswordMark,
         spec: SessionSpec,
     ) -> Result<Option<Token>> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.issue_session_marked(mark, spec),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.issue_session_marked(mark, spec),
@@ -6953,7 +7366,7 @@ impl AuthTx<'_, '_> {
     /// single-use token only `verify_totp` redeems, only while `mark` still
     /// stands: `None` when it does not.
     pub(crate) fn stage_challenge_marked(&mut self, mark: &PasswordMark) -> Result<Option<Token>> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.stage_challenge_marked(mark),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.stage_challenge_marked(mark),
@@ -6962,7 +7375,7 @@ impl AuthTx<'_, '_> {
 
     /// Mark a re-key in this realm's log. See [`Database::rekey`](crate::Database::rekey).
     pub(crate) fn mark_rekeyed(&mut self) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.mark_rekeyed(),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.mark_rekeyed(),
@@ -6983,7 +7396,7 @@ impl AuthTx<'_, '_> {
     ///
     /// [`Error::Busy`] when the session table is full.
     pub fn plant_decoy(&mut self) -> Result<Token> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.plant_decoy(),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.plant_decoy(),
@@ -7005,7 +7418,7 @@ impl AuthTx<'_, '_> {
         account: AccountId,
         ttl: Duration,
     ) -> Result<Token> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.single_use_token(purpose, account, ttl),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.single_use_token(purpose, account, ttl),
@@ -7018,7 +7431,7 @@ impl AuthTx<'_, '_> {
         account: AccountId,
         ttl: Duration,
     ) -> Result<Token> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.stage_single_use(purpose, account, ttl),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.stage_single_use(purpose, account, ttl),
@@ -7037,7 +7450,7 @@ impl AuthTx<'_, '_> {
         token: impl AsRef<str>,
         purpose: Purpose,
     ) -> Result<Option<AccountId>> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.redeem(token.as_ref(), purpose),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.redeem(token.as_ref(), purpose),
@@ -7055,7 +7468,7 @@ impl AuthTx<'_, '_> {
     ///
     /// [`Error::Invalid`] when the account does not exist.
     pub fn revoke_all(&mut self, account: AccountId) -> Result<u32> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.revoke_all(account),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.revoke_all(account),
@@ -7090,11 +7503,20 @@ impl AuthTx<'_, '_> {
     /// time between opens, a token already replaced keeps the longer of the
     /// time it was replaced under and the time when it passes the last two.
     ///
+    /// A session not bound to a device: a stolen copy of its token is
+    /// noticed only if its owner comes back within about an hour of the
+    /// thief's last burst of rotations. After a few quick rotations and one
+    /// more an hour later, the owner's token reads as `Unknown`, with no
+    /// event, and the session stays with whoever holds the newest token. Bind
+    /// sessions to a device key where that matters. Without one, a shorter
+    /// idle limit ([`SessionSpec::idle`]) and lifetime bound how long a stolen
+    /// session can be used.
+    ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when the token names no valid session.
     pub fn rotate(&mut self, token: impl AsRef<str>) -> Result<Token> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.rotate(token.as_ref()),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.rotate(token.as_ref()),
@@ -7106,7 +7528,7 @@ impl AuthTx<'_, '_> {
     /// grace after its rotation. Returns the account when a session was
     /// revoked.
     pub(crate) fn revoke_reused(&mut self, token: &str) -> Result<Option<AccountId>> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.revoke_reused(token),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.revoke_reused(token),
@@ -7132,7 +7554,7 @@ impl AuthTx<'_, '_> {
         standing: Standing,
         by: Option<AccountId>,
     ) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.set_standing(account, standing, by),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.set_standing(account, standing, by),
@@ -7155,7 +7577,7 @@ impl AuthTx<'_, '_> {
     /// [`Error::Invalid`] when the account does not exist, or was created in
     /// this same transaction.
     pub fn erase_account(&mut self, account: AccountId) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.erase_account(account),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.erase_account(account),
@@ -7165,6 +7587,7 @@ impl AuthTx<'_, '_> {
     /// Stage again what the auth section of commit `seq`, made after a
     /// restore point, took away: ended sessions, sign-outs everywhere,
     /// erasures, removed identifiers, revoked API keys, removed devices,
+    /// passkeys and TOTP secrets, used or replaced recovery codes,
     /// and from a replaced account record its password and a standing that
     /// blocks. Everything else in it is left out.
     ///
@@ -7173,12 +7596,12 @@ impl AuthTx<'_, '_> {
     /// damaged or missing) and that no erasure later in them has removed,
     /// each with the last commit that holds such a change. The caller
     /// refuses the open while any is left once every commit is staged
-    /// ([`Error::RestoreRefused`]).
-    pub(crate) fn reapply(
-        &mut self,
-        seq: Seq,
-        section: &Section<'_>,
-    ) -> Result<Vec<(AccountId, Seq, bool)>> {
+    /// ([`Error::RestoreRefused`]). Also answers the accounts these commits
+    /// so far removed a TOTP secret or passkey of again and that no erasure
+    /// later in them has removed, for
+    /// [`SecurityEvent::RestoreRemovedSecondFactor`].
+    pub(crate) fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Reapplied> {
+        // The pass itself: never held by the gate it holds others at.
         match &mut *self.part {
             AuthPart::Local(staged) => LocalTx { staged }.reapply(seq, section),
             #[cfg(feature = "split-auth")]
@@ -7195,7 +7618,7 @@ impl AuthTx<'_, '_> {
     /// [`Error::Invalid`] when the account does not exist, or was created in
     /// this same transaction.
     pub fn set_password(&mut self, account: AccountId, password: &HashedPassword) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.set_password(account, password),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.set_password(account, password),
@@ -7213,7 +7636,7 @@ impl AuthTx<'_, '_> {
     ///   [`create_account`](Self::create_account)), the account has five,
     ///   or the account does not exist or was created in this transaction.
     pub fn add_identifier(&mut self, account: AccountId, identifier: &str) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.add_identifier(account, identifier),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.add_identifier(account, identifier),
@@ -7229,7 +7652,7 @@ impl AuthTx<'_, '_> {
     /// account keeps at least one), or the account does not exist or was
     /// created in this transaction.
     pub fn remove_identifier(&mut self, account: AccountId, identifier: &str) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.remove_identifier(account, identifier),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.remove_identifier(account, identifier),
@@ -7265,7 +7688,7 @@ impl AuthTx<'_, '_> {
         provider: &str,
         subject: &str,
     ) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.link_external(account, provider, subject),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.link_external(account, provider, subject),
@@ -7294,7 +7717,7 @@ impl AuthTx<'_, '_> {
         provider: &str,
         subject: &str,
     ) -> Result<bool> {
-        let unlinked = match &mut *self.part {
+        let unlinked = match self.part()? {
             AuthPart::Local(staged) => {
                 LocalTx { staged }.unlink_external(account, provider, subject)
             }
@@ -7318,7 +7741,7 @@ impl AuthTx<'_, '_> {
     ///   the role grants more than 64 permissions or inherits more than 64
     ///   roles, inherits one that is not defined, or the realm has 256.
     pub fn define_role(&mut self, role: Role) -> Result<RoleId> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.define_role(role),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.define_role(role),
@@ -7353,7 +7776,7 @@ impl AuthTx<'_, '_> {
     /// [`Error::Invalid`] when a role is not defined, there are more than
     /// 16, or the account does not exist.
     pub fn assign_roles(&mut self, account: AccountId, roles: &[RoleId]) -> Result<()> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.assign_roles(account, roles),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.assign_roles(account, roles),
@@ -7375,7 +7798,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "totp")]
     #[cfg_attr(docsrs, doc(cfg(feature = "totp")))]
     pub fn add_totp(&mut self, account: AccountId) -> Result<totp::TotpEnrollment> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.add_totp(account),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.add_totp(account),
@@ -7392,7 +7815,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "totp")]
     #[cfg_attr(docsrs, doc(cfg(feature = "totp")))]
     pub fn confirm_totp(&mut self, account: AccountId, code: &str) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.confirm_totp(account, code),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.confirm_totp(account, code),
@@ -7410,7 +7833,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "totp")]
     #[cfg_attr(docsrs, doc(cfg(feature = "totp")))]
     pub fn check_totp(&mut self, account: AccountId, code: &str) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.check_totp(account, code),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.check_totp(account, code),
@@ -7425,7 +7848,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "totp")]
     #[cfg_attr(docsrs, doc(cfg(feature = "totp")))]
     pub fn remove_totp(&mut self, account: AccountId) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.remove_totp(account),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.remove_totp(account),
@@ -7447,7 +7870,7 @@ impl AuthTx<'_, '_> {
         &mut self,
         account: AccountId,
     ) -> Result<passkey::PasskeyChallenge> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.passkey_registration(account),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.passkey_registration(account),
@@ -7466,7 +7889,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn passkey_sign_in(&mut self) -> Result<passkey::PasskeyChallenge> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.passkey_sign_in(),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.passkey_sign_in(),
@@ -7496,7 +7919,7 @@ impl AuthTx<'_, '_> {
         rp: &passkey::RelyingParty,
         registration: &passkey::PasskeyRegistration<'_>,
     ) -> Result<passkey::PasskeyId> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.add_passkey(account, rp, registration),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.add_passkey(account, rp, registration),
@@ -7512,7 +7935,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "passkey")]
     #[cfg_attr(docsrs, doc(cfg(feature = "passkey")))]
     pub fn remove_passkey(&mut self, account: AccountId, id: passkey::PasskeyId) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.remove_passkey(account, id),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.remove_passkey(account, id),
@@ -7535,7 +7958,7 @@ impl AuthTx<'_, '_> {
         account: AccountId,
         key: &device::DeviceKey,
     ) -> Result<device::DeviceId> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.bind_device(account, key),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.bind_device(account, key),
@@ -7553,7 +7976,7 @@ impl AuthTx<'_, '_> {
     #[cfg(feature = "device")]
     #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
     pub fn remove_device(&mut self, account: AccountId, id: device::DeviceId) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.remove_device(account, id.0),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.remove_device(account, id),
@@ -7570,7 +7993,7 @@ impl AuthTx<'_, '_> {
         assertion: &passkey::PasskeyAssertion<'_>,
         spec: SessionSpec,
     ) -> Result<Option<PasskeyOutcome>> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.complete_passkey(rp, assertion, spec),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.complete_passkey(rp, assertion, spec),
@@ -7588,7 +8011,7 @@ impl AuthTx<'_, '_> {
         code: &str,
         spec: SessionSpec,
     ) -> Result<Option<(AccountId, Option<Token>)>> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => {
                 LocalTx { staged }.complete_second_factor(challenge, code, spec)
             }
@@ -7606,7 +8029,7 @@ impl AuthTx<'_, '_> {
     ///
     /// [`Error::Invalid`] when the account does not exist.
     pub fn new_recovery_codes(&mut self, account: AccountId) -> Result<recovery::RecoveryCodes> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.new_recovery_codes(account),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.new_recovery_codes(account),
@@ -7631,7 +8054,7 @@ impl AuthTx<'_, '_> {
     ///
     /// Only storage errors.
     pub fn use_recovery_code(&mut self, account: AccountId, code: &str) -> Result<bool> {
-        let used = match &mut *self.part {
+        let used = match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.use_recovery_code(account, code),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.use_recovery_code(account, code),
@@ -7659,7 +8082,7 @@ impl AuthTx<'_, '_> {
         scopes: &[&str],
         expiry: Option<SystemTime>,
     ) -> Result<keys::ApiKey> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.create_api_key(account, scopes, expiry),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.create_api_key(account, scopes, expiry),
@@ -7674,7 +8097,7 @@ impl AuthTx<'_, '_> {
     ///
     /// Only storage errors.
     pub fn revoke_api_key(&mut self, id: keys::ApiKeyId) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.revoke_api_key(id),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.revoke_api_key(id),
@@ -7689,7 +8112,7 @@ impl AuthTx<'_, '_> {
     ///
     /// Only storage errors.
     pub fn revoke_session(&mut self, account: AccountId, id: types::SessionId) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.revoke_session(account, id),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.revoke_session(account, id),
@@ -7708,7 +8131,7 @@ impl AuthTx<'_, '_> {
     ///
     /// Only storage errors; a malformed token returns `Ok(false)`.
     pub fn revoke(&mut self, token: impl AsRef<str>) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.revoke(token.as_ref()),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.revoke(token.as_ref()),
@@ -7722,7 +8145,7 @@ impl AuthTx<'_, '_> {
     ///
     /// Only storage errors; a malformed token returns `Ok(false)`.
     pub fn retire_decoy(&mut self, token: impl AsRef<str>) -> Result<bool> {
-        match &mut *self.part {
+        match self.part()? {
             AuthPart::Local(staged) => LocalTx { staged }.retire_decoy(token.as_ref()),
             #[cfg(feature = "split-auth")]
             AuthPart::Remote(remote) => remote.retire_decoy(token.as_ref()),
@@ -7740,10 +8163,7 @@ impl LocalTx<'_, '_> {
 
     /// True when this work erases `account`.
     fn erased_here(&self, account: AccountId) -> bool {
-        self.staged
-            .ops
-            .iter()
-            .any(|op| matches!(op, StagedOp::EraseAccount { account: a, .. } if *a == account))
+        self.staged.erased.contains(&account)
     }
 
     fn create_account(&mut self, identifier: &str, password: &HashedPassword) -> Result<AccountId> {
@@ -8020,7 +8440,7 @@ impl LocalTx<'_, '_> {
         let stored = engine
             .accounts
             .get(device_key(engine.collection, account, &device))?;
-        self.staged.ops.retain(|op| !mine(op));
+        self.staged.retain_ops(|op| !mine(op));
         if stored.is_none() {
             return Ok(true);
         }
@@ -8210,7 +8630,7 @@ impl LocalTx<'_, '_> {
             .min(MAX_SESSIONS_PER_ACCOUNT);
         self.staged.writes.push(per_account_key(&account));
         let epoch = self.epoch(account);
-        let ending = |ops: &[StagedOp], digest: &[u8; 32]| {
+        let ending = |ops: &Ops, digest: &[u8; 32]| {
             ops.iter().any(|op| {
                 matches!(op, StagedOp::RevokeSession { digest: d, .. }
                     | StagedOp::EvictSession { digest: d, .. } if d == digest)
@@ -8246,7 +8666,7 @@ impl LocalTx<'_, '_> {
             over -= 1;
         }
         // Staged in order: the first are the oldest.
-        self.staged.ops.retain(|op| {
+        self.staged.retain_ops(|op| {
             if over > 0 && issued(op) {
                 over -= 1;
                 false
@@ -8366,17 +8786,16 @@ impl LocalTx<'_, '_> {
         let next = epoch
             .checked_add(1)
             .ok_or(Error::invalid("account", "signed out too many times"))?;
-        // Sessions staged earlier in this transaction end too.
-        self.staged
-            .ops
-            .retain(|op| !matches!(op, StagedOp::IssueSession { session, .. } if session.account == account));
+        // Sessions staged earlier in this transaction end too (none when
+        // it issued none: no scan then).
+        if !self.staged.issued.is_empty() {
+            self.staged.retain_ops(
+                |op| !matches!(op, StagedOp::IssueSession { session, .. } if session.account == account),
+            );
+        }
         let _ = self.staged.raised.insert(account, next);
         self.staged.writes.push(epoch_key(&account));
-        self.staged.ops.push(StagedOp::RaiseEpoch {
-            account,
-            epoch: next,
-            at_ms: now_ms(),
-        });
+        self.staged.stage_raise(account, next, now_ms());
         Ok(live)
     }
 
@@ -8525,7 +8944,7 @@ impl LocalTx<'_, '_> {
             Err(err) => return Err(err),
         };
         // Nothing else this work staged for the account lands.
-        self.staged.ops.retain(|op| match op {
+        self.staged.retain_ops(|op| match op {
             StagedOp::IssueSession { session, .. } => session.account != account,
             StagedOp::UpdateAccount { account: a, .. }
             | StagedOp::PutTotp { account: a, .. }
@@ -8551,21 +8970,86 @@ impl LocalTx<'_, '_> {
             let _ = self.staged.removed.insert(*digest);
         }
         let at_ms = now_ms();
-        self.staged.ops.push(StagedOp::RaiseEpoch {
-            account,
-            epoch: ERASED_EPOCH,
-            at_ms,
-        });
-        self.staged.ops.push(StagedOp::EraseAccount {
-            account,
-            identifiers,
-            at_ms,
-        });
+        self.staged.stage_raise(account, ERASED_EPOCH, at_ms);
+        self.staged.stage_erase(account, identifiers, at_ms);
         Ok(())
     }
 
+    /// Note that a restore's replay removed a second factor of `account`
+    /// again, once per account.
+    #[cfg(any(feature = "totp", feature = "passkey"))]
+    fn second_factor_removed_again(&mut self, account: AccountId) {
+        if !self.staged.second_factor_removed.contains(&account) {
+            self.staged.second_factor_removed.push(account);
+        }
+    }
+
+    /// Note that a change to `account` in commit `seq` of a restore's
+    /// replay could not be applied again. The open is refused once every
+    /// commit is staged ([`Error::RestoreRefused`]), naming the account and
+    /// the last such commit, unless an erasure later in them removes the
+    /// account (`erase_if_present`).
+    fn note_unapplied(&mut self, account: AccountId, seq: Seq) -> Result<()> {
+        let live = self.live_account(account)?;
+        let unapplied = &mut self.staged.unapplied;
+        match unapplied.iter_mut().find(|(a, _, _)| *a == account) {
+            Some((_, last, _)) => *last = seq,
+            None => unapplied.push((account, seq, live)),
+        }
+        Ok(())
+    }
+
+    /// Remove `account`'s TOTP secret again after a restore. Decided by
+    /// its row: the secret is never read, so one whose data key an erasure
+    /// later in these commits destroyed, or whose key slot is damaged, is
+    /// removed all the same, and the removal needs no key. True when a
+    /// removal was staged.
+    #[cfg(feature = "totp")]
+    fn remove_totp_again(&mut self, account: AccountId) -> Result<bool> {
+        let engine = self.staged.engine;
+        self.staged.note(totp_conflict(&account));
+        let staged = self.staged.ops.iter().any(|op| {
+            matches!(op, StagedOp::PutTotp { account: a, what: TOTP_REMOVED, .. } if *a == account)
+        });
+        if staged
+            || self.erased_here(account)
+            || engine
+                .accounts
+                .get(totp_key(engine.collection, account))?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        self.stage_totp(account, None, TOTP_REMOVED)?;
+        Ok(true)
+    }
+
+    /// Revoke again, after a restore, the API key a later commit revoked.
+    /// Found by the digest that commit logged, not by the index, whose row
+    /// is not sealed. A record that fails its check is left as it is: such
+    /// a key cannot be used, as its check reads the same row
+    /// (`api_key_row`), and one damaged row must not keep the database
+    /// closed.
+    fn revoke_api_key_again(&mut self, id: keys::ApiKeyId, digest: [u8; 32]) -> Result<()> {
+        let engine = self.staged.engine;
+        self.staged.note(api_key_conflict(&id));
+        let mut record = match engine.api_key_record(&digest) {
+            Ok(Some(record)) if record.id == id => record,
+            Ok(_) => return Ok(()),
+            Err(err) if err.is_corrupt() || matches!(err, Error::KeyUnavailable) => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        if record.revoked_ms != 0 {
+            return Ok(());
+        }
+        record.revoked_ms = now_ms();
+        self.stage_key(digest, &record)
+    }
+
     /// See [`AuthTx::reapply`].
-    fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Vec<(AccountId, Seq, bool)>> {
+    fn reapply(&mut self, seq: Seq, section: &Section<'_>) -> Result<Reapplied> {
         let engine = self.staged.engine;
         self.staged.replaying = true;
         let plain;
@@ -8598,11 +9082,7 @@ impl LocalTx<'_, '_> {
                 } if epoch != ERASED_EPOCH && epoch > self.epoch(account) => {
                     let _ = self.staged.raised.insert(account, epoch);
                     self.staged.writes.push(epoch_key(&account));
-                    self.staged.ops.push(StagedOp::RaiseEpoch {
-                        account,
-                        epoch,
-                        at_ms,
-                    });
+                    self.staged.stage_raise(account, epoch, at_ms);
                 }
                 Op::EraseAccount {
                     account,
@@ -8635,12 +9115,7 @@ impl LocalTx<'_, '_> {
                         // under: a change since 0.5 is always under the data
                         // key.
                         _ => {
-                            let live = self.live_account(account)?;
-                            let unapplied = &mut self.staged.unapplied;
-                            match unapplied.iter_mut().find(|(a, _, _)| *a == account) {
-                                Some((_, last, _)) => *last = seq,
-                                None => unapplied.push((account, seq, live)),
-                            }
+                            self.note_unapplied(account, seq)?;
                             continue;
                         }
                     };
@@ -8675,10 +9150,11 @@ impl LocalTx<'_, '_> {
                     }
                 }
                 Op::PutKey {
-                    id, revoked: true, ..
-                } => {
-                    let _ = self.revoke_api_key(keys::ApiKeyId(id))?;
-                }
+                    id,
+                    digest,
+                    revoked: true,
+                    ..
+                } => self.revoke_api_key_again(keys::ApiKeyId(id), digest)?,
                 // A device removed after the restore point stays removed,
                 // and the sessions bound to it end.
                 Op::PutDevice {
@@ -8697,8 +9173,30 @@ impl LocalTx<'_, '_> {
                     what: PASSKEY_REMOVED,
                     ..
                 } => {
-                    if engine.passkey_record(&digest)?.is_some() {
-                        let _ = self.remove_passkey(account, passkey_id(&digest))?;
+                    // By its row, as a TOTP secret: a passkey whose record
+                    // fails its check (its key generation damaged too), or
+                    // whose index row is missing, is removed all the same.
+                    // A record that opens must name this account.
+                    if !self.erased_here(account)
+                        && engine
+                            .accounts
+                            .get(passkey_key(engine.collection, &digest))?
+                            .is_some()
+                    {
+                        let names_account = match engine.passkey_record(&digest) {
+                            Ok(Some(record)) => record.account == account,
+                            Ok(None) => false,
+                            Err(err)
+                                if err.is_corrupt() || matches!(err, Error::KeyUnavailable) =>
+                            {
+                                true
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        if names_account {
+                            self.stage_passkey_removed(account, digest);
+                            self.second_factor_removed_again(account);
+                        }
                     }
                 }
                 // A build without passkeys cannot remove one again, and
@@ -8748,10 +9246,64 @@ impl LocalTx<'_, '_> {
                         self.stage_recovery(account, &kept, true)?;
                     }
                 }
-                _ => {}
+                // A TOTP secret removed later stays removed, as a passkey
+                // does: a new secret is only ever added after a removal, so
+                // the secret the restore point holds is the one removed
+                // (D-356). Decided by its row, never by the secret, which
+                // an erasure later in these commits leaves unreadable.
+                #[cfg(feature = "totp")]
+                Op::PutTotp {
+                    account,
+                    what: TOTP_REMOVED,
+                    ..
+                } => {
+                    if self.remove_totp_again(account)? {
+                        self.second_factor_removed_again(account);
+                    }
+                }
+                // A build without TOTP cannot remove it again: refuse the
+                // open rather than give the secret back for good.
+                #[cfg(not(feature = "totp"))]
+                Op::PutTotp {
+                    what: TOTP_REMOVED, ..
+                } => {
+                    return Err(Error::invalid(
+                        "restore",
+                        "the restored database removes a TOTP secret again: open it first with a build that has the totp feature",
+                    ));
+                }
+                // Left out on purpose, each named, so an operation added
+                // later cannot be dropped here without a decision (D-356):
+                // what a later commit added or granted (accounts, sessions,
+                // decoys, identifiers taken, API keys, devices, passkeys,
+                // TOTP secrets and their uses, and role definitions:
+                // `SetPolicy` holds the realm's roles, and a role is only
+                // ever added, never changed or removed), a re-key's mark
+                // (the keys come from the ring), an epoch no higher than
+                // the one staged or the erased one (an erasure is staged by
+                // its own operation), and an eviction: an account's oldest
+                // session or single-use token removed for a newer one is a
+                // limit on room, not access taken away, and a commit with
+                // one is not kept for this pass (anyone who can ask for a
+                // reset link makes one, so it must not put commits ahead).
+                Op::CreateSealedAccount { .. }
+                | Op::IssueSession { .. }
+                | Op::EvictSession { .. }
+                | Op::PlantDecoy { .. }
+                | Op::Rekeyed { .. }
+                | Op::RaiseEpoch { .. }
+                | Op::SetIdentifier { .. }
+                | Op::SetPolicy { .. }
+                | Op::PutKey { .. }
+                | Op::PutDevice { .. }
+                | Op::PutPasskey { .. }
+                | Op::PutTotp { .. } => {}
             }
         }
-        Ok(self.staged.unapplied.clone())
+        Ok((
+            self.staged.unapplied.clone(),
+            self.staged.second_factor_removed.clone(),
+        ))
     }
 
     /// Erase `account` again after a restore, when the restored stores
@@ -8770,11 +9322,14 @@ impl LocalTx<'_, '_> {
         // is gone because of this erasure) does not refuse the open: the
         // erasure removes everything the change could have touched.
         self.staged.unapplied.retain(|(a, _, _)| *a != account);
+        // Nor is a second factor removed again told for it: the account is
+        // gone once these commits land.
+        self.staged.second_factor_removed.retain(|a| *a != account);
         // A sign-out everywhere earlier in these commits is replaced: the
         // erasure ends every session, and they read as erased.
-        self.staged
-            .ops
-            .retain(|op| !matches!(op, StagedOp::RaiseEpoch { account: a, .. } if *a == account));
+        self.staged.retain_ops(
+            |op| !matches!(op, StagedOp::RaiseEpoch { account: a, .. } if *a == account),
+        );
         let _ = self.staged.raised.remove(&account);
         match self.record(account) {
             Ok(Some(_)) => return self.erase_account(account),
@@ -8812,16 +9367,8 @@ impl LocalTx<'_, '_> {
             freed.push(digest);
         }
         let identifiers = freed;
-        self.staged.ops.push(StagedOp::RaiseEpoch {
-            account,
-            epoch: ERASED_EPOCH,
-            at_ms,
-        });
-        self.staged.ops.push(StagedOp::EraseAccount {
-            account,
-            identifiers,
-            at_ms,
-        });
+        self.staged.stage_raise(account, ERASED_EPOCH, at_ms);
+        self.staged.stage_erase(account, identifiers, at_ms);
         Ok(())
     }
 
@@ -8930,30 +9477,11 @@ impl LocalTx<'_, '_> {
         };
         change(&mut record)?;
         let value = record.seal(engine, account)?;
-        let mut what = what;
-        self.staged.ops.retain(|op| match op {
-            StagedOp::UpdateAccount {
-                account: a,
-                what: earlier,
-                ..
-            } if *a == account => {
-                if *earlier != what {
-                    what = UPDATE_SEVERAL;
-                }
-                false
-            }
-            _ => true,
-        });
         let _ = self.staged.updated.insert(account, record);
         self.staged
             .writes
             .push(account_key(engine.collection, account));
-        self.staged.ops.push(StagedOp::UpdateAccount {
-            account,
-            what,
-            value,
-            at_ms: now_ms(),
-        });
+        self.staged.stage_update(account, what, value, now_ms());
         Ok(())
     }
 
@@ -9443,6 +9971,14 @@ impl LocalTx<'_, '_> {
         else {
             return Ok(false);
         };
+        self.stage_passkey_removed(account, digest);
+        Ok(true)
+    }
+
+    /// Stage the removal of `account`'s passkey with credential digest
+    /// `digest`: its record and its index row.
+    #[cfg(feature = "passkey")]
+    fn stage_passkey_removed(&mut self, account: AccountId, digest: [u8; 32]) {
         self.staged.note(passkey_conflict(&digest));
         self.staged.writes.push(passkey_conflict(&digest));
         self.staged.ops.push(StagedOp::PutPasskey {
@@ -9452,7 +9988,6 @@ impl LocalTx<'_, '_> {
             value: Vec::new(),
             at_ms: now_ms(),
         });
-        Ok(true)
     }
 
     #[cfg(feature = "passkey")]
@@ -9927,6 +10462,7 @@ impl Auth<'_> {
     #[cfg(feature = "audit-export")]
     #[cfg_attr(docsrs, doc(cfg(feature = "audit-export")))]
     pub fn audit_export(&self, ids: impl std::ops::RangeBounds<u64>) -> Result<crate::AuditExport> {
+        self.engine.serving()?;
         match self.engine() {
             AuthRef::Local(engine) => engine.audit_export((ids.start_bound(), ids.end_bound())),
             #[cfg(feature = "split-auth")]
@@ -9957,6 +10493,7 @@ impl Auth<'_> {
     #[cfg(feature = "audit-export")]
     #[cfg_attr(docsrs, doc(cfg(feature = "audit-export")))]
     pub fn audit_public_key(&self) -> Result<[u8; 32]> {
+        self.engine.serving()?;
         match self.engine() {
             AuthRef::Local(engine) => export::public_key(&engine.unsealed()?.audit_sign),
             #[cfg(feature = "split-auth")]
@@ -10996,6 +11533,7 @@ impl Auth<'_> {
         account: AccountId,
         backup: impl AsRef<std::path::Path>,
     ) -> Result<u32> {
+        self.engine.serving()?;
         match self.engine {
             AuthRef::Local(engine) => {
                 engine.repair_data_key_slot(account, self.db.path(), backup.as_ref())
@@ -11642,9 +12180,15 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_ops_unknown_op_is_corrupt() {
+    fn test_decode_ops_unknown_op_is_corrupt_or_a_newer_format() {
+        // Past the last operation this version knows: a newer version's.
         assert!(matches!(
             decode_ops(1, &[0xEE]),
+            Err(Error::NewerFormat { format: 0xEE, .. })
+        ));
+        // At or below it, a number no version uses: damage.
+        assert!(matches!(
+            decode_ops(1, &[0]),
             Err(Error::Unreadable { at: 1, .. })
         ));
     }
@@ -12023,6 +12567,91 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transaction stages one update and one epoch raise per account,
+    /// the last of each, found by the account and not by a scan of every
+    /// staged op: a restore's pass stages one per password change it
+    /// applies again, and a scan for each made the pass quadratic. The
+    /// positions stay right after ops are removed.
+    #[test]
+    fn test_one_update_and_one_raise_per_account_are_staged() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-auth-staged-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::core::keys::KEY_FILE);
+        crate::core::keys::create_file_if_missing(&path).unwrap();
+        let root = crate::core::keys::RealmKeys {
+            root: crate::core::keys::load_file(&path).unwrap(),
+            generation: 0,
+            lasting: None,
+            retiring: None,
+            id: Default::default(),
+        };
+        let engine = AuthEngine::open(
+            &dir.join("accounts"),
+            Some(&root),
+            1,
+            1_000,
+            lsm_db::LsmConfig::default(),
+        )
+        .unwrap();
+        let ann = AccountId::from_bytes([1; 16]);
+        let bob = AccountId::from_bytes([2; 16]);
+        let mut staged = AuthStaged::new(&engine);
+        staged.stage_raise(bob, 1, 10);
+        staged.stage_raise(ann, 1, 10);
+        staged.stage_update(ann, UPDATE_PASSWORD, vec![1], 10);
+        staged.stage_raise(ann, 2, 20);
+        staged.stage_update(ann, UPDATE_STANDING, vec![2], 20);
+        let raise_of = |staged: &AuthStaged<'_>, account| {
+            staged.ops.iter().find_map(|op| match op {
+                StagedOp::RaiseEpoch {
+                    account: a,
+                    epoch,
+                    at_ms,
+                } if *a == account => Some((*epoch, *at_ms)),
+                _ => None,
+            })
+        };
+        assert_eq!(staged.ops.len(), 3);
+        assert_eq!(raise_of(&staged, ann), Some((2, 20)));
+        assert!(staged.ops.iter().any(|op| matches!(
+            op,
+            StagedOp::UpdateAccount { account, what: UPDATE_SEVERAL, value, at_ms: 20 }
+                if *account == ann && value == &[2]
+        )));
+        // Bob's raise goes: Ann's ops move, and are still found.
+        staged.retain_ops(
+            |op| !matches!(op, StagedOp::RaiseEpoch { account, .. } if *account == bob),
+        );
+        staged.stage_raise(ann, 3, 30);
+        staged.stage_update(ann, UPDATE_PASSWORD, vec![3], 30);
+        assert_eq!(staged.ops.len(), 2);
+        assert_eq!(raise_of(&staged, ann), Some((3, 30)));
+        assert_eq!(raise_of(&staged, bob), None);
+        staged.stage_raise(bob, 4, 40);
+        assert_eq!(staged.ops.len(), 3);
+        // An erasure is found, and still after a removal.
+        staged.stage_erase(bob, Vec::new(), 50);
+        staged.retain_ops(|op| !matches!(op, StagedOp::UpdateAccount { .. }));
+        assert!(staged.erased.contains(&bob) && !staged.erased.contains(&ann));
+        assert_eq!(staged.ops.len(), 3);
+        staged.stage_update(ann, UPDATE_ROLES, vec![5], 60);
+        assert!(staged.ops.iter().any(|op| matches!(
+            op,
+            StagedOp::UpdateAccount {
+                what: UPDATE_ROLES,
+                ..
+            }
+        )));
+        assert_eq!(staged.ops.len(), 4);
+        drop(staged);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

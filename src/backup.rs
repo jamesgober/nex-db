@@ -72,6 +72,10 @@ thread_local! {
     /// pass, just before writes are held for the log tail.
     static TEST_BEFORE_TAIL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: called by first backups on this thread once they have
+    /// looked for the sealed mark, before they copy it.
+    static TEST_BEFORE_MARK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Tests only: called by later backups on this thread at each step;
     /// an error ends the backup there, as a failed write would.
     static TEST_STEP: std::cell::RefCell<Option<StepHook>> =
@@ -130,6 +134,18 @@ fn before_tail() {
         if let Some(mut hook) = hook {
             hook();
             TEST_BEFORE_TAIL.with(|cell| *cell.borrow_mut() = Some(hook));
+        }
+    }
+}
+
+/// Tests only: run the sealed-mark hook set for this thread, if any.
+fn before_mark() {
+    #[cfg(test)]
+    {
+        let hook = TEST_BEFORE_MARK.with(std::cell::RefCell::take);
+        if let Some(mut hook) = hook {
+            hook();
+            TEST_BEFORE_MARK.with(|cell| *cell.borrow_mut() = Some(hook));
         }
     }
 }
@@ -281,6 +297,40 @@ const ARCHIVE: &str = "log";
 /// Records of commits after a restore point that take access away, applied
 /// again when the restored database opens.
 pub(crate) const REAPPLY: &str = "reapply";
+/// In `core/reapply`, once the pass that applied it has committed: the
+/// folder is never read again, only removed.
+const DONE: &str = "DONE";
+/// `core/reapply` renamed once applied, so that a removal stopped part way
+/// leaves nothing any version takes for removals waiting.
+const REAPPLY_DONE: &str = "reapply.done";
+
+/// Whether removals a restore kept aside wait in `dir`'s `core/reapply`:
+/// the folder is there without its `DONE` mark. A failure to tell is an
+/// error, never "none waiting": that answer lets auth calls through, a
+/// backup be taken, or keys be kept. Each caller returns the error, or
+/// treats it as removals waiting.
+pub(crate) fn removals_waiting(dir: &Path) -> Result<bool> {
+    #[cfg(test)]
+    if PLANT_REAPPLY_ERROR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_deref()
+        == Some(dir)
+    {
+        return Err(Error::storage(
+            "looking for the removals a restore kept aside",
+            std::io::Error::other("planted"),
+        ));
+    }
+    let folder = dir.join("core").join(REAPPLY);
+    let look = io("looking for the removals a restore kept aside");
+    Ok(folder.try_exists().map_err(&look)? && !folder.join(DONE).try_exists().map_err(&look)?)
+}
+
+/// Tests only: `removals_waiting` fails for this database directory.
+#[cfg(test)]
+pub(crate) static PLANT_REAPPLY_ERROR: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
 /// What a manifest item is.
 const ITEM_FILE: u8 = 1;
 const ITEM_STORE: u8 = 2;
@@ -826,9 +876,23 @@ impl BackupSink for Sink<'_> {
             return Ok(());
         }
         let rel = relative(self.root, path)?;
+        let mark = rel.starts_with("auth/sealed");
+        if mark {
+            before_mark();
+        }
         // Digested as written: the record vouches for these bytes, not for
         // whatever the backup directory holds when it is written.
-        let bytes = fs::read(path).map_err(io("reading a file to back up"))?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            // An unseal removes the sealed mark, and a seal renames the
+            // copy it writes first, and neither waits for a backup: a mark
+            // gone since it was found is the seal's turn, which ends the
+            // backup as its later look at the turn would.
+            Err(e) if mark && e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(sealed_changed());
+            }
+            Err(e) => return Err(io("reading a file to back up")(e)),
+        };
         write_synced(&under(&self.base, &rel), &bytes)?;
         self.written(&rel, rec::file_digest(&bytes));
         if !self.items.iter().any(|(_, r)| *r == rel) {
@@ -1732,10 +1796,16 @@ fn first_backup(
         // dumped gives its data key files, which change outside the log.
         if whole.contains(&identity(engine)) {
             sink.keys_only = false;
-            failed = engine
-                .checkpoint(last)
-                .and_then(|_| engine.backup(&mut sink))
-                .err();
+            // A failed checkpoint stops writes and marks a failed disk, as
+            // every other checkpoint does: a store whose flush failed may
+            // report the next one done without the data.
+            failed = match engine.checkpoint(last) {
+                Ok(_) => engine.backup(&mut sink).err(),
+                Err(err) => {
+                    frozen.halt(&err);
+                    Some(err)
+                }
+            };
         } else {
             sink.keys_only = true;
             failed = engine.backup(&mut sink).err();
@@ -2003,7 +2073,13 @@ fn another_database() -> Error {
 fn same_keys(to: &Path, key_check: &Path) -> Result<()> {
     let theirs = nfs::read_optional(&under(&to.join(BASE), "auth/key.check"))?;
     let ours = nfs::read_optional(key_check)?;
-    if theirs != ours {
+    // The check names the root key alone; after a re-key back to an
+    // earlier root key only the ring's generation differs, and the
+    // backup's record is under the key of the generation it was taken in.
+    let ring =
+        |auth: &Path| crate::core::keys::ring_generation(&auth.join(crate::core::keys::RING_FILE));
+    let live_auth = key_check.parent().unwrap_or(key_check);
+    if theirs != ours || ring(&under(&to.join(BASE), "auth"))? != ring(live_auth)? {
         return Err(Error::invalid(
             "backup directory",
             "a backup of another database, or from before a re-key: back up into a new directory",
@@ -2534,26 +2610,140 @@ fn restore_checked(
 }
 
 /// Apply again the revocations a restore kept aside, in one commit, then
-/// drop them. Called when a database opens, after recovery.
+/// drop them. Called when a database opens, after recovery, and when one
+/// opened sealed is unsealed.
+///
+/// The end of the pass is one step: once its commit is synced, the mark
+/// `DONE` is written into `core/reapply` and synced, and only then does
+/// this return, so that anyone may be served. A folder with the mark is
+/// never read again, whatever is left of it. It is then renamed and
+/// removed ([`finish_removal`]); a removal that cannot finish (a file
+/// another program holds) is reported and tried again at the next open.
+/// A stop before the mark leaves the whole log, and the pass runs again
+/// over all of it: right, since nobody was served in between.
 // Without auth the list is only handed on: nothing is told.
 #[cfg_attr(not(feature = "auth"), allow(clippy::ptr_arg))]
 pub(crate) fn reapply(db: &crate::Database, told: &mut Vec<crate::db::Told>) -> Result<()> {
     let core_dir = db.path().join("core");
     let dir = core_dir.join(REAPPLY);
-    if !dir.exists() {
-        return Ok(());
+    if removals_waiting(db.path())? {
+        let mut records = Vec::new();
+        {
+            let log = CommitLog::open(&dir)?;
+            log.replay(|_, bytes| {
+                records.push(bytes.to_vec());
+                Ok(())
+            })?;
+        }
+        reapply_records(db, &records, told)?;
+        stop_point!("reapply.committed");
+        mark_applied(&dir)?;
+        stop_point!("reapply.marked");
     }
-    let mut records = Vec::new();
-    {
-        let log = CommitLog::open(&dir)?;
-        log.replay(|_, bytes| {
-            records.push(bytes.to_vec());
-            Ok(())
-        })?;
+    finish_removal(&core_dir, told);
+    Ok(())
+}
+
+/// Write the mark that the pass over `dir` has committed, synced, with the
+/// folder synced where the system can. On an error the mark is taken away
+/// again where it can be, and the pass fails: nobody is served.
+///
+/// Its order rests on the pass's commit being synced before this runs: a
+/// commit returns only once `Core::complete` has made it durable
+/// (`order.make_durable`, which syncs the log), so the records are on disk
+/// before the mark that says they are applied.
+fn mark_applied(dir: &Path) -> Result<()> {
+    let mark = dir.join(DONE);
+    let written = (|| {
+        fail_point!("reapply.mark");
+        let mut file = fs::File::create(&mark).map_err(io("marking the removals applied"))?;
+        std::io::Write::write_all(&mut file, b"applied\n")
+            .and_then(|()| file.sync_all())
+            .map_err(io("marking the removals applied"))?;
+        drop(file);
+        nfs::sync_names(dir)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&mark);
     }
-    reapply_records(db, &records, told)?;
-    fs::remove_dir_all(&dir).map_err(io("removing the revocations applied again"))?;
-    nfs::sync_names(&core_dir)
+    written
+}
+
+/// Remove `done`, removals already applied.
+fn remove_applied(done: &Path) -> Result<()> {
+    fail_point!("reapply.remove");
+    fs::remove_dir_all(done).map_err(io("removing the revocations applied again"))
+}
+
+/// Rename `dir`, removals applied, to `done`.
+fn rename_applied(dir: &Path, done: &Path) -> Result<()> {
+    fail_point!("reapply.rename");
+    fs::rename(dir, done).map_err(io("removing the revocations applied again"))
+}
+
+/// Remove what is left of removals already applied: `core/reapply` with
+/// its mark is renamed to `core/reapply.done` and the name change synced,
+/// then that folder is removed, file by file. Never fails: what cannot be
+/// renamed or removed is reported ([`StorageEvent::LeftoverKept`]) and
+/// tried again at the next open, and nothing reads it in between.
+///
+/// [`StorageEvent::LeftoverKept`]: crate::StorageEvent::LeftoverKept
+#[cfg_attr(not(feature = "auth"), allow(clippy::ptr_arg))]
+fn finish_removal(core: &Path, told: &mut Vec<crate::db::Told>) {
+    let dir = core.join(REAPPLY);
+    let done = core.join(REAPPLY_DONE);
+    let mut kept = |path: &Path, error: Error| {
+        told.push(crate::db::Told::Storage(
+            crate::observe::StorageEvent::LeftoverKept {
+                path: path.to_path_buf(),
+                error,
+            },
+        ));
+    };
+    let gone = io("removing the revocations applied again");
+    let applied = match dir.join(DONE).try_exists() {
+        Ok(applied) => applied,
+        Err(e) => return kept(&dir, gone(e)),
+    };
+    match done.try_exists() {
+        // An earlier removal that stopped: gone first, so the rename below
+        // finds its name free.
+        // The rename that made it synced first: a power cut must not keep
+        // removals of its files and lose the rename, which could bring
+        // `reapply` back in part.
+        Ok(true) => {
+            if let Err(err) = nfs::sync_names(core) {
+                return kept(core, err);
+            }
+            let removed = remove_applied(&done);
+            if let Err(err) = removed {
+                return kept(&done, err);
+            }
+            if let Err(err) = nfs::sync_names(core) {
+                return kept(core, err);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => return kept(&done, gone(e)),
+    }
+    if !applied {
+        return;
+    }
+    let renamed = rename_applied(&dir, &done);
+    if let Err(err) = renamed {
+        return kept(&dir, err);
+    }
+    stop_point!("reapply.renamed");
+    if let Err(err) = nfs::sync_names(core) {
+        return kept(core, err);
+    }
+    let removed = remove_applied(&done);
+    if let Err(err) = removed {
+        return kept(&done, err);
+    }
+    if let Err(err) = nfs::sync_names(core) {
+        kept(core, err);
+    }
 }
 
 /// The accounts of one realm whose change a restore's replay could not
@@ -2570,9 +2760,14 @@ fn reapply_records(
 ) -> Result<()> {
     use crate::engine::EngineId;
     db.commit_told(told, &mut |tx: &mut crate::Transaction<'_>| {
+        #[cfg(test)]
+        std::thread::sleep(TEST_PASS_DELAY.with(std::cell::Cell::get));
         // By realm: the accounts with a change that could not be read and
         // no erasure after it, as the last section staged answered.
         let mut unapplied: Vec<(u32, Unapplied)> = Vec::new();
+        // By realm: the accounts a second factor was removed again for and
+        // that no later commit erases, as the last section staged answered.
+        let mut removed: Vec<(u32, Vec<crate::AccountId>)> = Vec::new();
         for (at, bytes) in records.iter().enumerate() {
             let view = record::decode(bytes, at as u64)?;
             for section in &view.sections {
@@ -2580,12 +2775,25 @@ fn reapply_records(
                 if section.engine == EngineId::AUTH
                     && db.catalog_binds(section.collection, EngineId::AUTH)
                 {
-                    let left = tx.auth_of(section.collection).reapply(view.seq, section)?;
+                    let (left, gone) = tx.auth_of(section.collection).reapply(view.seq, section)?;
                     match unapplied.iter_mut().find(|(c, _)| *c == section.collection) {
                         Some((_, now)) => *now = left,
                         None => unapplied.push((section.collection, left)),
                     }
+                    match removed.iter_mut().find(|(c, _)| *c == section.collection) {
+                        Some((_, now)) => *now = gone,
+                        None => removed.push((section.collection, gone)),
+                    }
                 }
+            }
+        }
+        // Raised once this commit lands, and only for an account still
+        // there then.
+        for (collection, accounts) in removed {
+            for account in accounts {
+                tx.auth_of(collection)
+                    .security
+                    .push(crate::SecurityEvent::RestoreRemovedSecondFactor { account });
             }
         }
         // Refused before this commit: nothing is written, the removals stay
@@ -2602,6 +2810,37 @@ fn reapply_records(
         }
         Ok(())
     })
+    // Nothing else commits while the pass runs: a conflict on every try is
+    // the snapshot age limit, never damage. A commit too large is refused
+    // before anything is written. Either way a restore to a later point
+    // applies fewer again, and one to the latest point none.
+    .map_err(|err| match err {
+        Error::Conflict => Error::invalid(
+            "restored database",
+            "the revocations made after the restore point took longer to apply \
+             again than a commit may run (60 s); nothing was applied and the \
+             backup is not damaged; a restore to the latest point applies none",
+        ),
+        Error::Invalid {
+            field: "commit",
+            reason: "larger than 16 MiB",
+        } => Error::invalid(
+            "restored database",
+            "the revocations made after the restore point are larger than one \
+             commit may be (16 MiB); nothing was applied and the backup is not \
+             damaged; restore again, into a new directory, to a later point: \
+             the latest point applies none",
+        ),
+        err => err,
+    })
+}
+
+#[cfg(all(test, feature = "auth"))]
+thread_local! {
+    /// Tests only: how long each try of a pass on this thread waits first,
+    /// as a slow pass would.
+    pub(crate) static TEST_PASS_DELAY: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 #[cfg(not(feature = "auth"))]
@@ -4590,10 +4829,24 @@ mod tests {
         child.kill().unwrap();
         let _ = child.wait().unwrap();
 
+        // The lock comes free within moments of the kill. Only the lock is
+        // timed: the restore after it may be slow on a loaded machine.
         let started = Instant::now();
-        let at = restore(&to, root.join("restored"), RestorePoint::Latest).unwrap();
-        assert_eq!(at, first.position());
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let lock = loop {
+            match nfs::DirLock::acquire(&to) {
+                Err(Error::Locked) if started.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other,
+            }
+        };
+        let freed = started.elapsed();
+        assert!(lock.is_ok(), "still locked after {freed:?}");
+        drop(lock);
+        TEST_LOCK_WAIT.with(|cell| cell.set(Some(Duration::from_millis(200))));
+        let at = restore(&to, root.join("restored"), RestorePoint::Latest);
+        TEST_LOCK_WAIT.with(|cell| cell.set(None));
+        assert_eq!(at.unwrap(), first.position());
         add_page(&db, "/later");
         let next = db.backup(&to).unwrap();
         assert!(next.incremental());
@@ -4605,6 +4858,65 @@ mod tests {
     /// it, and the backup restores under the key it was taken with, never
     /// the new one. The next backup into the same directory, after the
     /// re-key, leaves a backup that restores under one key or the other.
+    /// An unseal between a first backup's look for the sealed mark and its
+    /// copy of it (an unseal does not wait for a backup) ends the backup as
+    /// a seal's turn does, with `Invalid`, not as a failed read; with
+    /// writes held for all of it or not. The next backup is taken.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_an_unseal_while_a_first_backup_copies_the_mark_ends_it_as_a_turn() {
+        for frozen in [false, true] {
+            let root = temp_dir();
+            let live = root.join("live");
+            let db = crate::Database::builder(&live)
+                .keys(crate::Keys::secret(&mut [63; 32]))
+                .open()
+                .unwrap();
+            let _ = db
+                .auth()
+                .sign_up("ann@example.com", "the account's own password")
+                .unwrap();
+            db.seal().unwrap();
+            let result = std::thread::scope(|scope| {
+                let db = &db;
+                let (ask, asked) = std::sync::mpsc::channel::<()>();
+                let (done, unsealed) = std::sync::mpsc::channel::<()>();
+                TEST_BEFORE_MARK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        if ask.send(()).is_ok() {
+                            let _ = unsealed.recv();
+                        }
+                    }));
+                });
+                let unseal = scope.spawn(move || {
+                    asked.recv().unwrap();
+                    db.unseal().unwrap();
+                    done.send(()).unwrap();
+                });
+                TEST_FROZEN.with(|f| f.set(frozen));
+                let result = db.backup(root.join("backup"));
+                TEST_FROZEN.with(|f| f.set(false));
+                TEST_BEFORE_MARK.with(|cell| drop(cell.borrow_mut().take()));
+                unseal.join().unwrap();
+                result
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::Error::Invalid {
+                        field: "backup",
+                        ..
+                    })
+                ),
+                "{frozen}: {result:?}"
+            );
+            assert!(!db.is_sealed());
+            let _ = db.backup(root.join("again")).unwrap();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     #[cfg(all(feature = "auth", feature = "content"))]
     #[test]
     fn test_a_first_backup_running_when_a_rekey_starts_holds_it_until_it_ends() {
@@ -4666,5 +4978,68 @@ mod tests {
         assert_eq!(new, again.is_ok(), "{again:?}");
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The ops a restore's pass visits in what it staged, for `accounts`
+    /// accounts whose password changed `rounds` times after the point.
+    #[cfg(feature = "auth")]
+    fn pass_visits(accounts: usize, rounds: usize) -> u64 {
+        let root = std::env::temp_dir().join(format!(
+            "nex-db-pass-work-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (dir, backup, into) = (root.join("db"), root.join("backup"), root.join("into"));
+        let point = {
+            let db = crate::open(&dir).unwrap();
+            let hash = db.auth().hash_password("a long password").unwrap();
+            let ids: Vec<crate::AccountId> = db
+                .commit(|tx| {
+                    (0..accounts)
+                        .map(|n| tx.auth().create_account(&format!("u{n}"), &hash))
+                        .collect()
+                })
+                .unwrap();
+            let point = db.backup(&backup).unwrap().position();
+            let other = db.auth().hash_password("another long password").unwrap();
+            for _ in 0..rounds {
+                db.commit(|tx| {
+                    for id in &ids {
+                        tx.auth().set_password(*id, &other)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let _ = db.backup(&backup).unwrap();
+            point
+        };
+        let _ = crate::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+        // The pass runs on the opening thread.
+        crate::auth::STAGED_VISITS.with(|v| v.set(0));
+        let db = crate::open(&into).unwrap();
+        let visits = crate::auth::STAGED_VISITS.with(std::cell::Cell::get);
+        assert!(!removals_waiting(&into).unwrap());
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+        visits
+    }
+
+    /// A restore's pass stages one update and one epoch raise per account,
+    /// each found without a scan of what it staged before: the ops its
+    /// scans visit stay below the records it applies, however many
+    /// accounts. Counted, not timed, so a slow machine cannot fail it. A
+    /// scan per update visits about the square of the accounts (160,000
+    /// here).
+    #[cfg(feature = "auth")]
+    #[test]
+    fn test_a_pass_visits_what_it_staged_a_bounded_number_of_times() {
+        let (accounts, rounds) = (400, 2);
+        let visits = pass_visits(accounts, rounds);
+        assert!(
+            visits <= (accounts * rounds) as u64,
+            "{visits} ops visited for {} records",
+            accounts * rounds
+        );
     }
 }

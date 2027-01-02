@@ -245,11 +245,19 @@ pub(crate) fn prepare(
             *keys = keys.without_seal();
         }
     }
+    // A primary's re-key replaces the shipment key with one from the new
+    // root key (0.9.59). A replica keeps the one its primary uses, until a
+    // shipment under the new one arrives (`Root::ship_keys`).
+    let ship = if switched == crate::core::state::NOT_SWITCHED {
+        old.ship_key(ship_label)
+    } else {
+        ready.key.derive(keys::SHIP_LABEL_NEXT)
+    };
     let next = Root {
         key: ready.key,
         ring: Some(KeyRing {
             generation: ready.generation,
-            ship: old.ship_key(ship_label),
+            ship,
             index: Some(old.index_key(keys::INDEX_LABEL)),
             lasting,
             retiring,

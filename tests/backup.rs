@@ -59,6 +59,9 @@ fn open(dir: &Path) -> Database {
     Database::open(dir).unwrap()
 }
 
+#[path = "support/random_restore.rs"]
+mod random_restore;
+
 #[test]
 fn test_a_full_backup_restores_every_engine() {
     let t = TempDir::new("full");
@@ -796,6 +799,104 @@ fn test_removals_after_the_restore_point_stay_and_no_role_comes_back() {
     assert!(db.auth().use_recovery_code(ann, &kept).unwrap());
 }
 
+/// A restore to a point before a TOTP secret was removed keeps it removed,
+/// and one enrolled after the point is not given back: the password alone
+/// signs in. The first open raises `RestoreRemovedSecondFactor` for that
+/// account only, once; an account that kept its secret keeps it.
+#[cfg(feature = "totp")]
+#[test]
+fn test_a_totp_secret_removed_after_the_restore_point_stays_removed() {
+    use nex_db::{Observer, SecurityEvent};
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<SecurityEvent>>>);
+    impl Observer for Events {
+        fn on_security_event(&self, event: &SecurityEvent) {
+            self.0.lock().unwrap().push(*event);
+        }
+    }
+    fn enrol(db: &Database, account: nex_db::AccountId) {
+        let enrollment = db.auth().add_totp(account).unwrap();
+        let secret = base32_decode(&enrollment.secret());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let code = format!("{:06}", crypt_io::otp::totp(&secret, now, 6).unwrap());
+        assert!(db.auth().confirm_totp(account, &code).unwrap());
+    }
+    let needs_code = |db: &Database, who: &str| {
+        matches!(
+            db.auth().verify_password(who, PASSWORD).unwrap(),
+            PasswordCheck::NeedsSecondFactor { .. }
+        )
+    };
+    let t = TempDir::new("totp-removed");
+    let backup = t.at("backup");
+    let (point, ann) = {
+        let db = open(&t.at("live"));
+        let ann = sign_up(&db, "ann@example.com");
+        let bob = sign_up(&db, "bob@example.com");
+        enrol(&db, ann);
+        enrol(&db, bob);
+        assert!(needs_code(&db, "ann@example.com"));
+        let point = db.backup(&backup).unwrap().position();
+        // After the point: Ann's secret replaced by a new one.
+        assert!(db.auth().remove_totp(ann).unwrap());
+        enrol(&db, ann);
+        assert!(needs_code(&db, "ann@example.com"));
+        let _ = db.backup(&backup).unwrap();
+        (point, ann)
+    };
+    let into = t.at("restored");
+    let _ = nex_db::restore(&backup, &into, RestorePoint::Position(point)).unwrap();
+    for first in [true, false] {
+        let events = Events::default();
+        let db = Database::builder(&into)
+            .observer(events.clone())
+            .open()
+            .unwrap();
+        assert!(matches!(
+            db.auth()
+                .verify_password("ann@example.com", PASSWORD)
+                .unwrap(),
+            PasswordCheck::Verified(_)
+        ));
+        assert!(needs_code(&db, "bob@example.com"));
+        let removed: Vec<_> = events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                SecurityEvent::RestoreRemovedSecondFactor { account } => Some(*account),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, if first { vec![ann] } else { vec![] });
+    }
+}
+
+#[cfg(feature = "totp")]
+fn base32_decode(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => panic!("not base32"),
+        };
+        buffer = (buffer << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    out
+}
+
 /// A restored database whose removals are still to apply (as while an
 /// unseal applies them, or after one failed; put back by hand here): a
 /// re-key is refused, since it would retire the keys they are sealed
@@ -846,5 +947,58 @@ fn test_a_rekey_waits_for_the_removals_of_a_restore() {
     assert!(!matches!(
         db.auth().validate(token.as_str()),
         Ok(Validation::Valid(_))
+    ));
+}
+
+/// Random account operations in two realms before and after a restore
+/// point, then a restore to every point: each open succeeds, and nothing
+/// taken away after the point is back (see `support/random_restore.rs`).
+/// Four fixed seeds; `NEX_RESTORE_SEEDS` adds more.
+#[test]
+fn test_restores_to_every_point_of_random_account_operations() {
+    for seed in random_restore::seeds(&[1, 2, 3, 5]) {
+        let t = TempDir::new(&format!("random-restore-{seed}"));
+        random_restore::run(&t.0, seed, 20, 1, &|dir, events| {
+            Database::builder(dir).observer(events).open()
+        });
+    }
+}
+
+/// A restored database opened sealed, its removals not applied yet: a
+/// backup of it is refused until an unseal applies them, so no backup
+/// holds the restore point's state without the removals waiting on it.
+#[test]
+fn test_a_backup_waits_for_a_restores_removals() {
+    use nex_db::ApiKeyCheck;
+    let t = TempDir::new("backup-before-removals");
+    let (live, backup) = (t.0.join("live"), t.0.join("backup"));
+    let (point, key) = {
+        let db = Database::open(&live).unwrap();
+        let ann = db.auth().sign_up("ann@example.com", PASSWORD).unwrap();
+        let key = db.auth().create_api_key(ann, &["a"], None).unwrap();
+        let point = db.backup(&backup).unwrap().position();
+        assert!(db.auth().revoke_api_key(key.id()).unwrap());
+        let _ = db.backup(&backup).unwrap();
+        (point, key.as_str().to_owned())
+    };
+    let restored = t.0.join("restored");
+    let _ = nex_db::restore(&backup, &restored, RestorePoint::Position(point)).unwrap();
+    std::fs::write(restored.join("auth").join("sealed"), b"sealed\n").unwrap();
+    let db = Database::open(&restored).unwrap();
+    let second = t.0.join("second");
+    let refused = db.backup(&second);
+    // Taken, it held the key as at the restore point, without the
+    // revocation waiting on it, and its restore gave the key back.
+    assert!(matches!(refused, Err(Error::Invalid { .. })), "{refused:?}");
+    assert!(!second.exists());
+    db.unseal().unwrap();
+    let _ = db.backup(&second).unwrap();
+    drop(db);
+    let again = t.0.join("again");
+    let _ = nex_db::restore(&second, &again, RestorePoint::Latest).unwrap();
+    let db = Database::open(&again).unwrap();
+    assert!(!matches!(
+        db.auth().validate_api_key(&key),
+        Ok(ApiKeyCheck::Valid { .. })
     ));
 }

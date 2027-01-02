@@ -207,6 +207,13 @@ struct Engines {
     /// One call at a time applies the removals a restore kept aside: an
     /// unseal answers once they are applied, whichever call applied them.
     reapplying: Mutex<()>,
+    /// True while a restored database applies the removals made after its
+    /// restore point, until they are all applied: every auth call but the
+    /// pass's own answers [`Error::Sealed`], and
+    /// [`is_sealed`](Database::is_sealed) says true. Set before the keys
+    /// are taken, so no caller is served in between.
+    #[cfg(feature = "auth")]
+    pass: AtomicBool,
     /// Raised as each seal begins, and when a seal is undone or the
     /// database unsealed, under `sealing`: a backup that reads the same
     /// number at its base and at its end saw no seal or unseal between.
@@ -271,9 +278,12 @@ struct Engines {
     /// How long a commit key is kept, in ms.
     #[cfg(any(feature = "auth", feature = "content"))]
     idempotency_window_ms: u64,
-    /// The key shipments to and from read replicas are sealed with;
-    /// `None` with split auth, where this process holds no root key.
-    ship_key: Option<crypt_io::Zeroizing<[u8; 32]>>,
+    /// The keys shipments to and from read replicas are sealed with: the
+    /// one a shipment is written under, and the one a replica also takes
+    /// after a re-key (see `Root::ship_keys`). `None` with split auth,
+    /// where this process holds no root key. Kept apart from `root`, which
+    /// a seal clears; a re-key changes them.
+    ship_keys: std::sync::RwLock<Option<keys::ShipKeys>>,
     /// Told of failed background compactions.
     observers: Observers,
     /// Background compactions that failed since the open, by store
@@ -420,6 +430,52 @@ impl Engines {
         Ok(())
     }
 
+    /// Hold every auth caller but the restore's pass ([`PassScope`]), or
+    /// let them through again; under the hosting lock, so a realm hosted
+    /// meanwhile starts as the others are.
+    ///
+    /// [`PassScope`]: crate::auth::PassScope
+    #[cfg(feature = "auth")]
+    fn set_pass(&self, on: bool) {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.pass.store(on, Ordering::Release);
+        for realm in std::iter::once(&self.auth)
+            .chain(self.realms.iter().filter_map(std::sync::OnceLock::get))
+        {
+            realm.set_gated(on);
+        }
+    }
+
+    /// Drop every auth key from memory, after a restore's pass that did
+    /// not end well: no checkpoint, no mark, and no other write, so it
+    /// works with writes stopped. The database counts as sealed; the
+    /// files still say unsealed, and the removals are still aside, so the
+    /// next open applies them before it serves anyone (and the next
+    /// unseal, in this process).
+    #[cfg(feature = "auth")]
+    fn drop_keys(&self) {
+        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sealed.store(true, Ordering::Release);
+        #[cfg(feature = "split-auth")]
+        if let Some(channel) = &self.channel {
+            // Unreachable auth process: it holds nothing this process
+            // serves, as every call fails, and its keys end with it.
+            let _ = crate::auth::split::drop_keys(channel);
+            return;
+        }
+        let _ = self.local_realms(&mut |engine| {
+            engine.seal_begin_flag();
+            engine.seal_finish();
+            Ok(())
+        });
+        drop(
+            self.root
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
+
     /// Start a seal: from now on new realms open sealed and auth commits
     /// are refused; then wait for the auth commits under way.
     #[cfg(feature = "auth")]
@@ -477,9 +533,10 @@ impl Engines {
     /// Unseal every realm with `root`. `undo` for a seal that failed, where
     /// realms may still hold their keys; else a failure seals again the
     /// realms it unsealed, so none holds its keys while the database is
-    /// sealed.
-    fn unseal_with(&self, root: keys::Root, undo: bool) -> Result<()> {
-        let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
+    /// sealed. `core` is given for an unseal (not an undo): the keys a
+    /// failure drops go with checkpoints held off, as in a seal.
+    fn unseal_with(&self, root: keys::Root, core: Option<&Core>) -> Result<()> {
+        let hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
         let done = self
             .local_realms(&mut |engine| engine.unseal(&realm_keys(&root, engine.collection())))
             .and_then(|()| {
@@ -487,7 +544,12 @@ impl Engines {
                 crate::auth::clear_sealed(&self.dir.join("auth"))
             });
         if let Err(err) = done {
-            if !undo {
+            if let Some(core) = core {
+                // Checkpoints before hosting, the order a checkpoint and a
+                // re-key take them in.
+                drop(hosting);
+                let _held = core.hold_checkpoints();
+                let _hosting = self.hosting.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = self.local_realms(&mut |engine| {
                     engine.seal_finish();
                     Ok(())
@@ -505,9 +567,12 @@ impl Engines {
 
     /// Unseal: fetch the root key again from its source and check it.
     #[cfg(feature = "auth")]
-    fn unseal(&self) -> Result<()> {
+    fn unseal(&self, core: &Core) -> Result<()> {
         #[cfg(feature = "split-auth")]
         if let Some(channel) = &self.channel {
+            // A failed unseal in the auth process drops the keys it took:
+            // no checkpoint may run there meanwhile.
+            let _held = core.hold_checkpoints();
             crate::auth::split::unseal(channel)?;
             self.sealed.store(false, Ordering::Release);
             return Ok(());
@@ -517,7 +582,10 @@ impl Engines {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        self.unseal_with(keys::root_key(&keys, &self.dir.join("auth"), false)?, false)
+        self.unseal_with(
+            keys::root_key(&keys, &self.dir.join("auth"), false)?,
+            Some(core),
+        )
     }
 
     /// Re-key: a new root key from `keys`, and new encryption keys for
@@ -652,6 +720,7 @@ impl Engines {
         })
         .map_err(RekeyFailed::After)?;
         stop_point!("rekey.switched");
+        self.refresh_ship_keys();
         if let Some(record) = record {
             record.rekeyed().map_err(RekeyFailed::After)?;
         }
@@ -751,6 +820,52 @@ impl Engines {
             .is_some_and(|ring| !ring.retiring.is_empty())
     }
 
+    /// The shipment keys again from the root key and the ring, after the
+    /// ring changed.
+    #[cfg(feature = "auth")]
+    fn refresh_ship_keys(&self) {
+        let keys = self
+            .root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|root| root.ship_keys(crate::replica::KEY_LABEL));
+        if let Some(keys) = keys {
+            *self
+                .ship_keys
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(keys);
+        }
+    }
+
+    /// A replica's first shipment under the shipment key its primary's
+    /// re-key took: the ring keeps that key in place of the previous one,
+    /// which no longer opens a shipment here.
+    #[cfg(feature = "auth")]
+    fn take_next_ship_key(&self) -> Result<()> {
+        let mut slot = self.root.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(root) = slot.as_mut() else {
+            return Ok(());
+        };
+        let Some(next) = root.ship_keys(crate::replica::KEY_LABEL).next else {
+            return Ok(());
+        };
+        let Some(ring) = root.ring.as_mut() else {
+            return Ok(());
+        };
+        let mut written = ring.clone();
+        written.ship = next;
+        keys::write_ring(&self.dir.join("auth"), &root.key, &written)?;
+        *ring = written;
+        let keys = root.ship_keys(crate::replica::KEY_LABEL);
+        drop(slot);
+        *self
+            .ship_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(keys);
+        Ok(())
+    }
+
     /// A replica's ring made a primary's (`reauthenticate`): the previous
     /// seal keys and the replica flag go, the previous file keys stay for
     /// the values the pass has not sealed again yet. Written after the
@@ -819,7 +934,7 @@ impl Engines {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         match root {
-            Some(root) => self.unseal_with(root, true),
+            Some(root) => self.unseal_with(root, None),
             // The keys were dropped: the seal took effect.
             None => Ok(()),
         }
@@ -970,6 +1085,7 @@ impl Registry for Engines {
                         collection.id,
                         &collection.definition,
                     )?;
+                    remote.set_gated(self.pass.load(Ordering::Acquire));
                     return place(&self.realms, AuthSlot::Remote(remote));
                 }
                 // Sealed, the realm opens without its keys, as every other
@@ -990,6 +1106,7 @@ impl Registry for Engines {
                 )?;
                 crash_point!();
                 engine.adopt(&collection.definition)?;
+                engine.set_gated(self.pass.load(Ordering::Acquire));
                 place(&self.realms, AuthSlot::Local(engine))?;
                 self.rebalance()
             }
@@ -1498,12 +1615,7 @@ impl Database {
                     "start from a restored backup of the primary",
                 ));
             }
-            if core
-                .dir()
-                .join("core")
-                .join(crate::backup::REAPPLY)
-                .exists()
-            {
+            if crate::backup::removals_waiting(core.dir())? {
                 return Err(Error::invalid(
                     "replica",
                     "restored to an earlier point: restore with RestorePoint::Latest",
@@ -1609,9 +1721,9 @@ impl Database {
                 ..keys::root_key(&builder.keys, &auth_dir, new_database)?
             }),
         };
-        let ship_key = root
+        let ship_keys = root
             .as_ref()
-            .map(|root| root.ship_key(crate::replica::KEY_LABEL));
+            .map(|root| root.ship_keys(crate::replica::KEY_LABEL));
         // The state record's keys, from the current generation's content
         // root and the database id. With split auth this process holds no
         // root key; the auth process hands over the content root.
@@ -1639,30 +1751,18 @@ impl Database {
         };
         #[cfg(feature = "content")]
         let state_keys = state_keys.or_else(|| content_root.as_ref().map(|c| c.state_keys(&db_id)));
-        // Before any store opens, from the key ring alone (with split auth
-        // the auth process does the same):
-        // - A re-key a version before 0.9.57 began and did not finish (see
-        //   `KeyRing::begun_by_an_earlier_version`). That version finishes
-        //   it; taken over here, the previous keys could go while values
-        //   still need them. Refused under `reauthenticate` too.
-        // - A replica's directory whose re-key has not finished: its ring
-        //   still holds the previous seal keys. Only a replica opens it, or
-        //   `reauthenticate`, which makes it a primary's.
+        // Before any store opens, from the key ring alone; with split auth
+        // the auth process runs the same function.
         #[cfg(test)]
         let checked = !builder.skip_unfinished_check;
         #[cfg(not(test))]
         let checked = true;
-        if let Some(ring) = root
-            .as_ref()
-            .and_then(|root| root.ring.as_ref())
-            .filter(|_| checked)
-        {
-            if !new_database && ring.begun_by_an_earlier_version() {
-                return Err(Error::RekeyUnfinished { replica: false });
-            }
-            if !builder.replica && !builder.accept_state && ring.replica {
-                return Err(Error::RekeyUnfinished { replica: true });
-            }
+        if checked {
+            crate::core::keys::check_ring_at_open(
+                root.as_ref().and_then(|root| root.ring.as_ref()),
+                new_database,
+                builder.replica || builder.accept_state,
+            )?;
         }
         #[cfg(feature = "auth")]
         let root = if sealed { None } else { root };
@@ -1729,6 +1829,8 @@ impl Database {
             #[cfg(feature = "auth")]
             accept_state: builder.accept_state,
             #[cfg(feature = "auth")]
+            pass: AtomicBool::new(false),
+            #[cfg(feature = "auth")]
             realms: [const { std::sync::OnceLock::new() }; MAX_EXTRA],
             #[cfg(feature = "content")]
             content: ContentEngine::open(
@@ -1757,7 +1859,7 @@ impl Database {
             #[cfg(any(feature = "auth", feature = "content"))]
             idempotency_window_ms: u64::try_from(builder.idempotency_window.as_millis())
                 .unwrap_or(u64::MAX),
-            ship_key,
+            ship_keys: std::sync::RwLock::new(ship_keys),
             observers: builder.observers.clone(),
             compaction_failures: Mutex::new(Vec::new()),
         };
@@ -1975,10 +2077,20 @@ impl Database {
         }
         // A restored database applies again the revocations made after its
         // restore point, before anything else. Sealed, at the unseal.
+        // Nobody holds the database yet, and no thread of its own has
+        // started; held all the same, so nothing but the pass is served.
         #[cfg(feature = "auth")]
         if !sealed {
+            db.inner.engines.set_pass(true);
             db.reapply_pending()?;
+            db.inner.engines.set_pass(false);
             db.mark_unfinished_rekey()?;
+        } else if crate::backup::removals_waiting(db.path())? {
+            // Opened sealed with removals waiting: held from the open, so
+            // no call passes the gate before the unseal takes the keys and
+            // goes on to read them while the pass runs. Let go only when a
+            // pass ends well.
+            db.inner.engines.set_pass(true);
         }
         #[cfg(not(feature = "auth"))]
         db.reapply_pending()?;
@@ -2120,12 +2232,33 @@ impl Database {
     ///   changed since the directory's last backup: refused before anything
     ///   is written there. Unseal and take it again, or back up into a new
     ///   directory and keep this one until the damage is repaired, since it
-    ///   may hold the only good copy of the slot.
+    ///   may hold the only good copy of the slot. Since 0.9.59, on a
+    ///   restored database opened sealed whose removals made after the
+    #[cfg_attr(
+        feature = "auth",
+        doc = "  restore point are not applied yet: [`unseal`](Self::unseal)"
+    )]
+    #[cfg_attr(
+        not(feature = "auth"),
+        doc = "  restore point are not applied yet: `unseal` (auth builds)"
+    )]
+    ///   applies them; nothing was written.
     /// - [`Error::Locked`] when another backup into `to`, or a restore from
     ///   it, is running, from this process or another: the directory was
     ///   not changed. Try again once it has finished.
     /// - [`Error::Storage`] when a file cannot be read or written.
     pub fn backup(&self, to: impl AsRef<Path>) -> Result<crate::BackupInfo> {
+        // A restored database whose removals are not applied yet holds the
+        // restore point's state, and the removals wait apart from the log
+        // a backup copies: such a backup would give them back. Only a
+        // restore makes the folder, and only a pass that ended well
+        // removes it, so asking once, before anything is written, holds.
+        if crate::backup::removals_waiting(self.path())? {
+            return Err(Error::invalid(
+                "backup",
+                "the removals made after the restore point are not applied yet; unseal first",
+            ));
+        }
         // A re-key waits for a backup; a seal does not (see `backup`).
         let keys = self
             .inner
@@ -2286,15 +2419,37 @@ impl Database {
         &self.inner.engines
     }
 
-    pub(crate) fn ship_key(&self) -> Option<&[u8; 32]> {
-        self.inner.engines.ship_key.as_deref()
+    /// The shipment keys: the one shipments are written under, and the
+    /// other one a replica takes (see `Root::ship_keys`).
+    pub(crate) fn ship_keys(&self) -> Option<keys::ShipKeys> {
+        self.inner
+            .engines
+            .ship_keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A shipment opened under the second shipment key: from now on it is
+    /// the only one (see `Root::ship_keys`). Written to the key ring first.
+    pub(crate) fn take_next_ship_key(&self) -> Result<()> {
+        #[cfg(feature = "auth")]
+        self.inner.engines.take_next_ship_key()?;
+        Ok(())
     }
 
     /// Commit records shipped from a primary. See [`Core::receive`].
+    /// What a checkpoint found is reported after, with the replica's
+    /// receive lock let go ([`after_receive`](Self::after_receive)).
     pub(crate) fn receive(&self, records: Vec<Arc<[u8]>>) -> Result<crate::core::record::Seq> {
-        let received = self.inner.core.receive(&self.inner.engines, records);
+        self.inner.core.receive(&self.inner.engines, records)
+    }
+
+    /// Report what the checkpoints of a receive found: storage events, told
+    /// to observers once the replica's receive lock is let go, since one
+    /// may call back into the replica.
+    pub(crate) fn after_receive(&self) {
         self.inner.report_after_checkpoint();
-        received
     }
 
     /// The position of the last visible commit, to start a change feed
@@ -2419,8 +2574,11 @@ impl Database {
     /// accounts, validate or issue tokens, or sign anything.
     ///
     /// The seal refuses new auth commits, waits for the ones under way,
-    /// checkpoints, writes a mark into the auth directory, and drops the
-    /// keys. The mark outlives the process: the database opens sealed
+    /// checkpoints, waits for another checkpoint under way, writes a mark
+    /// into the auth directory, and drops the keys. So a seal may take two
+    /// checkpoints: each writes what the stores took in since the last one
+    /// (by default at most 64 MiB of log, which took 0.03 to 0.8 s on
+    /// GitHub-hosted Linux and Windows runners). The mark outlives the process: the database opens sealed
     /// until it is unsealed. It still checks its root key when it opens.
     /// Raises [`SecurityEvent::Sealed`](crate::SecurityEvent::Sealed). A
     /// database already sealed stays as it is. A seal waits for a later
@@ -2473,10 +2631,20 @@ impl Database {
             crash_point!();
             self.inner.core.checkpoint(engines, false)?;
             crash_point!();
+            #[cfg(test)]
+            crate::auth::before_seal_finish();
+            // The keys go with checkpoints held off. A checkpoint that
+            // started after the one above still fetches the keys for its
+            // mark and the session checkpoint; finding them gone midway, it
+            // failed and stopped writes.
+            let _held = self.inner.core.hold_checkpoints();
             engines.seal_finish()
         });
         if done.is_err() {
-            // Back to serving auth calls, when the keys are still held.
+            // Back to serving auth calls, when the keys are still held. An
+            // undo in the auth process that fails drops what it fetched:
+            // checkpoints are held off, as for every drop of the keys.
+            let _held = self.inner.core.hold_checkpoints();
             let _ = engines.seal_undo();
         }
         // Observers are told with the seal lock let go: one may seal,
@@ -2514,8 +2682,10 @@ impl Database {
     /// What does not change: the keyed digests of tokens, API keys,
     /// recovery codes, passkey credential ids, and identifiers (nex-db never
     /// keeps what they digest, so it cannot digest them again under a new
-    /// key), the audit chain's keys and the audit export signing key, and
-    /// the shipment key of read replicas. The ring keeps them. Old versions
+    /// key), and the audit chain's keys and the audit export signing key.
+    /// The ring keeps them. Since 0.9.59 the shipment key of read replicas
+    /// changes, to one from the new key (see [`Replica`](crate::Replica));
+    /// before, it stayed. Old versions
     /// of the values sealed again stay in the account store's older files
     /// until compaction rewrites them, and a backup taken before the re-key
     /// still opens with the old key.
@@ -2527,8 +2697,9 @@ impl Database {
     /// ("Re-keying") lists what else to do.
     ///
     /// A read replica of a re-keyed primary stops receiving with
-    /// [`Error::KeyUnavailable`] at the first auth change under the new
-    /// keys; re-key it with the same key and receive again. Raises
+    /// [`Error::KeyUnavailable`] at the first shipment after the re-key
+    /// (before 0.9.59, at the first auth change under the new keys); re-key
+    /// it with the same key and receive again. Raises
     /// [`SecurityEvent::Rekeyed`](crate::SecurityEvent::Rekeyed).
     ///
     /// # Errors
@@ -2551,6 +2722,37 @@ impl Database {
     #[cfg(feature = "auth")]
     #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
     pub fn rekey(&self, keys: Keys) -> Result<()> {
+        let untold = self.rekey_untold(keys);
+        self.tell_rekeyed(untold)
+    }
+
+    /// A re-key with what it tells observers kept back: a replica tells
+    /// them once its receive lock is let go too ([`tell_rekeyed`]).
+    ///
+    /// [`tell_rekeyed`]: Self::tell_rekeyed
+    #[cfg(feature = "auth")]
+    pub(crate) fn rekey_untold(&self, keys: Keys) -> Untold {
+        let mut told = Vec::new();
+        let done = self.rekey_locked(&keys, &mut told);
+        Untold { told, done }
+    }
+
+    /// Tell observers what a re-key kept back, then return its result.
+    #[cfg(feature = "auth")]
+    pub(crate) fn tell_rekeyed(&self, untold: Untold) -> Result<()> {
+        // Called with every lock let go: an observer may seal, back up, or
+        // re-key. That includes what the re-key's own commit tells, on the
+        // failed path too.
+        let Untold { told, done } = untold;
+        self.tell_kept(told, &done);
+        self.inner.report_after_checkpoint();
+        done?;
+        self.inner.observers.security(crate::SecurityEvent::Rekeyed);
+        Ok(())
+    }
+
+    #[cfg(feature = "auth")]
+    fn rekey_locked(&self, keys: &Keys, told: &mut Vec<Told>) -> Result<()> {
         let engines = &self.inner.engines;
         if COMMITTING.with(Cell::get) > 0 {
             return Err(Error::invalid("rekey", "called from inside a commit"));
@@ -2565,12 +2767,7 @@ impl Database {
         // A restored database whose removals are not applied yet (an
         // unseal is applying them, or one failed): a re-key would retire the
         // keys they are sealed under.
-        if self
-            .path()
-            .join("core")
-            .join(crate::backup::REAPPLY)
-            .exists()
-        {
+        if crate::backup::removals_waiting(self.path())? {
             return Err(Error::invalid(
                 "rekey",
                 "the removals made after the restore point are not applied yet; unseal first",
@@ -2580,18 +2777,10 @@ impl Database {
             .rekeying
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut told = Vec::new();
-        let done = self.rekey_held(&keys, &mut told);
-        // Observers are told with both locks let go: one may seal, back
-        // up, or re-key. That includes what the re-key's own commit tells,
-        // on the failed path too.
+        let done = self.rekey_held(keys, told);
         drop(held);
         drop(one);
-        self.tell_kept(told, &done);
-        self.inner.report_after_checkpoint();
-        done?;
-        self.inner.observers.security(crate::SecurityEvent::Rekeyed);
-        Ok(())
+        done
     }
 
     /// Tests only: a re-key's switch alone, as a stop right after it leaves
@@ -2631,6 +2820,28 @@ impl Database {
         self.inner
             .engines
             .local_spaces(&mut |engine| engine.pretend_pass_done());
+    }
+
+    /// Tests only: the key ring's shipment key replaced with `ship`, on
+    /// disk and here, as a version before 0.9.59 leaves it at a re-key.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn set_ship_key_for_test(&self, ship: crypt_io::Zeroizing<[u8; 32]>) {
+        let engines = &self.inner.engines;
+        {
+            let mut slot = engines.root.write().unwrap();
+            let root = slot.as_mut().unwrap();
+            let ring = root.ring.as_mut().unwrap();
+            ring.ship = ship;
+            keys::write_ring(&engines.dir.join("auth"), &root.key, ring).unwrap();
+        }
+        engines.refresh_ship_keys();
+    }
+
+    /// Tests only: where the default space's pass stands, and the row the
+    /// store keeps of it.
+    #[cfg(all(test, feature = "auth", feature = "content"))]
+    pub(crate) fn content_pass_position(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        self.inner.engines.content.pass_position()
     }
 
     /// Tests only: some realm's engine holds a previous log seal key.
@@ -2947,6 +3158,20 @@ impl Database {
         (held && engines.auth.local().is_some()).then_some(status)
     }
 
+    /// Tests of split auth only, and may go at any time: whether the auth
+    /// process holds its keys, read from its sealed flag (it drops its keys
+    /// when it sets the flag); `None` without an auth process, or when it
+    /// does not answer.
+    #[cfg(feature = "split-auth")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn auth_process_holds_keys(&self) -> Option<bool> {
+        let channel = self.inner.engines.channel.as_ref()?;
+        crate::auth::split::sealed(channel)
+            .ok()
+            .map(|sealed| !sealed)
+    }
+
     /// Unseal a sealed database: fetch the root key again from its source
     /// (as [`Builder::keys`] set it), check it, and serve auth calls again.
     /// Sessions issued before the seal are valid again, as long as they
@@ -2962,10 +3187,16 @@ impl Database {
     ///   written. The database stays sealed; call again.
     /// - For a restored database opened sealed, an error from applying the
     ///   removals made after the restore point (a seal that came in
-    ///   meanwhile, for one): the database is unsealed, and they are applied
-    ///   at the next unseal or open. An unseal answers `Ok` only once they
-    ///   are applied, also one that finds the database unsealed already
-    ///   (since 0.9.56); a re-key is refused until then.
+    ///   meanwhile, or a failed write, for example). Since 0.9.59 auth
+    ///   calls answer [`Error::Sealed`] from the open until the removals
+    ///   are applied, and `is_sealed` stays true; a backup is refused until
+    ///   then too. After the error the database is sealed again, its sealed
+    ///   mark written; when the mark cannot be written either (writes
+    ///   stopped, for one), every key is dropped from memory without a
+    ///   write, and the next open applies the removals before it serves
+    ///   anyone. Before 0.9.59 it stayed unsealed. An unseal answers `Ok`
+    ///   only once they are applied, also one that finds the database
+    ///   unsealed already (since 0.9.56); a re-key is refused until then.
     /// - [`Error::RestoreRefused`] for a restored database opened sealed
     ///   whose removals include a change that cannot be applied again (its
     ///   account's data key slot in the backup is damaged or missing): the
@@ -2986,7 +3217,15 @@ impl Database {
             return self.reapply_or_seal();
         }
         let _ = engines.seal_turns.fetch_add(1, Ordering::AcqRel);
-        engines.unseal()?;
+        // A restored database opened sealed: until its removals are
+        // applied, only the pass that applies them may use the keys. The
+        // open holds callers already; held here too, before the keys are
+        // taken, for removals that came to wait after the open.
+        // A failure to tell counts as removals waiting.
+        if crate::backup::removals_waiting(self.path()).unwrap_or(true) {
+            engines.set_pass(true);
+        }
+        engines.unseal(&self.inner.core)?;
         // With the seal lock let go: the commit below and the event tell
         // observers, and one may seal, unseal, or re-key. A restored
         // database opened sealed applies its removals now.
@@ -2995,35 +3234,75 @@ impl Database {
         self.inner
             .observers
             .security(crate::SecurityEvent::Unsealed);
-        self.seal_if_refused(reapplied)
+        self.seal_if_failed(reapplied)
     }
 
     /// Apply the removals a restore kept aside ([`reapply_pending`]),
-    /// sealed again when they are refused.
+    /// sealed again when they are not all applied.
     ///
     /// [`reapply_pending`]: Self::reapply_pending
     #[cfg(feature = "auth")]
     fn reapply_or_seal(&self) -> Result<()> {
         let reapplied = self.reapply_pending();
-        self.seal_if_refused(reapplied)
+        self.seal_if_failed(reapplied)
     }
 
-    /// A restore whose removals cannot all be applied
-    /// ([`Error::RestoreRefused`]) must not serve auth calls: an account
-    /// would be back as it was at the restore point. Sealed again, and the
-    /// refusal is answered either way; `is_sealed()` says whether the seal
-    /// took (it fails as [`seal`](Self::seal) does, on a failed checkpoint
-    /// or mark).
+    /// Drop the keys after a failed pass whose seal failed too, unless a
+    /// pass has applied the removals since: another unseal's pass that
+    /// ended well, whose caller was told the database is open. Decided
+    /// under the lock every pass holds, by `core/reapply`, which only a
+    /// pass that ended well removes: a pass that starts after the keys are
+    /// dropped finds none and fails, and its caller is told so.
     #[cfg(feature = "auth")]
-    fn seal_if_refused(&self, reapplied: Result<()>) -> Result<()> {
-        if matches!(reapplied, Err(Error::RestoreRefused { .. })) {
-            let _ = self.seal();
+    fn drop_keys_unless_applied(&self) {
+        let engines = &self.inner.engines;
+        let held = engines
+            .reapplying
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A failure to tell counts as removals waiting: the keys go.
+        if crate::backup::removals_waiting(self.path()).unwrap_or(true) {
+            // With checkpoints held off, as a seal drops them.
+            let _checkpoints = self.inner.core.hold_checkpoints();
+            engines.drop_keys();
         }
-        reapplied
+        drop(held);
+    }
+
+    /// A restore whose removals were not all applied must not serve auth
+    /// calls, whatever stopped them: an account could be back as it was
+    /// at the restore point, with a second factor, a key, or a password it
+    /// had replaced or removed since, and a TOTP secret enrolled meanwhile
+    /// would be taken for the one removed when the pass runs again.
+    ///
+    /// Once the pass ends well, every caller is let through. After any
+    /// error of the pass ([`Error::RestoreRefused`] or another) the
+    /// database is sealed, and the error is answered: first as
+    /// [`seal`](Self::seal) seals (a checkpoint and the sealed mark, so the
+    /// next open opens sealed); when that fails too (writes stopped, for
+    /// one), every key is dropped from memory without a write, and the
+    /// next open applies the removals before it serves anyone. Callers
+    /// stay held either way until a pass ends well.
+    #[cfg(feature = "auth")]
+    fn seal_if_failed(&self, reapplied: Result<()>) -> Result<()> {
+        match reapplied {
+            Ok(()) => {
+                self.inner.engines.set_pass(false);
+                Ok(())
+            }
+            Err(err) => {
+                if self.seal().is_err() {
+                    self.drop_keys_unless_applied();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// True while the database is sealed ([`seal`](Self::seal)), from the
-    /// start of a seal to the end of an unseal. This is the answer: the
+    /// start of a seal to the end of an unseal. For a restored database,
+    /// also until the removals made after its restore point are applied:
+    /// auth calls answer [`Error::Sealed`] meanwhile. This is the answer: the
     /// `Sealed` and `Unsealed` events are raised once the seal lock is let
     /// go, so with a seal and an unseal on two threads they can arrive in
     /// the other order.
@@ -3031,7 +3310,8 @@ impl Database {
     #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
     #[must_use]
     pub fn is_sealed(&self) -> bool {
-        self.inner.engines.sealed.load(Ordering::Acquire)
+        let engines = &self.inner.engines;
+        engines.sealed.load(Ordering::Acquire) || engines.pass.load(Ordering::Acquire)
     }
 
     /// Define a realm named `name`: a namespace of accounts and sessions of
@@ -3075,6 +3355,12 @@ impl Database {
     /// Replace the policy of realm `name` (`"users"` is the default
     /// realm). It applies to sign-ins and sessions from now on; sessions
     /// already issued keep their limits.
+    ///
+    /// A restore to an earlier point ([`restore`](crate::restore)) gives
+    /// back each realm's policy as it was at that point, stricter or not:
+    /// a policy set later is not applied again. Set the policies again
+    /// after such a restore, before the database serves anyone (an
+    /// application that sets them at each start does).
     ///
     /// # Errors
     ///
@@ -3677,7 +3963,11 @@ impl Database {
             .reapplying
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let done = crate::backup::reapply(self, &mut told);
+        let done = {
+            #[cfg(feature = "auth")]
+            let _pass = crate::auth::PassScope::enter();
+            crate::backup::reapply(self, &mut told)
+        };
         drop(held);
         self.tell_kept(told, &done);
         self.inner.report_after_checkpoint();
@@ -3729,6 +4019,7 @@ impl Database {
             Told::Commit(info) => self.inner.observers.commit(&info),
             #[cfg(feature = "auth")]
             Told::Security(event) => self.inner.observers.security(event),
+            Told::Storage(event) => self.inner.observers.storage(&event),
             Told::Failed => {}
         }
     }
@@ -4130,12 +4421,22 @@ pub enum Committed<T> {
     },
 }
 
+/// A re-key's result with what it tells observers, kept back until every
+/// lock of the caller is let go.
+#[cfg(feature = "auth")]
+pub(crate) struct Untold {
+    told: Vec<Told>,
+    done: Result<()>,
+}
+
 /// What a commit tells observers once it landed (or that it failed),
 /// kept when the caller holds a lock.
 pub(crate) enum Told {
     Commit(CommitInfo),
     #[cfg(feature = "auth")]
     Security(crate::SecurityEvent),
+    /// A storage event from the work around a commit.
+    Storage(crate::observe::StorageEvent),
     /// The commit failed; the caller tells `on_error` with its error.
     Failed,
 }
@@ -4318,6 +4619,806 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::{Database, Health, Observer, StorageEvent};
+
+    /// A database restored to a point before an API key was revoked, made
+    /// to open sealed: the revocation waits for the unseal. Returns the
+    /// test's root directory, the restored directory, and the key.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn sealed_restore_with_a_revoked_key(name: &str) -> (PathBuf, PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "nex-db-{name}-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (live, backup, into) = (root.join("live"), root.join("backup"), root.join("into"));
+        let (point, key) = {
+            let db = crate::open(&live).unwrap();
+            let ann = db.auth().sign_up("ann", "a long password").unwrap();
+            let key = db.auth().create_api_key(ann, &["a"], None).unwrap();
+            let point = db.backup(&backup).unwrap().position();
+            assert!(db.auth().revoke_api_key(key.id()).unwrap());
+            let _ = db.backup(&backup).unwrap();
+            (point, key.as_str().to_owned())
+        };
+        let _ = crate::restore(&backup, &into, crate::RestorePoint::Position(point)).unwrap();
+        std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+        (root, into, key)
+    }
+
+    /// When whether a restore's removals wait cannot be told, nothing
+    /// takes it as "none": the open fails, a backup is refused with the
+    /// error, and an unseal holds callers and ends sealed.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_failure_to_look_for_a_restores_removals_fails_closed() {
+        use crate::{ApiKeyCheck, Error};
+
+        let (root, into, key) = sealed_restore_with_a_revoked_key("removals-unknown");
+        let db = crate::open(&into).unwrap();
+        let dir = db.path().to_path_buf();
+        let plant = |on: bool| {
+            *crate::backup::PLANT_REAPPLY_ERROR.lock().unwrap() = on.then(|| dir.clone());
+        };
+        plant(true);
+        let second = root.join("second");
+        assert!(matches!(db.backup(&second), Err(Error::Storage { .. })));
+        assert!(!second.exists());
+        assert!(db.unseal().is_err());
+        assert!(db.is_sealed());
+        assert!(matches!(
+            db.auth().validate_api_key(&key),
+            Err(Error::Sealed)
+        ));
+        drop(db);
+        assert!(crate::open(&dir).is_err());
+        plant(false);
+        let db = crate::open(&dir).unwrap();
+        db.unseal().unwrap();
+        assert!(!matches!(
+            db.auth().validate_api_key(&key),
+            Ok(ApiKeyCheck::Valid { .. })
+        ));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A database restored to a point before an API key was revoked and
+    /// `rounds` password changes of each of `accounts` accounts (`u0`, ...):
+    /// "a password given up", then "the last long password". With `page`
+    /// above 0, each round's commit also creates a page with a text field
+    /// of that many bytes: bytes in the records kept for the pass that the
+    /// pass reads past. Returns the test's root directory, the restored
+    /// directory, and the key.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn restore_before_password_changes(
+        name: &str,
+        accounts: usize,
+        rounds: usize,
+        page: usize,
+    ) -> (PathBuf, PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "nex-db-{name}-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (live, backup, into) = (root.join("live"), root.join("backup"), root.join("into"));
+        let (point, key) = {
+            let db = crate::open(&live).unwrap();
+            let hash = db.auth().hash_password("the first long password").unwrap();
+            let ids: Vec<crate::AccountId> = db
+                .commit(|tx| {
+                    (0..accounts)
+                        .map(|n| tx.auth().create_account(&format!("u{n}"), &hash))
+                        .collect()
+                })
+                .unwrap();
+            let key = db.auth().create_api_key(ids[0], &["a"], None).unwrap();
+            let point = db.backup(&backup).unwrap().position();
+            let old = db.auth().hash_password("a password given up").unwrap();
+            let last = db.auth().hash_password("the last long password").unwrap();
+            for round in 0..rounds {
+                let to = if round + 1 < rounds { &old } else { &last };
+                db.commit(|tx| {
+                    for id in &ids {
+                        tx.auth().set_password(*id, to)?;
+                    }
+                    if page > 0 {
+                        let text: String = (0..page)
+                            .map(|i| char::from(b'a' + ((i * 7 + round) % 26) as u8))
+                            .collect();
+                        let _ = tx.content().create(
+                            crate::Entity::new("page")
+                                .path(format!("/round{round}"))
+                                .field("body", text),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert!(db.auth().revoke_api_key(key.id()).unwrap());
+            let _ = db.backup(&backup).unwrap();
+            (point, key.as_str().to_owned())
+        };
+        let _ = crate::restore(&backup, &into, crate::RestorePoint::Position(point)).unwrap();
+        (root, into, key)
+    }
+
+    /// A pass that runs past the snapshot age limit on every try fails the
+    /// open with an error that names the time, not damage; nothing is
+    /// applied, and the next open on a quicker pass applies every removal.
+    #[test]
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn test_a_pass_out_of_time_says_so_and_applies_nothing() {
+        use std::time::Duration;
+
+        let (root, into, key) = restore_before_password_changes("pass-time", 2, 1, 0);
+        let age = |d: Duration| crate::core::pipeline::TEST_SNAPSHOT_AGE.with(|a| a.set(d));
+        let delay = |d: Duration| crate::backup::TEST_PASS_DELAY.with(|a| a.set(d));
+        age(Duration::from_millis(200));
+        delay(Duration::from_millis(300));
+        let opened = crate::open(&into).map(|_| ());
+        delay(Duration::ZERO);
+        age(crate::core::pipeline::MAX_SNAPSHOT_AGE);
+        let Err(err) = opened else {
+            panic!("the pass did not run out of time");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::Error::Invalid {
+                    field: "restored database",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("60 s") && text.contains("not damaged"),
+            "{text}"
+        );
+        assert!(crate::backup::removals_waiting(&into).unwrap());
+        let db = crate::open(&into).unwrap();
+        applied_once(&db, &key);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pass larger than one commit may be fails the open with an error
+    /// that names the size and the way back, before anything is written:
+    /// the removals still wait, the next open with room applies every one,
+    /// and a restore to the latest point opens without a pass.
+    #[test]
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn test_a_pass_too_large_says_so_and_applies_nothing() {
+        let (root, into, key) = restore_before_password_changes("pass-size", 2, 1, 0);
+        let cap = |n: usize| crate::core::pipeline::TEST_MAX_RECORD.with(|c| c.set(n));
+        cap(64);
+        let opened = crate::open(&into).map(|_| ());
+        cap(crate::core::log::MAX_RECORD);
+        let Err(err) = opened else {
+            panic!("the pass was not refused");
+        };
+        assert!(
+            matches!(
+                err,
+                crate::Error::Invalid {
+                    field: "restored database",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("16 MiB") && text.contains("not damaged") && text.contains("later point"),
+            "{text}"
+        );
+        assert!(crate::backup::removals_waiting(&into).unwrap());
+        let db = crate::open(&into).unwrap();
+        applied_once(&db, &key);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Whether `password` signs `u1` in.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn works(db: &Database, password: &str) -> bool {
+        matches!(
+            db.auth().verify_password("u1", password),
+            Ok(crate::PasswordCheck::Verified(_))
+        )
+    }
+
+    /// Every removal applied, once: the last password works, the one given
+    /// up does not, and the key stays revoked.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn applied_once(db: &Database, key: &str) {
+        assert!(works(db, "the last long password"));
+        assert!(!works(db, "a password given up"));
+        assert!(!works(db, "the first long password"));
+        assert!(!matches!(
+            db.auth().validate_api_key(key),
+            Ok(crate::ApiKeyCheck::Valid { .. })
+        ));
+    }
+
+    /// The segment files of the removals a restore kept aside.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn segments(into: &std::path::Path) -> usize {
+        std::fs::read_dir(into.join("core").join(crate::backup::REAPPLY))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".wal")
+            })
+            .count()
+    }
+
+    /// The end of the pass stopped at each of its steps, as a crash stops
+    /// it: the next open applies every removal once, and a change made
+    /// after it is never undone by what is left.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn end_of_the_pass_stopped_at_every_step(
+        accounts: usize,
+        rounds: usize,
+        page: usize,
+        files: usize,
+    ) {
+        let (root, restored, key) =
+            restore_before_password_changes("pass-end", accounts, rounds, page);
+        assert!(segments(&restored) >= files, "{}", segments(&restored));
+        for step in ["reapply.committed", "reapply.marked", "reapply.renamed"] {
+            let into = root.join(step);
+            copy_tree(&restored, &into);
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::stop::set(step);
+                crate::open(&into).map(|_| ())
+            }));
+            assert!(stopped.is_err(), "{step} was not reached");
+            {
+                let db = crate::open(&into).unwrap();
+                applied_once(&db, &key);
+                let Ok(crate::PasswordCheck::Verified(u1)) =
+                    db.auth().verify_password("u1", "the last long password")
+                else {
+                    panic!("the last password signs in");
+                };
+                let hash = db
+                    .auth()
+                    .hash_password("a password after the open")
+                    .unwrap();
+                db.auth().set_password(u1, &hash).unwrap();
+            }
+            let db = crate::open(&into).unwrap();
+            assert!(works(&db, "a password after the open"), "{step}");
+            assert!(!works(&db, "the last long password"), "{step}");
+            let core = into.join("core");
+            assert!(!core.join(crate::backup::REAPPLY).exists(), "{step}");
+            assert!(!core.join("reapply.done").exists(), "{step}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A copy of the directory tree at `from`, made at `to`.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let at = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &at);
+            } else {
+                let _ = std::fs::copy(entry.path(), at).unwrap();
+            }
+        }
+    }
+
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_the_end_of_a_pass_stopped_at_every_step() {
+        end_of_the_pass_stopped_at_every_step(3, 2, 0, 1);
+    }
+
+    /// As above, with records enough for several segment files. The bytes
+    /// are in pages the pass reads past, so the pass stays short: one that
+    /// staged as many password changes would run near the snapshot age
+    /// limit in a debug build.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_the_end_of_a_pass_over_several_segments_stopped_at_every_step() {
+        end_of_the_pass_stopped_at_every_step(3, 24, 900 * 1024, 2);
+    }
+
+    /// As above, with every byte a password change the pass stages again:
+    /// 1,000 accounts and 110 rounds. In a debug build its pass comes near
+    /// the snapshot age limit, so it runs by hand, in a release build:
+    /// `cargo test --release --lib -- --ignored over_several_segments_of_password_changes`.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    #[ignore = "a release build, by hand"]
+    fn test_the_end_of_a_pass_over_several_segments_of_password_changes() {
+        end_of_the_pass_stopped_at_every_step(1000, 110, 0, 2);
+    }
+
+    /// Keeps the leftovers reported.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[derive(Default)]
+    struct Leftovers(Mutex<Vec<PathBuf>>);
+
+    #[cfg(all(feature = "auth", feature = "content"))]
+    impl Observer for Arc<Leftovers> {
+        fn on_storage_event(&self, event: &StorageEvent) {
+            if let StorageEvent::LeftoverKept { path, .. } = event {
+                self.0.lock().unwrap().push(path.clone());
+            }
+        }
+    }
+
+    /// A removal that cannot finish once the removals are applied (another
+    /// program holds a file, say) does not refuse the open: it is reported,
+    /// nothing reads what is left, and the next open finishes it.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_removal_that_cannot_finish_is_reported_and_finished_later() {
+        for (point, left) in [
+            ("reapply.rename", "reapply"),
+            ("reapply.remove", "reapply.done"),
+        ] {
+            let (root, into, key) = restore_before_password_changes("removal-held", 3, 2, 0);
+            let leftovers = Arc::new(Leftovers::default());
+            {
+                crate::stop::fail(point);
+                let db = Database::builder(&into)
+                    .observer(Arc::clone(&leftovers))
+                    .open()
+                    .unwrap();
+                assert!(!crate::stop::fails(point), "{point} was not reached");
+                applied_once(&db, &key);
+                let Ok(crate::PasswordCheck::Verified(u1)) =
+                    db.auth().verify_password("u1", "the last long password")
+                else {
+                    panic!("the last password signs in");
+                };
+                let hash = db
+                    .auth()
+                    .hash_password("a password after the open")
+                    .unwrap();
+                db.auth().set_password(u1, &hash).unwrap();
+            }
+            let core = into.join("core");
+            assert_eq!(*leftovers.0.lock().unwrap(), [core.join(left)]);
+            assert!(core.join(left).exists());
+            let db = crate::open(&into).unwrap();
+            assert!(works(&db, "a password after the open"), "{point}");
+            assert!(!core.join(crate::backup::REAPPLY).exists());
+            assert!(!core.join("reapply.done").exists());
+            drop(db);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The mark that the removals are applied cannot be written: the open
+    /// fails, and so does an unseal, which leaves the database sealed. The
+    /// next try applies them.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_mark_that_cannot_be_written_serves_nobody() {
+        let (root, into, key) = restore_before_password_changes("mark-fails", 3, 2, 0);
+        crate::stop::fail("reapply.mark");
+        assert!(crate::open(&into).is_err());
+        assert!(!crate::stop::fails("reapply.mark"));
+        let reapply = into.join("core").join(crate::backup::REAPPLY);
+        assert!(reapply.exists() && !reapply.join("DONE").exists());
+        std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+        let db = crate::open(&into).unwrap();
+        crate::stop::fail("reapply.mark");
+        assert!(db.unseal().is_err());
+        assert!(db.is_sealed());
+        assert!(matches!(
+            db.auth().validate_api_key(&key),
+            Err(crate::Error::Sealed)
+        ));
+        db.unseal().unwrap();
+        applied_once(&db, &key);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// After a failed pass whose seal fails too, the keys are gone from
+    /// memory, not only held behind the gate.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_keys_are_dropped_when_a_failed_pass_cannot_seal() {
+        let (root, into, _) = sealed_restore_with_a_revoked_key("keys-dropped");
+        let db = crate::open(&into).unwrap();
+        let blocker = into.join("content").join("store").join("MANIFEST.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let _ = db
+            .content()
+            .create(crate::Entity::new("page").path("/a"))
+            .unwrap();
+        assert!(db.compact().is_err());
+        assert!(db.unseal().is_err());
+        assert!(db.inner.engines.root.read().unwrap().is_none());
+        let mut held = 0;
+        let _ = db.inner.engines.local_realms(&mut |engine| {
+            held += usize::from(engine.key_generation().is_ok());
+            Ok(())
+        });
+        assert_eq!(held, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The pass's commit lands, its mark cannot be written, and no seal
+    /// can be made (the unseal runs inside a commit): the keys go with no
+    /// checkpoint, content goes on, and the next opens are right.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_mark_that_fails_inside_a_commit_then_a_restart() {
+        let (root, into, key) = restore_before_password_changes("mark-in-commit", 3, 2, 0);
+        std::fs::write(into.join("auth").join("sealed"), b"sealed\n").unwrap();
+        {
+            let db = crate::open(&into).unwrap();
+            crate::stop::fail("reapply.mark");
+            let inner = db.commit(|_| Ok(db.unseal().is_err())).unwrap();
+            assert!(inner && !crate::stop::fails("reapply.mark"));
+            assert!(db.is_sealed());
+            assert!(!works(&db, "a password given up") && !works(&db, "the last long password"));
+            for n in 0..50 {
+                let _ = db
+                    .content()
+                    .create(crate::Entity::new("page").path(format!("/p{n}")))
+                    .unwrap();
+            }
+            let _ = db.compact();
+            assert!(db.is_sealed());
+        }
+        let db = crate::open(&into).unwrap();
+        db.unseal().unwrap();
+        applied_once(&db, &key);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The drop after a failed pass keeps the keys when the removals are
+    /// applied (another pass ended well), and drops them while they wait.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_the_drop_after_a_failed_pass_asks_whether_the_removals_are_applied() {
+        let root = std::env::temp_dir().join(format!(
+            "nex-db-drop-asks-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = crate::open(&root).unwrap();
+        let held = |db: &Database| db.inner.engines.root.read().unwrap().is_some();
+        db.drop_keys_unless_applied();
+        assert!(held(&db), "no removals kept aside");
+        let reapply = root.join("core").join(crate::backup::REAPPLY);
+        std::fs::create_dir(&reapply).unwrap();
+        std::fs::write(reapply.join("DONE"), b"applied\n").unwrap();
+        db.drop_keys_unless_applied();
+        assert!(held(&db), "removals applied");
+        std::fs::remove_file(reapply.join("DONE")).unwrap();
+        db.drop_keys_unless_applied();
+        assert!(!held(&db), "removals waiting");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A call on a restored database opened sealed, with removals waiting,
+    /// never passes the gate before an unseal's pass has ended well: it is
+    /// held from the open, so it cannot pass while still sealed and then
+    /// read the keys the unseal takes while the pass runs.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_call_on_a_sealed_restore_never_passes_the_gate_before_its_pass() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use crate::Error;
+
+        const CALLER: &str = "nex-test-past-gate";
+        let (root, into, key) = sealed_restore_with_a_revoked_key("past-gate");
+        let db = crate::open(&into).unwrap();
+        assert!(db.is_sealed());
+        // The caller stops right past the gate, until let go.
+        let (at, arrived) = mpsc::channel::<()>();
+        let (go, waits) = mpsc::channel::<()>();
+        let (at, waits) = (Mutex::new(at), Mutex::new(Some(waits)));
+        *crate::auth::PAST_GATE.lock().unwrap() = Some(Arc::new(move || {
+            if std::thread::current().name() == Some(CALLER) {
+                let _ = at.lock().unwrap().send(());
+                if let Some(waits) = waits.lock().unwrap().take() {
+                    let _ = waits.recv_timeout(Duration::from_secs(30));
+                }
+            }
+        }));
+        let (past, answer) = std::thread::scope(|s| {
+            let caller = std::thread::Builder::new()
+                .name(CALLER.into())
+                .spawn_scoped(s, || db.auth().validate_api_key(&key))
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut past = false;
+            while !caller.is_finished() && Instant::now() < until {
+                if arrived.recv_timeout(Duration::from_millis(20)).is_ok() {
+                    past = true;
+                    break;
+                }
+            }
+            db.unseal().unwrap();
+            drop(go);
+            (past, caller.join().unwrap())
+        });
+        *crate::auth::PAST_GATE.lock().unwrap() = None;
+        assert!(!past, "a call passed the gate before the unseal");
+        assert!(matches!(answer, Err(Error::Sealed)), "{answer:?}");
+        assert!(!matches!(
+            db.auth().validate_api_key(&key),
+            Ok(crate::ApiKeyCheck::Valid { .. })
+        ));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Held by the tests that set the checkpoint and seal hooks, which are
+    /// shared by every test in the process.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    static SEAL_HOOKS: Mutex<()> = Mutex::new(());
+
+    /// A checkpoint that starts after a seal's own checkpoint and finds the
+    /// keys held, then pauses before it fetches them for its mark, while the
+    /// seal goes on to drop them. Before 0.9.59 the seal dropped the keys
+    /// under it: the checkpoint failed with `Sealed` and stopped every later
+    /// write. Now the seal waits for it (held up to 2 s here, then let go)
+    /// and drops the keys after: both succeed and writes go on.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_checkpoint_that_found_the_keys_keeps_them_through_a_seal() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const RACING: &str = "nex-test-checkpoint-beside-seal";
+        const SEALING: &str = "nex-test-seal-beside-checkpoint";
+        let _hooks = SEAL_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-seal-race-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = Arc::new(crate::open(&dir).unwrap());
+        let _ = db.auth().sign_up("ann", "a long password").unwrap();
+        let (arrive, arrived) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        // The racing checkpoint stops where it has found the keys, until
+        // the seal has returned or 2 s passed.
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = Some(Arc::new(move |step| {
+            if step == "keyed" && std::thread::current().name() == Some(RACING) {
+                let _ = arrive.send(());
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+        }));
+        // After the seal's checkpoint, once: start the racing checkpoint
+        // and wait until it has found the keys.
+        let racing = Arc::new(Mutex::new(None));
+        let arrived = Mutex::new(Some(arrived));
+        {
+            let racing = Arc::clone(&racing);
+            let db = Arc::downgrade(&db);
+            *crate::auth::BEFORE_SEAL_FINISH.lock().unwrap() = Some(Arc::new(move || {
+                if std::thread::current().name() != Some(SEALING) {
+                    return;
+                }
+                let Some(arrived) = arrived.lock().unwrap().take() else {
+                    return;
+                };
+                let Some(db) = db.upgrade() else {
+                    return;
+                };
+                let handle = std::thread::Builder::new()
+                    .name(RACING.into())
+                    .spawn(move || db.checkpoint_now())
+                    .unwrap();
+                *racing.lock().unwrap() = Some(handle);
+                arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        }
+        let sealed = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name(SEALING.into())
+                .spawn_scoped(scope, || db.seal())
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        *crate::auth::BEFORE_SEAL_FINISH.lock().unwrap() = None;
+        let _ = release.send(());
+        let checkpointed = racing.lock().unwrap().take().unwrap().join().unwrap();
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = None;
+        sealed.unwrap();
+        checkpointed.unwrap();
+        // Writes go on, and the database is sealed.
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/after-the-seal"))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        assert!(db.is_sealed());
+        assert!(matches!(
+            db.auth().sign_up("bob", "a long password"),
+            Err(crate::Error::Sealed)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A checkpoint paused at `step` on its own thread while `meet` runs on
+    /// this one: `meet` gets whether the checkpoint had ended when it
+    /// returned. The checkpoint is let go after `meet`, or after 2 s.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    fn beside_a_paused_checkpoint<T>(
+        db: &Database,
+        step: &'static str,
+        meet: impl FnOnce(&dyn Fn() -> bool) -> T,
+    ) -> (T, crate::Result<()>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const PAUSED: &str = "nex-test-paused-checkpoint";
+        let _hooks = SEAL_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (arrive, arrived) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let once = AtomicBool::new(false);
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = Some(Arc::new(move |at| {
+            if at == step
+                && std::thread::current().name() == Some(PAUSED)
+                && !once.swap(true, Ordering::AcqRel)
+            {
+                let _ = arrive.send(());
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+        }));
+        let ended = AtomicBool::new(false);
+        let out = std::thread::scope(|scope| {
+            let checkpoint = std::thread::Builder::new()
+                .name(PAUSED.into())
+                .spawn_scoped(scope, || {
+                    let done = db.checkpoint_now();
+                    ended.store(true, Ordering::Release);
+                    done
+                })
+                .unwrap();
+            arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            let met = meet(&|| ended.load(Ordering::Acquire));
+            let _ = release.send(());
+            (met, checkpoint.join().unwrap())
+        });
+        *crate::auth::CHECKPOINT_STEP.lock().unwrap() = None;
+        out
+    }
+
+    /// A checkpoint that found the database sealed pauses; an unseal runs
+    /// to the end meanwhile (it does not wait), and a session is revoked.
+    /// The checkpoint then finds the keys for the session checkpoint, those
+    /// the unseal installed. Both succeed, writes go on, and after a
+    /// checkpoint that cuts the log and a reopen the revocation holds.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_an_unseal_beside_a_checkpoint_that_found_the_database_sealed() {
+        use crate::{SessionSpec, Validation};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-unseal-beside-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let db = crate::open(&dir).unwrap();
+        let ann = db.auth().sign_up("ann", "a long password").unwrap();
+        let kept = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let revoked = db.auth().issue_session(ann, SessionSpec::web()).unwrap();
+        let revoked_id = match db.auth().validate(&revoked).unwrap() {
+            Validation::Valid(session) => session.id(),
+            other => panic!("{other:?}"),
+        };
+        db.seal().unwrap();
+        let (ended_first, checkpointed) = beside_a_paused_checkpoint(&db, "sealed", |ended| {
+            db.unseal().unwrap();
+            assert!(db.auth().revoke_session(ann, revoked_id).unwrap());
+            ended()
+        });
+        assert!(!ended_first, "the checkpoint was not held at its step");
+        checkpointed.unwrap();
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/after-the-unseal"))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        drop(db);
+        let db = crate::open(&dir).unwrap();
+        assert!(matches!(
+            db.auth().validate(&kept).unwrap(),
+            Validation::Valid(_)
+        ));
+        assert!(!matches!(
+            db.auth().validate(&revoked).unwrap(),
+            Validation::Valid(_)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A re-key meets a checkpoint that found the keys held and pauses
+    /// before it fetches them: the re-key's switch waits for it (its
+    /// writes hold checkpoints off), so the checkpoint writes its mark and
+    /// session checkpoint under one generation. Both succeed, and the
+    /// database opens with the new key only.
+    #[cfg(all(feature = "auth", feature = "content"))]
+    #[test]
+    fn test_a_rekey_waits_for_a_checkpoint_that_found_the_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "nex-db-rekey-beside-{}-{}",
+            std::process::id(),
+            id_forge::ulid::Ulid::new()
+        ));
+        let (old, new) = ([3u8; 32], [4u8; 32]);
+        let db = Database::builder(&dir)
+            .keys(crate::Keys::secret(&mut old.clone()))
+            .open()
+            .unwrap();
+        let _ = db.auth().sign_up("ann", "a long password").unwrap();
+        let (ended_first, checkpointed) = beside_a_paused_checkpoint(&db, "keyed", |ended| {
+            db.rekey(crate::Keys::secret(&mut new.clone())).unwrap();
+            ended()
+        });
+        assert!(
+            ended_first,
+            "the re-key ended while the checkpoint held its keys"
+        );
+        checkpointed.unwrap();
+        let _ = db
+            .content()
+            .put(crate::Entity::new("page").path("/after-the-rekey"))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        drop(db);
+        assert!(
+            Database::builder(&dir)
+                .keys(crate::Keys::secret(&mut old.clone()))
+                .open()
+                .is_err()
+        );
+        let db = Database::builder(&dir)
+            .keys(crate::Keys::secret(&mut new.clone()))
+            .open()
+            .unwrap();
+        assert!(matches!(
+            db.auth().verify_password("ann", "a long password").unwrap(),
+            crate::PasswordCheck::Verified(_)
+        ));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// An unseal's save of the session checkpoint and a checkpoint's save
     /// meet, in either order: they run one at a time, the mark saved last

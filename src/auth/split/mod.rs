@@ -18,7 +18,7 @@
 //! auth call returns [`Error::Storage`] and the database stops writes, as
 //! after a failed log sync.
 
-mod channel;
+pub(crate) mod channel;
 mod child;
 mod remote;
 mod wire;
@@ -44,7 +44,7 @@ pub(crate) const ENV: &str = "NEX_DB_AUTH_PROCESS";
 /// Raised only when a message changes: its layout, a new message either
 /// side may send, or what one means. Each raise is listed in
 /// `docs/API.md` (Split auth).
-pub(crate) const PROTOCOL: u32 = 6;
+pub(crate) const PROTOCOL: u32 = 7;
 
 /// The nex-db version this program was built with: sent with the protocol
 /// so an error can name both sides' versions. Never compared.
@@ -124,6 +124,10 @@ pub(crate) mod op {
     pub(crate) const UNSEAL: u16 = 27;
     /// Whether the auth process opened sealed.
     pub(crate) const SEALED: u16 = 28;
+    /// Drop every key from memory, with no checkpoint, mark, or other
+    /// write: after a restore's removals that were not all applied, when
+    /// a seal could not be written (protocol 7).
+    pub(crate) const DROP_KEYS: u16 = 48;
     /// Prepare the re-key made ready ([`REKEY_READY`]), with the switch
     /// position (protocol 6): the next generation's files are written,
     /// nothing counts until [`REKEY_SWITCH`].
@@ -150,6 +154,9 @@ pub(crate) mod op {
     /// The mark the realm's account store holds, which the application's
     /// state record keeps (protocol 6).
     pub(crate) const STATE_FACT: u16 = 43;
+    /// Whether the realm's account store holds a state row, which tells an
+    /// open whose state record is missing which error to give (protocol 7).
+    pub(crate) const HOLDS_STATE: u16 = 47;
 
     pub(crate) const VALIDATE: u16 = 10;
     pub(crate) const HASH: u16 = 11;
@@ -305,6 +312,11 @@ pub(crate) fn seal_begin(channel: &Channel) -> Result<()> {
 /// Have the auth process finish a seal.
 pub(crate) fn seal_finish(channel: &Channel) -> Result<()> {
     process_call(channel, op::SEAL_FINISH, |_| Ok(()))
+}
+
+/// Have the auth process drop every key from memory, without a write.
+pub(crate) fn drop_keys(channel: &Channel) -> Result<()> {
+    process_call(channel, op::DROP_KEYS, |_| Ok(()))
 }
 
 /// Have the auth process unseal, or undo a seal that failed.

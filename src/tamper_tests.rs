@@ -83,8 +83,8 @@ fn digest_of(dir: &Path, account: AccountId) -> [u8; 32] {
     found.expect("the account's identifier row")
 }
 
-/// Copy a database's files as they are, open or not: what a power cut
-/// leaves.
+/// Copy a closed database's files as they are. An open database renames
+/// and removes files while the copy runs: copy it with [`image_of`].
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -442,7 +442,7 @@ fn test_a_raised_applied_mark_keeps_the_database_closed() {
         db.auth()
             .set_standing(ann, Standing::Banned { reason: 7 }, None)
             .unwrap();
-        copy_dir(&d.0, &copy.0);
+        image_of(&d.0, &copy.0);
         db.position().get()
     };
     edit(&accounts(&copy.0), |lsm| {
@@ -951,7 +951,7 @@ fn test_records_forged_with_a_key_two_generations_back_are_refused_during_a_reke
         // the previous generation's keys (b's) and nothing older.
         db.rekey_switch_only(&crate::Keys::secret(&mut c.clone()))
             .unwrap();
-        copy_dir(&d.0, &d.0.with_extension("cut"));
+        image_of(&d.0, &d.0.with_extension("cut"));
         ann
     };
     let cut = d.0.with_extension("cut");
@@ -2185,6 +2185,65 @@ fn test_old_key_changes_with_a_ring_from_during_a_rekey_are_refused_after_it_fin
     assert!(open_with(&d.0, b).is_err());
 }
 
+/// What a newer version writes and this one does not know, an auth
+/// operation in the log or a session checkpoint format, is refused as a
+/// newer format, not as damage: the database is whole, and a backup
+/// restored over it would lose data. The highest operation this version
+/// knows still opens, and an unknown number below it is still damage.
+#[test]
+fn test_an_auth_operation_or_session_checkpoint_from_a_newer_version_is_a_newer_format() {
+    let a = [25u8; 32];
+    let d = dir("newer-op");
+    {
+        let db = open_with(&d.0, a).unwrap();
+        let _ = db.auth().sign_up(ANN, PASSWORD).unwrap();
+    }
+    let (_, realm) = keys_of(&d.0, a);
+    let with_ops = |name: &str, ops: &[u8]| {
+        let copy = Dir(d.0.with_extension(name));
+        copy_dir(&d.0, &copy.0);
+        let next = last_of(&copy.0) + 1;
+        let body = crate::auth::sealed_ops(&realm, DEFAULT_REALM.id, next, ops);
+        append_record(&copy.0, &auth_record(next, DEFAULT_REALM.id, &body));
+        copy
+    };
+    // A made-up operation 22, past the last one this version knows.
+    let newer = with_ops("op-22", &[22, 1, 2, 3]);
+    assert!(
+        matches!(
+            open_with(&newer.0, a),
+            Err(Error::NewerFormat {
+                what: "an auth operation",
+                format: 22
+            })
+        ),
+        "{:?}",
+        open_with(&newer.0, a).err()
+    );
+    // An operation number no version wrote: damage, as before.
+    let unknown = with_ops("op-0", &[0, 1, 2, 3]);
+    assert!(matches!(
+        open_with(&unknown.0, a),
+        Err(Error::Corrupt { .. } | Error::Unreadable { .. })
+    ));
+    // A session checkpoint in a made-up format 4.
+    let file = d.0.join("auth").join("sessions.ckpt");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let format = [bytes[0], bytes[1]];
+    bytes[..2].copy_from_slice(&4u16.to_le_bytes());
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(matches!(
+        open_with(&d.0, a),
+        Err(Error::NewerFormat {
+            what: "the session checkpoint",
+            format: 4
+        })
+    ));
+    bytes[..2].copy_from_slice(&format);
+    std::fs::write(&file, &bytes).unwrap();
+    drop(open_with(&d.0, a).unwrap());
+}
+
 /// After a re-key finished, a log section sealed under the previous root
 /// key and added at the log's end is refused, with or without the ring
 /// saved during the re-key.
@@ -2315,7 +2374,7 @@ fn test_an_older_copy_rolled_forward_with_one_record_emptied_opens_as_documented
             .set_standing(ann, Standing::Banned { reason: 7 }, None)
             .unwrap();
         let _ = db.auth().sign_up(CAROL, PASSWORD).unwrap();
-        copy_dir(&d.0.join("core").join("log"), &log.0);
+        image_of(&d.0.join("core").join("log"), &log.0);
         let keys = Path::new("auth").join("account-keys");
         let _ = std::fs::copy(d.0.join(&keys), older.0.join(&keys)).unwrap();
     }
@@ -2665,7 +2724,7 @@ fn test_a_rekey_refuses_an_account_store_changed_while_the_database_runs() {
             std::mem::forget(db);
         }
         let image = Dir(d.0.with_extension("image"));
-        copy_dir(&d.0, &image.0);
+        image_of(&d.0, &image.0);
         assert!(open_with(&image.0, a).is_err(), "rekey {rekey}");
         assert!(open_with(&image.0, b).is_err(), "rekey {rekey}");
     }
@@ -2849,6 +2908,90 @@ fn test_a_rekey_that_fails_after_its_key_ring_opens_under_the_new_key_only() {
 /// the last secret only, and a file saved under an earlier generation
 /// (the account store, the state record, the key ring) is refused, also
 /// where the secret is the same again.
+/// A re-key's content pass goes on after a restart from where the last
+/// checkpoint left it, not from the first key: the position is on disk with
+/// the values it sealed, the next open takes it, and the pass still ends
+/// with every value under the new key and the previous key retired. (A
+/// re-key runs the pass whole before it returns; the checkpoints run it
+/// after a stop right after the switch, as here.)
+#[test]
+fn test_a_rekeys_content_pass_goes_on_after_a_restart() {
+    let (a, b) = ([71u8; 32], [72u8; 32]);
+    let d = dir("pass-goes-on");
+    // Enough values that one checkpoint, and the close's, do not finish
+    // a round (each takes about 4,000 keys).
+    let pages = 6_000;
+    let opened = |key: [u8; 32]| {
+        Database::builder(&d.0)
+            .keys(crate::Keys::secret(&mut key.clone()))
+            .checkpoint_every(1 << 40)
+            .open()
+            .unwrap()
+    };
+    let read = |db: &Database| {
+        (0..pages)
+            .filter(|i| {
+                let c = db.content();
+                c.resolve_draft(crate::DEFAULT_SITE, &format!("/{}/{}", i / 500, i % 500))
+                    .ok()
+                    .flatten()
+                    .and_then(|r| c.draft(r.entity).ok().flatten())
+                    .is_some()
+            })
+            .count()
+    };
+    let first = {
+        let db = opened(a);
+        for i in 0..pages / 500 {
+            db.commit(|tx| {
+                for j in 0..500 {
+                    let _ = tx.content().create(
+                        crate::Entity::new("page")
+                            .field("body", "ok words")
+                            .path(format!("/{i}/{j}")),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        // The first round under the first key finds nothing and ends.
+        while db.content_pass_position() != (None, None) {
+            db.checkpoint_now().unwrap();
+        }
+        db.rekey_switch_only(&crate::Keys::secret(&mut b.clone()))
+            .unwrap();
+        db.checkpoint_now().unwrap();
+        let (held, kept) = db.content_pass_position();
+        assert!(held.as_ref().is_some_and(|p| p.len() > 5), "{held:?}");
+        assert_eq!(held, kept);
+        let held = held.unwrap();
+        assert_eq!(held[..4], 1u32.to_le_bytes());
+        held
+    };
+    // The open takes the position the last checkpoint wrote (the close's
+    // own checkpoint may have moved it on, never back).
+    let db = opened(b);
+    let (held, kept) = db.content_pass_position();
+    assert_eq!(held, kept);
+    let held = held.expect("the pass goes on");
+    assert_eq!(held[..4], first[..4]);
+    assert!(held[5..] >= first[5..] || held.len() == 5);
+    let mut rounds = 0;
+    while db.key_status().unwrap().finishing() {
+        db.checkpoint_now().unwrap();
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    assert_eq!(db.content_pass_position(), (None, None));
+    assert_eq!(read(&db), pages);
+    drop(db);
+    assert!(open_with(&d.0, a).is_err());
+    let db = opened(b);
+    assert!(!db.key_status().unwrap().finishing());
+    assert_eq!(read(&db), pages);
+}
+
 #[test]
 fn test_two_rekeys_in_a_row_and_back_to_the_first_secret() {
     let (a, b, c) = ([51u8; 32], [52u8; 32], [53u8; 32]);
@@ -2859,7 +3002,7 @@ fn test_two_rekeys_in_a_row_and_back_to_the_first_secret() {
             let db = open_with(&d.0, a).unwrap();
             let _ = db.auth().sign_up(ANN, PASSWORD).unwrap();
             db.checkpoint_now().unwrap();
-            copy_dir(&d.0, &saved.0);
+            image_of(&d.0, &saved.0);
             db.rekey(crate::Keys::secret(&mut b.clone())).unwrap();
             db.checkpoint_now().unwrap();
             assert!(!db.key_status().unwrap().finishing());
@@ -2955,6 +3098,94 @@ fn test_each_file_saved_during_a_rekey_put_back_alone_after_it_finished() {
     let db = mid.open(&at.0).unwrap();
     db.checkpoint_now().unwrap();
     assert!(!db.key_status().unwrap().finishing());
+}
+
+/// A primary of a version before 0.9.59 keeps its shipment key at a
+/// re-key. A replica re-keyed with it keeps that key too, takes the one a
+/// later primary would take beside it, and goes on following: through the
+/// end of its re-key and a restart. (The primary is this version with its
+/// key ring as such a version writes it.)
+#[test]
+fn test_a_replica_keeps_the_shipment_key_of_a_primary_that_kept_it() {
+    use crate::core::keys::{RootKey, SHIP_LABEL_NEXT, read_ring};
+    let d = dir("kept-ship-key");
+    let (a, b) = ([81u8; 32], [82u8; 32]);
+    let key = |k: [u8; 32]| crate::Keys::secret(&mut k.clone());
+    let ship = |primary: &Database, replica: &crate::Replica| {
+        let mut shipment = Vec::new();
+        let _ = primary.ship(replica.position(), &mut shipment).unwrap();
+        replica.receive(&mut shipment.as_slice())
+    };
+    let backup = Dir(d.0.with_extension("backup"));
+    let at = Dir(d.0.with_extension("replica"));
+    let open_replica = |k: [u8; 32]| {
+        Database::builder(&at.0)
+            .keys(key(k))
+            .open_replica()
+            .unwrap()
+    };
+    let first = RootKey::from_bytes(a).derive(crate::replica::KEY_LABEL);
+    let db = Database::builder(&d.0)
+        .keys(key(a))
+        .checkpoint_every(1 << 40)
+        .open()
+        .unwrap();
+    let _ = db.auth().sign_up(BOB, PASSWORD).unwrap();
+    let _ = db.backup(&backup.0).unwrap();
+    let _ = crate::restore(&backup.0, &at.0, crate::RestorePoint::Latest).unwrap();
+    let replica = open_replica(a);
+    // The primary keeps what it commits from the first shipment on.
+    let _ = ship(&db, &replica).unwrap();
+    let _ = db.auth().sign_up(ANN, PASSWORD).unwrap();
+    let _ = ship(&db, &replica).unwrap();
+    db.rekey(key(b)).unwrap();
+    // This version took a new shipment key.
+    let keys = db.ship_keys().unwrap();
+    assert!(keys.taken_at_rekey && keys.next.is_none());
+    assert_eq!(
+        keys.current[..],
+        RootKey::from_bytes(b).derive(SHIP_LABEL_NEXT)[..]
+    );
+    // As a version before it leaves the ring: the first key kept.
+    db.set_ship_key_for_test(first.clone());
+    let keys = db.ship_keys().unwrap();
+    assert!(!keys.taken_at_rekey);
+    assert_eq!(keys.current[..], first[..]);
+    let ring = read_ring(&d.0.join("auth"), &RootKey::from_bytes(b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ring.ship[..], first[..]);
+    replica.rekey(key(b)).unwrap();
+    let follow = |replica: &crate::Replica| {
+        let _ = db
+            .auth()
+            .sign_up(&format!("{}@example.com", db.position().get()), PASSWORD)
+            .unwrap();
+        assert_eq!(ship(&db, replica).unwrap(), db.position());
+        let keys = replica.database().ship_keys().unwrap();
+        assert_eq!(keys.current[..], first[..]);
+        assert!(keys.next.is_some());
+    };
+    for _ in 0..3 {
+        follow(&replica);
+    }
+    let mut rounds = 0;
+    while replica.database().key_status().unwrap().finishing() {
+        follow(&replica);
+        replica.database().checkpoint_now().unwrap();
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+    follow(&replica);
+    drop(replica);
+    let replica = open_replica(b);
+    follow(&replica);
+    assert!(
+        Database::builder(&at.0)
+            .keys(key(a))
+            .open_replica()
+            .is_err()
+    );
 }
 
 /// A replica that received the first section under its primary's new
@@ -3128,20 +3359,37 @@ fn last_of(dir: &Path) -> u64 {
 
 /// Records in the log in `dir` above `above` with an auth section of
 /// realm `collection`.
+///
+/// Read from a copy of the log: the database may still be open, and on a
+/// file system without POSIX delete semantics (exFAT) its log cannot be
+/// replaced under it.
 fn realm_records_above(dir: &Path, above: u64, collection: u32) -> usize {
-    let mut found = 0;
-    rewrite_log(&dir.join("core").join("log"), |bytes| {
-        let record = crate::core::record::decode(bytes, 0).unwrap();
-        if record.seq > above
-            && record
-                .sections
-                .iter()
-                .any(|s| s.engine == EngineId::AUTH && s.collection == collection)
-        {
-            found += 1;
+    let copy = dir.with_extension("log-copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    std::fs::create_dir_all(&copy).unwrap();
+    for entry in std::fs::read_dir(dir.join("core").join("log")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            let _ = std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
         }
-        Some(bytes.to_vec())
-    });
+    }
+    let mut found = 0;
+    crate::core::log::CommitLog::open(&copy)
+        .unwrap()
+        .replay(|_, bytes| {
+            let record = crate::core::record::decode(bytes, 0).unwrap();
+            if record.seq > above
+                && record
+                    .sections
+                    .iter()
+                    .any(|s| s.engine == EngineId::AUTH && s.collection == collection)
+            {
+                found += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+    std::fs::remove_dir_all(&copy).unwrap();
     found
 }
 
